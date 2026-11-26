@@ -60,6 +60,37 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
     }
 
     /// <summary>
+    /// 测试默认根路径（/）、/swagger 与 /scalar/v1 均能直接打开 Scalar 交互式 API 预览前端。
+    /// </summary>
+    [Fact]
+    public async Task ApiPreviewUi_RootAndSwaggerShouldRedirectToScalarV1()
+    {
+        using var noRedirectClient = _factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            AllowAutoRedirect = false
+        });
+
+        var rootResp = await noRedirectClient.GetAsync("/");
+        Assert.Equal(HttpStatusCode.Redirect, rootResp.StatusCode);
+        Assert.Equal("/scalar/v1", rootResp.Headers.Location?.OriginalString);
+
+        var swaggerResp = await noRedirectClient.GetAsync("/swagger");
+        Assert.Equal(HttpStatusCode.Redirect, swaggerResp.StatusCode);
+        Assert.Equal("/scalar/v1", swaggerResp.Headers.Location?.OriginalString);
+
+        // 跟随重定向访问 /scalar/v1，确认返回包含 Scalar 标题与 OpenAPI 路径的可视化 HTML 页面
+        var scalarResp = await _client.GetAsync("/scalar/v1");
+        Assert.Equal(HttpStatusCode.OK, scalarResp.StatusCode);
+        Assert.Contains("text/html", scalarResp.Content.Headers.ContentType?.MediaType ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        string html = await scalarResp.Content.ReadAsStringAsync();
+        Assert.Contains("EtlKit.Synchronizer OpenAPI v1", html);
+        // Scalar.AspNetCore 2.x 在页面配置中会输出相对路径 "openapi/v1.json"（兼容反向代理前缀），并挂载本地内嵌脚本。
+        Assert.Contains("openapi/v1.json", html);
+        Assert.Contains("scalar", html, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// 测试 /api/environments 返回默认初始化的 Dev, Test, Prod 环境。
     /// </summary>
     [Fact]

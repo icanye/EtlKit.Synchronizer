@@ -80,6 +80,7 @@ dotnet run --project src/EtlKit.Synchronizer.Api/EtlKit.Synchronizer.Api.csproj
 
 | 入口名称 | 相对路径 | 用途说明 |
 | :--- | :--- | :--- |
+| **默认根入口（自动跳转）** | `/`、`/scalar`、`/swagger` | 自动重定向至 `/scalar/v1` 交互式 API 预览台（`launchSettings.json` 默认自动打开 `scalar/v1`） |
 | **Scalar API 调试台** | `/scalar/v1` | 可视化浏览并在线调试环境、数据源、表结构预览、同步作业与运行日志接口 |
 | **OpenAPI 3.x JSON** | `/openapi/v1.json` | 标准 OpenAPI 规范文档，供 Phase 2 `Vue 3` 前端自动生成 TypeScript 客户端 |
 | **健康检查** | `/health` | 服务存活与 SQLite 元数据库就绪探针 |
