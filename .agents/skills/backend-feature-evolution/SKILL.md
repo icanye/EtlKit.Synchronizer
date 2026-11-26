@@ -43,7 +43,8 @@ description: >-
 
 ### Step 4: 演进 `.NET 9` OpenAPI 端点 (`src/EtlKit.Synchronizer.Api`)
 1. **DTO 与领域实体分离**：在 `Api` 层定义明确的 Request / Response DTO（全部附带中文 `/// <summary>` 文档注释），使用显式静态映射方法转换（零 AutoMapper 反射魔法）。
-2. **安全强制检查**：
+2. **安全与协议强制检查**：
+   - **仅允许 `GET` / `POST` 动词**：受企业防火墙兼容约束，严禁注册 `MapPut`、`MapPatch`、`MapDelete`；更新与删除统一采用 `POST .../{id}/update`、`POST .../{id}/delete`，业务动作采用 `POST .../{id}/{action}`；
    - 请求 DTO 严禁暴露裸 `ConnectionString`；
    - 响应 DTO 严禁包含 `EncryptedPassword` 或明文密码（统一输出 `hasPassword` 与 `maskedPassword: "******"`）；
    - 错误分支统一返回 `Results.Problem(statusCode: ..., title: ..., detail: ...)`（注意必须命名传递 `statusCode:`，切勿将状态码作为第一个位置参数与 `detail:` 混用触发 `CS1744`），并利用 `.Produces<T>()` / `.WithSummary()` 补全 OpenAPI 元数据；`Program.cs` 中的 `AddOperationTransformer` 会自动将标题格式化为 `接口路径 · 中文注释` 并写入 `description`，配合 `/`、`/swagger` 重定向至 `/scalar/v1` 及 `launchSettings.json` 默认 `launchUrl: "scalar/v1"`，确保启动即清晰呈现接口路径与注释。

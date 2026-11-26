@@ -64,7 +64,8 @@ web/
 1. **`${VAR}` 变量联动提示**：在数据源的 `host`、`databaseName`、`username` 输入框旁提供当前 `EnvironmentProfile.variables` 快捷插入提示，严禁提供原始连接字符串输入框。
 2. **密码只写与留空保留逻辑**：
    - 新建数据源时 `password` 必填；
-   - 编辑已有数据源且 `hasPassword === true` 时，密码框留空并显示 placeholder `"已加密保存，留空则保持原密码不变"`，提交 `PUT` 时传 `password: null`。
+   - 编辑已有数据源且 `hasPassword === true` 时，密码框留空并显示 placeholder `"已加密保存，留空则保持原密码不变"`，提交更新请求 `POST /api/datasources/{id}/update` 时传 `password: null`。
+   - **HTTP 动词铁律**：前端所有接口调用均只使用 `GET` 与 `POST`（严禁发起 `PUT`/`PATCH`/`DELETE` 请求，更新、删除与启停分别调用 `/update`、`/delete`、`/enabled` 等 `POST` 端点）。
 3. **按引擎动态裁剪驱动选项 (`DriverOptionsForm.vue`)**：
    - `Doris`：展示 `feHttpPort` (`8030`)、`beHttpPort` (`8040`)、`beHostMap` 键值编辑器（仅在复杂 NAT 需手工覆盖时填写，注明默认支持 `1.5s` 自动回退 `feHost`）、`streamLoadTimeoutSeconds`、`maxFilterRatio`；
    - `MySql`：默认折叠并关闭 `trustedForLocalInfile`（开启时弹出安全提示说明仅对可信内网自建 MySQL 启用，云 RDS 默认自动走多行 `INSERT`）；

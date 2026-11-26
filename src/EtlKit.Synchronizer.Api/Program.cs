@@ -28,9 +28,10 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("FrontendCors", policy =>
     {
+        // 全站接口严格限定仅使用 GET / POST（外加浏览器 CORS 预检 OPTIONS），避免企业防火墙拦截 PUT/PATCH/DELETE。
         policy.WithOrigins(configuredOrigins)
             .AllowAnyHeader()
-            .AllowAnyMethod();
+            .WithMethods("GET", "POST", "OPTIONS");
     });
 });
 
@@ -132,7 +133,8 @@ app.MapScalarApiReference(options =>
         .WithOpenApiRoutePattern("/openapi/{documentName}.json")
         .AddDocument("v1", "EtlKit.Synchronizer OpenAPI v1", "/openapi/v1.json", isDefault: true)
         .ExpandAllTags()
-        .WithCustomCss(":root { --scalar-sidebar-width: 360px; }");
+        .WithCustomCss(":root { --scalar-sidebar-width: 360px; }")
+        .WithLocalization( new ScalarLocalizationOptions() { Locale="zh-CN"} ); ;
 });
 
 // 根路径与 /swagger 兼容路径默认重定向至 Scalar API 预览页，避免直接打开服务根地址时出现 404。

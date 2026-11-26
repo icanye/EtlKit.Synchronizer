@@ -40,19 +40,19 @@ public static class JobEndpoints
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapPut("/{id:guid}", UpdateJobAsync)
+        group.MapPost("/{id:guid}/update", UpdateJobAsync)
             .WithSummary("更新同步作业及子表任务配置（默认保留既有增量水位线）并刷新调度器")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapPatch("/{id:guid}/enabled", SetJobEnabledAsync)
+        group.MapPost("/{id:guid}/enabled", SetJobEnabledAsync)
             .WithSummary("快捷开启或暂停同步作业定时调度")
             .Produces<SyncJobSummaryResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
-        group.MapDelete("/{id:guid}", DeleteJobAsync)
+        group.MapPost("/{id:guid}/delete", DeleteJobAsync)
             .WithSummary("删除无活跃运行实例的同步作业")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)

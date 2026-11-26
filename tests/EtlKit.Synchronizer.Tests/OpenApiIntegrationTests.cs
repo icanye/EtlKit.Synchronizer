@@ -68,6 +68,27 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
         Assert.StartsWith("/api/environments · ", summary);
         Assert.Contains("获取所有运行环境配置列表", summary);
         Assert.Contains("获取所有运行环境配置列表", description);
+
+        // 防火墙合规硬性护栏：逐一扫描 OpenAPI 全部路径，强制确保仅允许 GET 与 POST，严禁出现 PUT/PATCH/DELETE 等方法。
+        var forbiddenMethods = new List<string>();
+        foreach (JsonProperty pathProp in doc.RootElement.GetProperty("paths").EnumerateObject())
+        {
+            foreach (JsonProperty opProp in pathProp.Value.EnumerateObject())
+            {
+                string method = opProp.Name.ToLowerInvariant();
+                if (method is "parameters" or "servers" or "summary" or "description")
+                {
+                    continue;
+                }
+
+                if (method is not ("get" or "post"))
+                {
+                    forbiddenMethods.Add($"{method.ToUpperInvariant()} {pathProp.Name}");
+                }
+            }
+        }
+
+        Assert.Empty(forbiddenMethods);
     }
 
     /// <summary>
@@ -157,7 +178,7 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
         Assert.True(fetched.HasPassword);
         Assert.Equal("******", fetched.MaskedPassword);
 
-        // 3. 更新数据源（Password = null 保留原密码）
+        // 3. 更新数据源（POST /update 且 Password = null 保留原密码）
         var updateReq = new UpsertDataSourceRequest
         {
             Name = "IntegrationTestPgRenamed",
@@ -170,10 +191,10 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
             Options = new DriverProfileOptionsDto()
         };
 
-        var putResp = await _client.PutAsJsonAsync($"/api/datasources/{created.Id}", updateReq);
-        Assert.Equal(HttpStatusCode.OK, putResp.StatusCode);
+        var updateResp = await _client.PostAsJsonAsync($"/api/datasources/{created.Id}/update", updateReq);
+        Assert.Equal(HttpStatusCode.OK, updateResp.StatusCode);
 
-        var updated = await putResp.Content.ReadFromJsonAsync<DataSourceResponse>();
+        var updated = await updateResp.Content.ReadFromJsonAsync<DataSourceResponse>();
         Assert.NotNull(updated);
         Assert.Equal("IntegrationTestPgRenamed", updated.Name);
         Assert.True(updated.HasPassword); // 依然拥有加密凭据
@@ -249,6 +270,16 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
         var jobs = await listResp.Content.ReadFromJsonAsync<List<SyncJobSummaryResponse>>();
         Assert.NotNull(jobs);
         Assert.Contains(jobs, j => j.Id == jobDetail.Id);
+
+        // 5. 通过 POST 快捷切换启停与删除作业（验证无 PATCH / DELETE 依赖）
+        var toggleResp = await _client.PostAsJsonAsync($"/api/jobs/{jobDetail.Id}/enabled", new SetJobEnabledRequest { IsEnabled = false });
+        Assert.Equal(HttpStatusCode.OK, toggleResp.StatusCode);
+        var toggled = await toggleResp.Content.ReadFromJsonAsync<SyncJobSummaryResponse>();
+        Assert.NotNull(toggled);
+        Assert.False(toggled.IsEnabled);
+
+        var deleteResp = await _client.PostAsync($"/api/jobs/{jobDetail.Id}/delete", content: null);
+        Assert.Equal(HttpStatusCode.NoContent, deleteResp.StatusCode);
     }
 
     private async Task<DataSourceResponse> CreateDataSourceHelperAsync(string name, DbEngine engine, int port)

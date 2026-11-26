@@ -59,6 +59,9 @@
 5. **Doris `307` 重定向主机校验（防 SSRF 与 Basic Auth 泄露）**：
    - Doris Stream Load 的 `HttpClient` 必须设置 `AllowAutoRedirect = false`。
    - 从 FE `:8030` 收到 `307 Temporary Redirect` 后，在向目标 `Location` 重新附加 `Authorization: Basic ...` 请求头之前，必须校验重定向目标协议为 `http/https`、端口匹配预期 BE HTTP 端口或 `BeHostMap` 映射，且禁止跳转至云元数据链路本地地址（`169.254.169.254`）或环回敏感端口。
+6. **HTTP/HTTPS 接口方法防火墙合规护栏（仅限 `GET` 与 `POST`）**：
+   - 为避免企业级防火墙、WAF 或反向代理拦截非标准动词，**所有后端对外 HTTP/HTTPS 端点仅允许使用 `GET` 与 `POST`，严禁新增或使用 `PUT`、`PATCH`、`DELETE` 等方法**。
+   - 统一语义路径约定：查询用 `GET`；新建用 `POST /api/{resource}`；更新用 `POST /api/{resource}/{id}/update`；删除用 `POST /api/{resource}/{id}/delete`；状态变更/触发/取消等业务动作用 `POST /api/{resource}/{id}/{action}`（如 `/enabled`、`/test`、`/trigger`、`/cancel`）。OpenAPI 集成测试须持续校验所有暴露路径仅含 `get`/`post`。
 
 ---
 

@@ -9,6 +9,7 @@
 - **OpenAPI 规范文档地址**：`GET /openapi/v1.json`（由 `.NET 9` 原生 `Microsoft.AspNetCore.OpenApi` 生成）
 - **Scalar 在线调试台地址**：`GET /scalar/v1`（根路径 `/`、`/scalar`、`/swagger` 默认自动重定向至 `/scalar/v1`，`launchSettings.json` 默认启动自动打开；所有端点在侧边栏统一按 `接口路径 · 中文注释` 展示并默认展开分组）
 - **健康检查地址**：`GET /health`
+- **HTTP 请求方法铁律（企业防火墙兼容）**：全站所有接口**严格限定仅使用 `GET` 与 `POST`**，**严禁使用 `PUT`、`PATCH`、`DELETE`**（防企业防火墙/WAF 拦截）。统一约定：查询走 `GET`，创建走 `POST /api/{resource}`，更新走 `POST /api/{resource}/{id}/update`，删除走 `POST /api/{resource}/{id}/delete`，业务动作走 `POST /api/{resource}/{id}/{action}`。
 - **JSON 序列化约定**：
   - 属性命名统一使用 **`camelCase`**（如 `environmentKey`、`batchSize`）；
   - 所有枚举类型统一使用 **`JsonStringEnumConverter`** 序列化为可读字符串（如 `"SqlServer"`、`"FullOverwrite"`、`"AutoSyncSafeAdditive"`），方便前端表单直连与调试阅读；
@@ -31,7 +32,7 @@
 ### 2.2 密码只写与响应脱敏 (`ICredentialProtector`)
 - **严禁裸连接串**：所有请求 DTO 均不包含 `connectionString` 字段，连接串完全在服务端内存由 `IConnectionStringGuard` 按白名单安全生成。
 - **创建数据源 (`POST /api/datasources`)**：传入明文 `password`，后端立即使用 `IDataProtectionProvider` 加密存储为 `EncryptedPassword`。
-- **更新数据源 (`PUT /api/datasources/{id}`)**：`password` 为可选可空字段；若前端传 `null` 或空字符串（表示用户未修改密码框），后端保留原有 `EncryptedPassword` 不变；若传入非空新值则重新加密覆盖。
+- **更新数据源 (`POST /api/datasources/{id}/update`)**：`password` 为可选可空字段；若前端传 `null` 或空字符串（表示用户未修改密码框），后端保留原有 `EncryptedPassword` 不变；若传入非空新值则重新加密覆盖。
 - **查询数据源 (`GET /api/datasources*`)**：响应体**永不返回 `password` 或 `encryptedPassword`**，仅返回 `"hasPassword": true` 与 `"maskedPassword": "******"`。
 
 ---
@@ -45,8 +46,8 @@
 | `GET` | `/api/environments` | 获取所有环境配置列表（如 `Dev`、`Test`、`Prod`） |
 | `GET` | `/api/environments/{key}` | 按 `key` 获取单个环境详情 |
 | `POST` | `/api/environments` | 创建新环境配置 |
-| `PUT` | `/api/environments/{key}` | 更新指定环境的变量字典、默认批次大小、并发度与超时配置 |
-| `DELETE` | `/api/environments/{key}` | 删除未被数据源或作业引用的环境配置 |
+| `POST` | `/api/environments/{key}/update` | 更新指定环境的变量字典、默认批次大小、并发度与超时配置 |
+| `POST` | `/api/environments/{key}/delete` | 删除未被数据源或作业引用的环境配置 |
 
 **请求/响应示例 (`POST /api/environments`)**：
 ```json
@@ -72,8 +73,8 @@
 | `GET` | `/api/datasources` | 获取所有数据源列表（密码已脱敏，支持 `?engine=Doris` 过滤） |
 | `GET` | `/api/datasources/{id}` | 获取单个数据源及强类型驱动参数详情 |
 | `POST` | `/api/datasources` | 创建数据源（密码加密入库，校验安全参数白名单） |
-| `PUT` | `/api/datasources/{id}` | 更新数据源配置（`password` 为空则保留原密码） |
-| `DELETE` | `/api/datasources/{id}` | 删除未被同步作业引用的数据源 |
+| `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码） |
+| `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源 |
 | `POST` | `/api/datasources/test` | 保存前临时测试未落盘的数据源连接可用性与服务端版本 |
 | `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 下的连通性（Doris 同时探测 FE SQL `:9030` 与存活 BE 节点数） |
 
@@ -166,9 +167,9 @@
 | `GET` | `/api/jobs` | 获取所有同步作业摘要、Cron 表达式、下次计划执行时间与最近一次运行状态 |
 | `GET` | `/api/jobs/{id}` | 获取作业完整配置及包含的所有 `SyncTableTask` 与列映射明细 |
 | `POST` | `/api/jobs` | 创建同步作业（自动校验 Cron 合法性、无主键表模式限制，并刷新调度器） |
-| `PUT` | `/api/jobs/{id}` | 更新同步作业及子表任务列表，实时热重载 Cron 调度计划 |
-| `PATCH` | `/api/jobs/{id}/enabled` | 快捷启停作业定时调度（`{ "isEnabled": true }`） |
-| `DELETE` | `/api/jobs/{id}` | 删除同步作业（若有活跃运行先拒绝或提示取消） |
+| `POST` | `/api/jobs/{id}/update` | 更新同步作业及子表任务列表，实时热重载 Cron 调度计划 |
+| `POST` | `/api/jobs/{id}/enabled` | 快捷启停作业定时调度（`{ "isEnabled": true }`） |
+| `POST` | `/api/jobs/{id}/delete` | 删除同步作业（若有活跃运行先拒绝或提示取消） |
 | `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持可选覆盖 `{ "environmentKey": "Test" }`），返回 `202 Accepted` 及新创建的 `runId` |
 
 **创建同步作业请求示例 (`POST /api/jobs`)**：

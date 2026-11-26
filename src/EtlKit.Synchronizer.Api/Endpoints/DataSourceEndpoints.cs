@@ -39,14 +39,14 @@ public static class DataSourceEndpoints
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapPut("/{id:guid}", UpdateDataSourceAsync)
+        group.MapPost("/{id:guid}/update", UpdateDataSourceAsync)
             .WithSummary("更新数据源配置（密码留空时保留原有加密凭据不变）")
             .Produces<DataSourceResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapDelete("/{id:guid}", DeleteDataSourceAsync)
+        group.MapPost("/{id:guid}/delete", DeleteDataSourceAsync)
             .WithSummary("删除未被同步作业引用的数据源")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)

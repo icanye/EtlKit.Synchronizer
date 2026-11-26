@@ -37,12 +37,12 @@ public static class EnvironmentEndpoints
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapPut("/{key}", UpsertEnvironmentAsync)
+        group.MapPost("/{key}/update", UpsertEnvironmentAsync)
             .WithSummary("按 Key 创建或更新运行环境变量与默认并发/批次参数")
             .Produces<EnvironmentResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest);
 
-        group.MapDelete("/{key}", DeleteEnvironmentAsync)
+        group.MapPost("/{key}/delete", DeleteEnvironmentAsync)
             .WithSummary("删除未被数据源或同步作业引用的环境配置")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)
