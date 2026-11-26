@@ -7,7 +7,7 @@
 ## 1. 全局 API 约定
 
 - **OpenAPI 规范文档地址**：`GET /openapi/v1.json`（由 `.NET 9` 原生 `Microsoft.AspNetCore.OpenApi` 生成）
-- **Scalar 在线调试台地址**：`GET /scalar/v1`（根路径 `/`、`/scalar`、`/swagger` 默认自动重定向至 `/scalar/v1`，`launchSettings.json` 默认启动自动打开）
+- **Scalar 在线调试台地址**：`GET /scalar/v1`（根路径 `/`、`/scalar`、`/swagger` 默认自动重定向至 `/scalar/v1`，`launchSettings.json` 默认启动自动打开；所有端点在侧边栏统一按 `接口路径 · 中文注释` 展示并默认展开分组）
 - **健康检查地址**：`GET /health`
 - **JSON 序列化约定**：
   - 属性命名统一使用 **`camelCase`**（如 `environmentKey`、`batchSize`）；

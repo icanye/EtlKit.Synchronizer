@@ -46,7 +46,7 @@ description: >-
 2. **安全强制检查**：
    - 请求 DTO 严禁暴露裸 `ConnectionString`；
    - 响应 DTO 严禁包含 `EncryptedPassword` 或明文密码（统一输出 `hasPassword` 与 `maskedPassword: "******"`）；
-   - 错误分支统一返回 `Results.Problem(statusCode: ..., title: ..., detail: ...)`（注意必须命名传递 `statusCode:`，切勿将状态码作为第一个位置参数与 `detail:` 混用触发 `CS1744`），并利用 `.Produces<T>()` / `.WithSummary()` 补全 OpenAPI 元数据，保证 `/openapi/v1.json` 与 `/scalar/v1` 类型完整；同时保持 `/`、`/swagger` 重定向至 `/scalar/v1` 及 `launchSettings.json` 默认 `launchUrl: "scalar/v1"`，确保启动即直达 Scalar 交互式预览界面。
+   - 错误分支统一返回 `Results.Problem(statusCode: ..., title: ..., detail: ...)`（注意必须命名传递 `statusCode:`，切勿将状态码作为第一个位置参数与 `detail:` 混用触发 `CS1744`），并利用 `.Produces<T>()` / `.WithSummary()` 补全 OpenAPI 元数据；`Program.cs` 中的 `AddOperationTransformer` 会自动将标题格式化为 `接口路径 · 中文注释` 并写入 `description`，配合 `/`、`/swagger` 重定向至 `/scalar/v1` 及 `launchSettings.json` 默认 `launchUrl: "scalar/v1"`，确保启动即清晰呈现接口路径与注释。
    - **DI 多构造函数避坑**：若某单例同时保留了生产用 `IHttpClientFactory` 构造与测试用 `HttpClient` 构造，在 `DependencyInjection` 扩展中必须使用显式工厂委托注册（`ServiceProvider` 构造选择不识别 `[ActivatorUtilitiesConstructor]`）。
 
 ### Step 5: 补齐自动化测试 (`tests/EtlKit.Synchronizer.Tests`)

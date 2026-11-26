@@ -57,6 +57,17 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
         using var doc = JsonDocument.Parse(json);
         Assert.True(doc.RootElement.TryGetProperty("openapi", out var openapiProp));
         Assert.StartsWith("3.", openapiProp.GetString());
+
+        // 验证端点标题优先展示接口路径，其次展示中文注释，并将完整中文说明写入 description
+        var envGetOp = doc.RootElement
+            .GetProperty("paths")
+            .GetProperty("/api/environments")
+            .GetProperty("get");
+        string summary = envGetOp.GetProperty("summary").GetString() ?? string.Empty;
+        string description = envGetOp.GetProperty("description").GetString() ?? string.Empty;
+        Assert.StartsWith("/api/environments · ", summary);
+        Assert.Contains("获取所有运行环境配置列表", summary);
+        Assert.Contains("获取所有运行环境配置列表", description);
     }
 
     /// <summary>

@@ -46,6 +46,38 @@ builder.Services.AddOpenApi("v1", options =>
         document.Info.Description = "基于 EtlKit 2.1.0 与纯原生 Microsoft DI 的 5×5 异构数据库同步后端接口（SQL Server / MySQL / Apache Doris / Oracle / PostgreSQL）。";
         return Task.CompletedTask;
     });
+
+    // 统一调整每个端点的 OpenAPI 标题格式为“接口路径 · 中文注释”，同时保留完整中文说明在 Description 中，
+    // 这样在 Scalar 左侧导航栏与搜索框中始终优先展示接口路径名，其次再展示中文功能注释。
+    options.AddOperationTransformer((operation, context, _) =>
+    {
+        string trimmedPath = (context.Description.RelativePath ?? string.Empty).Trim('/');
+        string routePath = string.IsNullOrEmpty(trimmedPath) ? "/" : "/" + trimmedPath;
+        string? originalSummary = operation.Summary?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(originalSummary))
+        {
+            if (string.IsNullOrWhiteSpace(operation.Description))
+            {
+                operation.Description = originalSummary;
+            }
+            else if (!operation.Description.Contains(originalSummary, StringComparison.Ordinal))
+            {
+                operation.Description = $"{originalSummary}\n\n{operation.Description}";
+            }
+
+            if (!originalSummary.StartsWith(routePath, StringComparison.OrdinalIgnoreCase))
+            {
+                operation.Summary = $"{routePath} · {originalSummary}";
+            }
+        }
+        else
+        {
+            operation.Summary = routePath;
+        }
+
+        return Task.CompletedTask;
+    });
 });
 
 var app = builder.Build();
@@ -91,13 +123,16 @@ app.UseCors("FrontendCors");
 await app.Services.GetRequiredService<SynchronizerDatabaseInitializer>().InitializeAsync();
 
 app.MapOpenApi("/openapi/{documentName}.json");
-// 默认开启 Scalar 交互式 API 预览界面，并显式注册 v1 为默认文档，保证 /scalar 与 /scalar/v1 均可直接预览。
+// 默认开启 Scalar 交互式 API 预览界面，显式注册 v1 为默认文档、默认展开所有分组并适度加宽侧边栏，
+// 让“接口路径 · 中文注释”的层级在导航栏中清晰醒目。
 app.MapScalarApiReference(options =>
 {
     options
         .WithTitle("EtlKit.Synchronizer OpenAPI v1")
         .WithOpenApiRoutePattern("/openapi/{documentName}.json")
-        .AddDocument("v1", "EtlKit.Synchronizer OpenAPI v1", "/openapi/v1.json", isDefault: true);
+        .AddDocument("v1", "EtlKit.Synchronizer OpenAPI v1", "/openapi/v1.json", isDefault: true)
+        .ExpandAllTags()
+        .WithCustomCss(":root { --scalar-sidebar-width: 360px; }");
 });
 
 // 根路径与 /swagger 兼容路径默认重定向至 Scalar API 预览页，避免直接打开服务根地址时出现 404。
