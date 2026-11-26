@@ -1,0 +1,168 @@
+using EtlKit.Synchronizer.Api.Contracts;
+using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Core.Abstractions;
+using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Infrastructure.Persistence;
+
+namespace EtlKit.Synchronizer.Api.Endpoints;
+
+/// <summary>
+/// 源表与目标表结构对比预览及安全 DDL 应用（<c>/api/schema</c>）OpenAPI 端点注册器。
+/// </summary>
+public static class SchemaEndpoints
+{
+    /// <summary>
+    /// 注册表结构差异对比计划（<c>/api/schema/plan</c>）与目标库建表/演进应用（<c>/api/schema/apply</c>）端点。
+    /// </summary>
+    /// <param name="app">端点路由构建器。</param>
+    /// <returns>表结构同步路由组构建器。</returns>
+    public static RouteGroupBuilder MapSchemaEndpoints(this IEndpointRouteBuilder app)
+    {
+        RouteGroupBuilder group = app.MapGroup("/api/schema")
+            .WithTags("Schema");
+
+        group.MapPost("/plan", PlanSchemaAsync)
+            .WithSummary("预览源表到目标表的同构/异构建表 DDL 及增量差异风险评估")
+            .Produces<SchemaPlanResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/apply", ApplySchemaAsync)
+            .WithSummary("在目标库执行经校验的建表或增量 ALTER TABLE 计划")
+            .Produces<SchemaPlanResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
+        return group;
+    }
+
+    private static async Task<IResult> PlanSchemaAsync(
+        SchemaPlanRequest request,
+        SynchronizerDbContext db,
+        IEnvironmentInterpolator interpolator,
+        ICredentialProtector protector,
+        IConnectionStringGuard connectionGuard,
+        ISchemaSynchronizer schemaSynchronizer,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        {
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "SourceTable and TargetTable are required.");
+        }
+
+        (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
+            db, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (sourceErr is not null || sourceCtx is null)
+        {
+            return sourceErr!;
+        }
+
+        (ResolvedConnectionContext? targetCtx, IResult? targetErr) = await EndpointConnectionResolver.ResolveSavedAsync(
+            db, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (targetErr is not null || targetCtx is null)
+        {
+            return targetErr!;
+        }
+
+        SyncTableTask ephemeralTask = BuildEphemeralTask(request);
+        try
+        {
+            SchemaSyncPlan plan = await schemaSynchronizer.BuildSyncPlanAsync(sourceCtx, targetCtx, ephemeralTask, ct: ct);
+            return Results.Ok(ApiDtoMapper.ToResponse(plan));
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "Source table not found", detail: ex.Message);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Schema planning failed", detail: ex.Message);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return EndpointConnectionResolver.MapDatabaseFailure(
+                ex, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword);
+        }
+    }
+
+    private static async Task<IResult> ApplySchemaAsync(
+        SchemaApplyRequest request,
+        SynchronizerDbContext db,
+        IEnvironmentInterpolator interpolator,
+        ICredentialProtector protector,
+        IConnectionStringGuard connectionGuard,
+        ISchemaSynchronizer schemaSynchronizer,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        {
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "SourceTable and TargetTable are required.");
+        }
+
+        (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
+            db, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (sourceErr is not null || sourceCtx is null)
+        {
+            return sourceErr!;
+        }
+
+        (ResolvedConnectionContext? targetCtx, IResult? targetErr) = await EndpointConnectionResolver.ResolveSavedAsync(
+            db, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (targetErr is not null || targetCtx is null)
+        {
+            return targetErr!;
+        }
+
+        SyncTableTask ephemeralTask = BuildEphemeralTask(request);
+        try
+        {
+            SchemaSyncPlan preview = await schemaSynchronizer.BuildSyncPlanAsync(sourceCtx, targetCtx, ephemeralTask, ct: ct);
+            bool hasDestructive = preview.BlockingDiffs.Any(d => d.IsDestructive) || preview.SafeActions.Any(d => d.IsDestructive);
+
+            if (!preview.CanProceed || (hasDestructive && !request.AllowDestructive))
+            {
+                string reasons = string.Join("; ", preview.BlockingDiffs.Select(d => d.Description));
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Blocked by destructive or policy-disallowed schema differences",
+                    detail: string.IsNullOrWhiteSpace(reasons)
+                        ? "Destructive schema differences require manual resolution or confirmation."
+                        : reasons);
+            }
+
+            SchemaSyncPlan applied = await schemaSynchronizer.EnsureTargetSchemaAsync(sourceCtx, targetCtx, ephemeralTask, ct: ct);
+            return Results.Ok(ApiDtoMapper.ToResponse(applied));
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "Source table not found", detail: ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status409Conflict, title: "Schema apply blocked", detail: ex.Message);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return EndpointConnectionResolver.MapDatabaseFailure(
+                ex, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword);
+        }
+    }
+
+    private static SyncTableTask BuildEphemeralTask(SchemaPlanRequest request) =>
+        new()
+        {
+            SourceDataSourceId = request.SourceDataSourceId,
+            SourceSchema = string.IsNullOrWhiteSpace(request.SourceSchema) ? null : request.SourceSchema.Trim(),
+            SourceTable = request.SourceTable.Trim(),
+            TargetDataSourceId = request.TargetDataSourceId,
+            TargetSchema = string.IsNullOrWhiteSpace(request.TargetSchema) ? null : request.TargetSchema.Trim(),
+            TargetTable = request.TargetTable.Trim(),
+            SyncMode = request.SyncMode,
+            SchemaSyncPolicy = request.SchemaSyncPolicy,
+            LogicalKeyColumns = request.LogicalKeyColumns ?? [],
+            ColumnMappings = request.ColumnMappings ?? [],
+            OracleEmptyStringPolicy = request.OracleEmptyStringPolicy,
+            HighPrecisionNumericPolicy = request.HighPrecisionNumericPolicy
+        };
+}

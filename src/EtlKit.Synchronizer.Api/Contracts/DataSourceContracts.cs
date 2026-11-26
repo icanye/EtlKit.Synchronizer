@@ -1,0 +1,295 @@
+using EtlKit.Synchronizer.Core.Enums;
+using EtlKit.Synchronizer.Core.Models;
+
+namespace EtlKit.Synchronizer.Api.Contracts;
+
+/// <summary>
+/// 创建或测试数据源的结构化连接请求基类（严禁接收裸连接字符串）。
+/// </summary>
+public class UpsertDataSourceRequest
+{
+    /// <summary>
+    /// 数据源唯一展示名称。
+    /// </summary>
+    public string Name { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 数据库引擎类型。
+    /// </summary>
+    public DbEngine Engine { get; init; }
+
+    /// <summary>
+    /// 数据库主机名或 IP 地址（支持 <c>${VAR}</c> 占位符）。
+    /// </summary>
+    public string Host { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 数据库端口（传 0 时自动使用对应引擎标准默认端口）。
+    /// </summary>
+    public int Port { get; init; }
+
+    /// <summary>
+    /// 数据库名、Catalog 名或 Oracle Service Name（支持 <c>${VAR}</c> 占位符）。
+    /// </summary>
+    public string DatabaseName { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 可选默认 Schema 名称（如 <c>dbo</c>、<c>public</c> 或 Oracle 用户名；支持 <c>${VAR}</c>）。
+    /// </summary>
+    public string? DefaultSchema { get; init; }
+
+    /// <summary>
+    /// 数据库登录用户名（支持 <c>${VAR}</c> 占位符）。
+    /// </summary>
+    public string Username { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 只写数据库明文密码：创建时加密入库；更新时若传 <see langword="null"/> 或空字符串则保持原加密密码不变。
+    /// </summary>
+    public string? Password { get; init; }
+
+    /// <summary>
+    /// 默认绑定的环境 Key（可选）。
+    /// </summary>
+    public string? EnvironmentKey { get; init; }
+
+    /// <summary>
+    /// 强类型驱动调优与安全参数选项。
+    /// </summary>
+    public DriverProfileOptionsDto? Options { get; init; }
+}
+
+/// <summary>
+/// 已保存数据源连通性测试的可选覆盖请求。
+/// </summary>
+public sealed class TestSavedDataSourceRequest
+{
+    /// <summary>
+    /// 测试时临时指定的环境 Key（覆盖数据源默认环境）。
+    /// </summary>
+    public string? EnvironmentKey { get; init; }
+}
+
+/// <summary>
+/// 强类型驱动连接与安全配置 DTO。
+/// </summary>
+public sealed class DriverProfileOptionsDto
+{
+    /// <summary>
+    /// 可选命令超时覆盖秒数。
+    /// </summary>
+    public int? CommandTimeoutSeconds { get; init; }
+
+    /// <summary>
+    /// 连接建立超时秒数（默认 15 秒）。
+    /// </summary>
+    public int ConnectTimeoutSeconds { get; init; } = 15;
+
+    /// <summary>
+    /// 可选数据源级批次大小覆盖行数。
+    /// </summary>
+    public int? BatchSizeOverride { get; init; }
+
+    /// <summary>
+    /// 是否启用传输层 SSL/TLS 加密。
+    /// </summary>
+    public bool UseSsl { get; init; }
+
+    /// <summary>
+    /// 启用 SSL 时是否信任服务端自签名证书（默认 <see langword="true"/>）。
+    /// </summary>
+    public bool TrustServerCertificate { get; init; } = true;
+
+    /// <summary>
+    /// MySQL <c>AllowLoadLocalInfile</c> 安全门控开关（默认 <see langword="false"/>，仅授信内网 MySQL 可开启）。
+    /// </summary>
+    public bool TrustedForLocalInfile { get; init; }
+
+    /// <summary>
+    /// 经由各引擎连接白名单严格校验的扩展安全参数。
+    /// </summary>
+    public Dictionary<string, string> ExtraSafeParameters { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Apache Doris Stream Load 专属 HTTP 端口与拓扑参数。
+    /// </summary>
+    public DorisDriverOptionsDto? Doris { get; init; }
+}
+
+/// <summary>
+/// Apache Doris HTTP Stream Load 专属驱动选项 DTO。
+/// </summary>
+public sealed class DorisDriverOptionsDto
+{
+    /// <summary>
+    /// Doris FE HTTP 端口（默认 8030）。
+    /// </summary>
+    public int FeHttpPort { get; init; } = 8030;
+
+    /// <summary>
+    /// Doris BE 默认 HTTP 端口（默认 8040）。
+    /// </summary>
+    public int BeHttpPort { get; init; } = 8040;
+
+    /// <summary>
+    /// Docker/NAT 场景下的 BE 内网地址到可达地址映射表。
+    /// </summary>
+    public Dictionary<string, string> BeHostMap { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 是否启用 Stream Load 两阶段提交。
+    /// </summary>
+    public bool TwoPhaseCommit { get; init; }
+
+    /// <summary>
+    /// 单批次 Stream Load HTTP 请求超时秒数（默认 600 秒）。
+    /// </summary>
+    public int StreamLoadTimeoutSeconds { get; init; } = 600;
+
+    /// <summary>
+    /// 允许的最大过滤容错比例（默认 0.0，严格零丢行）。
+    /// </summary>
+    public double MaxFilterRatio { get; init; }
+
+    /// <summary>
+    /// 探测 BE 重定向地址可达性的快速连接超时毫秒数（默认 1500ms）。
+    /// </summary>
+    public int ProbeConnectTimeoutMilliseconds { get; init; } = 1500;
+}
+
+/// <summary>
+/// 数据源详情响应视图（密码已单向脱敏，永不暴露明文或密文）。
+/// </summary>
+public sealed class DataSourceResponse
+{
+    /// <summary>
+    /// 数据源唯一标识 ID。
+    /// </summary>
+    public Guid Id { get; init; }
+
+    /// <summary>
+    /// 数据源名称。
+    /// </summary>
+    public string Name { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 数据库引擎。
+    /// </summary>
+    public DbEngine Engine { get; init; }
+
+    /// <summary>
+    /// 主机名或 IP 模板。
+    /// </summary>
+    public string Host { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 原始配置的端口号。
+    /// </summary>
+    public int Port { get; init; }
+
+    /// <summary>
+    /// 实际生效端口号。
+    /// </summary>
+    public int EffectivePort { get; init; }
+
+    /// <summary>
+    /// 数据库名称或服务名。
+    /// </summary>
+    public string DatabaseName { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 默认 Schema 名称。
+    /// </summary>
+    public string? DefaultSchema { get; init; }
+
+    /// <summary>
+    /// 登录用户名。
+    /// </summary>
+    public string Username { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 标识该数据源是否已保存非空加密密码。
+    /// </summary>
+    public bool HasPassword { get; init; }
+
+    /// <summary>
+    /// 密码脱敏掩码（已设置密码时固定为 <c>"******"</c>，否则为空字符串）。
+    /// </summary>
+    public string MaskedPassword { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 默认关联的环境 Key。
+    /// </summary>
+    public string? EnvironmentKey { get; init; }
+
+    /// <summary>
+    /// 强类型驱动调优与安全选项。
+    /// </summary>
+    public DriverProfileOptionsDto Options { get; init; } = new();
+
+    /// <summary>
+    /// 创建时间（UTC）。
+    /// </summary>
+    public DateTime CreatedAtUtc { get; init; }
+
+    /// <summary>
+    /// 最后更新时间（UTC）。
+    /// </summary>
+    public DateTime UpdatedAtUtc { get; init; }
+}
+
+/// <summary>
+/// 单表完整结构与主键/自增水位元数据探查响应。
+/// </summary>
+public sealed class TableSchemaResponse
+{
+    /// <summary>
+    /// 所属数据库引擎。
+    /// </summary>
+    public DbEngine Engine { get; init; }
+
+    /// <summary>
+    /// Schema 名称。
+    /// </summary>
+    public string? SchemaName { get; init; }
+
+    /// <summary>
+    /// 表名。
+    /// </summary>
+    public string TableName { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 表注释。
+    /// </summary>
+    public string? Comment { get; init; }
+
+    /// <summary>
+    /// 是否包含物理主键列。
+    /// </summary>
+    public bool HasPrimaryKey { get; init; }
+
+    /// <summary>
+    /// 按主键序号排序的主键列名列表。
+    /// </summary>
+    public IReadOnlyList<string> PrimaryKeyColumnNames { get; init; } = [];
+
+    /// <summary>
+    /// 自增/Identity 列名（若存在）。
+    /// </summary>
+    public string? AutoIncrementColumnName { get; init; }
+
+    /// <summary>
+    /// 当前表中自增列的最大值（空表或无自增列时为 <see langword="null"/>）。
+    /// </summary>
+    public long? CurrentMaxAutoIncrementValue { get; init; }
+
+    /// <summary>
+    /// 有序字段元数据列表。
+    /// </summary>
+    public IReadOnlyList<ColumnSchema> Columns { get; init; } = [];
+
+    /// <summary>
+    /// 同构探查捕获的原生建表 DDL（若支持）。
+    /// </summary>
+    public string? NativeCreateTableDdl { get; init; }
+}

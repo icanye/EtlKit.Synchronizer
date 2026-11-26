@@ -1,0 +1,215 @@
+using EtlKit.Synchronizer.Core.Models;
+using Microsoft.EntityFrameworkCore;
+
+namespace EtlKit.Synchronizer.Infrastructure.Persistence;
+
+/// <summary>
+/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务及运行日志共 6 张核心表。
+/// </summary>
+public sealed class SynchronizerDbContext : DbContext
+{
+    /// <summary>
+    /// 初始化 <see cref="SynchronizerDbContext"/> 实例。
+    /// </summary>
+    /// <param name="options">EF Core 数据库上下文配置项。</param>
+    public SynchronizerDbContext(DbContextOptions<SynchronizerDbContext> options)
+        : base(options)
+    {
+    }
+
+    /// <summary>
+    /// 多环境参数配置表（如 Dev、Test、Prod）。
+    /// </summary>
+    public DbSet<EnvironmentProfile> EnvironmentProfiles => Set<EnvironmentProfile>();
+
+    /// <summary>
+    /// 数据源连接与驱动调优参数配置表。
+    /// </summary>
+    public DbSet<DataSourceProfile> DataSourceProfiles => Set<DataSourceProfile>();
+
+    /// <summary>
+    /// 同步作业主表。
+    /// </summary>
+    public DbSet<SyncJob> SyncJobs => Set<SyncJob>();
+
+    /// <summary>
+    /// 同步作业下的分阶段单表同步任务表。
+    /// </summary>
+    public DbSet<SyncTableTask> SyncTableTasks => Set<SyncTableTask>();
+
+    /// <summary>
+    /// 作业运行历史汇总表。
+    /// </summary>
+    public DbSet<SyncRun> SyncRuns => Set<SyncRun>();
+
+    /// <summary>
+    /// 单表运行指标、水位线推进与诊断日志表。
+    /// </summary>
+    public DbSet<SyncTableRunLog> SyncTableRunLogs => Set<SyncTableRunLog>();
+
+    /// <summary>
+    /// 配置 6 张核心元数据表的列约束、枚举可读字符串映射、JSON 值转换器与级联索引。
+    /// </summary>
+    /// <param name="modelBuilder">EF Core 模型构建器。</param>
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        ConfigureEnvironmentProfiles(modelBuilder);
+        ConfigureDataSourceProfiles(modelBuilder);
+        ConfigureSyncJobs(modelBuilder);
+        ConfigureSyncTableTasks(modelBuilder);
+        ConfigureSyncRuns(modelBuilder);
+        ConfigureSyncTableRunLogs(modelBuilder);
+    }
+
+    private static void ConfigureEnvironmentProfiles(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<EnvironmentProfile>();
+        entity.ToTable("EnvironmentProfiles");
+        entity.HasKey(x => x.Id);
+        entity.Property(x => x.Key).IsRequired().HasMaxLength(64);
+        entity.HasIndex(x => x.Key).IsUnique();
+        entity.Property(x => x.Name).IsRequired().HasMaxLength(128);
+        entity.Property(x => x.Description).HasMaxLength(512);
+        entity.Property(x => x.Variables)
+            .HasColumnName("VariablesJson")
+            .IsRequired()
+            .HasConversion(
+                SqliteJsonValueConverters.CaseInsensitiveDictionaryConverter,
+                SqliteJsonValueConverters.CaseInsensitiveDictionaryComparer);
+    }
+
+    private static void ConfigureDataSourceProfiles(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<DataSourceProfile>();
+        entity.ToTable("DataSourceProfiles");
+        entity.HasKey(x => x.Id);
+        entity.Ignore(x => x.EffectivePort);
+        entity.Property(x => x.Name).IsRequired().HasMaxLength(128);
+        entity.HasIndex(x => x.Name).IsUnique();
+        entity.Property(x => x.Engine).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.Host).IsRequired().HasMaxLength(256);
+        entity.Property(x => x.DatabaseName).IsRequired().HasMaxLength(256);
+        entity.Property(x => x.DefaultSchema).HasMaxLength(128);
+        entity.Property(x => x.Username).IsRequired().HasMaxLength(128);
+        entity.Property(x => x.EnvironmentKey).HasMaxLength(64);
+        entity.HasIndex(x => x.EnvironmentKey);
+        entity.Property(x => x.Options)
+            .HasColumnName("OptionsJson")
+            .IsRequired()
+            .HasConversion(
+                SqliteJsonValueConverters.DriverOptionsConverter,
+                SqliteJsonValueConverters.DriverOptionsComparer);
+    }
+
+    private static void ConfigureSyncJobs(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<SyncJob>();
+        entity.ToTable("SyncJobs");
+        entity.HasKey(x => x.Id);
+        entity.Property(x => x.Name).IsRequired().HasMaxLength(128);
+        entity.HasIndex(x => x.Name).IsUnique();
+        entity.Property(x => x.Description).HasMaxLength(1024);
+        entity.Property(x => x.EnvironmentKey).IsRequired().HasMaxLength(64);
+        entity.HasIndex(x => x.EnvironmentKey);
+        entity.Property(x => x.CronExpression).HasMaxLength(128);
+        entity.Property(x => x.TimeZoneId).IsRequired().HasMaxLength(128);
+
+        entity.HasMany(x => x.Tasks)
+            .WithOne()
+            .HasForeignKey(t => t.SyncJobId)
+            .OnDelete(DeleteBehavior.Cascade);
+    }
+
+    private static void ConfigureSyncTableTasks(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<SyncTableTask>();
+        entity.ToTable("SyncTableTasks");
+        entity.HasKey(x => x.Id);
+        entity.HasIndex(x => new { x.SyncJobId, x.ExecutionStage });
+        entity.HasIndex(x => x.SourceDataSourceId);
+        entity.HasIndex(x => x.TargetDataSourceId);
+
+        entity.Property(x => x.SourceSchema).HasMaxLength(128);
+        entity.Property(x => x.SourceTable).IsRequired().HasMaxLength(256);
+        entity.Property(x => x.ParameterizedFilterSql).HasMaxLength(2048);
+        entity.Property(x => x.TargetSchema).HasMaxLength(128);
+        entity.Property(x => x.TargetTable).IsRequired().HasMaxLength(256);
+        entity.Property(x => x.SyncMode).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.SchemaSyncPolicy).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.WatermarkColumn).HasMaxLength(128);
+        entity.Property(x => x.LastWatermarkValue).HasMaxLength(512);
+        entity.Property(x => x.OracleEmptyStringPolicy).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.HighPrecisionNumericPolicy).HasConversion<string>().IsRequired().HasMaxLength(48);
+
+        entity.Property(x => x.LogicalKeyColumns)
+            .HasColumnName("LogicalKeyColumnsJson")
+            .IsRequired()
+            .HasConversion(
+                SqliteJsonValueConverters.StringListConverter,
+                SqliteJsonValueConverters.StringListComparer);
+
+        entity.Property(x => x.ColumnMappings)
+            .HasColumnName("ColumnMappingsJson")
+            .IsRequired()
+            .HasConversion(
+                SqliteJsonValueConverters.ColumnMappingsConverter,
+                SqliteJsonValueConverters.ColumnMappingsComparer);
+
+        entity.HasOne<DataSourceProfile>()
+            .WithMany()
+            .HasForeignKey(x => x.SourceDataSourceId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        entity.HasOne<DataSourceProfile>()
+            .WithMany()
+            .HasForeignKey(x => x.TargetDataSourceId)
+            .OnDelete(DeleteBehavior.Restrict);
+    }
+
+    private static void ConfigureSyncRuns(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<SyncRun>();
+        entity.ToTable("SyncRuns");
+        entity.HasKey(x => x.Id);
+        entity.HasIndex(x => new { x.SyncJobId, x.CreatedAtUtc });
+        entity.HasIndex(x => x.Status);
+
+        entity.Property(x => x.JobNameSnapshot).IsRequired().HasMaxLength(128);
+        entity.Property(x => x.EnvironmentKey).IsRequired().HasMaxLength(64);
+        entity.Property(x => x.TriggerSource).IsRequired().HasMaxLength(64);
+        entity.Property(x => x.Status).HasConversion<string>().IsRequired().HasMaxLength(32);
+
+        entity.HasOne<SyncJob>()
+            .WithMany()
+            .HasForeignKey(x => x.SyncJobId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        entity.HasMany(x => x.TableLogs)
+            .WithOne()
+            .HasForeignKey(l => l.SyncRunId)
+            .OnDelete(DeleteBehavior.Cascade);
+    }
+
+    private static void ConfigureSyncTableRunLogs(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<SyncTableRunLog>();
+        entity.ToTable("SyncTableRunLogs");
+        entity.HasKey(x => x.Id);
+        entity.HasIndex(x => new { x.SyncRunId, x.ExecutionStage });
+        entity.HasIndex(x => x.SyncJobId);
+
+        // 注意：SyncTableTaskId 仅建立普通查询索引而不设强外键约束。
+        // 原因：用户在编辑作业（PUT /api/jobs/{id}）增删调整子表任务时，历史 SyncRun 下的运行审计日志仍须完整保留且不可因任务替换报错。
+        entity.HasIndex(x => x.SyncTableTaskId);
+
+        entity.Property(x => x.EnvironmentKey).IsRequired().HasMaxLength(64);
+        entity.Property(x => x.TriggerSource).IsRequired().HasMaxLength(64);
+        entity.Property(x => x.SourceTable).IsRequired().HasMaxLength(512);
+        entity.Property(x => x.TargetTable).IsRequired().HasMaxLength(512);
+        entity.Property(x => x.SyncMode).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.Status).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.Property(x => x.NewWatermarkValue).HasMaxLength(512);
+    }
+}

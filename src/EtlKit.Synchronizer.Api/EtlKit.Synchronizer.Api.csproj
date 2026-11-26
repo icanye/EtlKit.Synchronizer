@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\EtlKit.Synchronizer.Core\EtlKit.Synchronizer.Core.csproj" />
+    <ProjectReference Include="..\EtlKit.Synchronizer.Engine\EtlKit.Synchronizer.Engine.csproj" />
+    <ProjectReference Include="..\EtlKit.Synchronizer.Infrastructure\EtlKit.Synchronizer.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="9.*" />
+    <PackageReference Include="Scalar.AspNetCore" Version="2.*" />
+  </ItemGroup>
+
+</Project>

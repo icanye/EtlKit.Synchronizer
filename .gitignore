@@ -1,0 +1,45 @@
+## .NET build & test outputs
+bin/
+obj/
+out/
+publish/
+TestResults/
+coverage/
+
+## Workspace-local NuGet & temp caches (disk-safe D: redirect)
+.nuget/
+.tmp/
+
+## Visual Studio / Rider / VS Code
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+## Local runtime databases, logs & DataProtection keys
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+App_Data/
+data/
+keys/
+dpkeys/
+logs/
+appsettings.Local.json
+appsettings.*.local.json
+
+## Frontend (Phase 2 web/)
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+## OS artifacts
+.DS_Store
+Thumbs.db
