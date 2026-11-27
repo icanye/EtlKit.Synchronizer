@@ -1,0 +1,32 @@
+{
+  "name": "etlkit-synchronizer-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "type-check": "vue-tsc --noEmit",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview --port 5173",
+    "api:gen": "openapi-typescript http://localhost:54921/openapi/v1.json -o src/api/schema.d.ts"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.475.0",
+    "naive-ui": "^2.41.0",
+    "openapi-fetch": "^0.13.5",
+    "pinia": "^3.0.1",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "openapi-typescript": "^7.6.1",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vue-tsc": "^2.2.8"
+  }
+}

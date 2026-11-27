@@ -1,0 +1,321 @@
+# Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
+
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 29 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+
+> [!NOTE]
+> **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档与 6 屏 Google Stitch 终稿完成实现，并通过 `npm run type-check`、`npm run build` 及后端 `dotnet test`（47/47）全量回归验证。
+
+---
+
+## 1. 已确认架构决策与后端强约束
+
+| 决策项 | 最终方案 | 说明 |
+| :--- | :--- | :--- |
+| **基础框架** | `Vue 3.5+` (`<script setup lang="ts">`) + `TypeScript 5+` + `Vite 6+` + `Vue Router 4` + `Pinia` | 轻量扁平架构，严格模式 `strict: true` |
+| **契约客户端** | `openapi-typescript` + `openapi-fetch` | 从 `http://localhost:54921/openapi/v1.json` 自动生成 `src/api/schema.d.ts`，禁止手写重复 DTO |
+| **UI 组件库 (D1)** | **`Naive UI`** | 原生 TypeScript，`NDataTable` / `NDrawer` / `NModal` / `NCode` / `NLog` 与原生 Light/Dark 令牌完美契合 |
+| **默认主题 (D2)** | **浅色默认 + 顶栏一键暗黑切换** | 1px 清晰网格线，技术数值统一 `JetBrains Mono` + `tabular-nums` |
+| **原型流程 (D3)** | **Google Stitch MCP 6 屏终稿确认后再编码** | 完整覆盖所有唯一页面与浮层模式，零冗余 |
+| **轻量化边界 (D4)** | **纯轻量纯中文、零衍生虚构功能** | 无 ECharts、无重型 Cron 插件、无自由连线画布、无虚假登录/用户头像 |
+
+### 后端强约束（客户端层硬性落地）
+1. **HTTP 动词铁律（仅限 `GET` / `POST`）**：`src/api/client.ts` 中间件断言拒绝非 `GET`/`POST` 方法，更新、删除、启停、取消统一调用 `/update`、`/delete`、`/enabled`、`/cancel`（与后端 `FrontendCors` 策略 `GET, POST, OPTIONS` 一致）。
+2. **开发代理与端口对齐**：依据 `launchSettings.json`（`https://localhost:54920;http://localhost:54921`），`vite.config.ts` 将 `/api`、`/openapi`、`/scalar`、`/health` 代理至 `process.env.VITE_API_TARGET ?? 'http://localhost:54921'`；`npm run api:gen` 默认指向 `http://localhost:54921/openapi/v1.json`。
+3. **空值省略兼容 (`JsonIgnoreCondition.WhenWritingNull`)**：后端响应 JSON 会省略所有 `null` 属性，前端统一按 `undefined` 安全读取（使用 `?.` 与 `??`）。
+4. **RFC 9457 `ProblemDetails` 统一错误拦截**：解析 `{ type?, title?, status?, detail? }`，按 `400`（参数/校验/缺 `${VAR}`）、`404`（资源不存在）、`409`（重名/被引用/同作业运行中/破坏性 DDL 阻断）、`502`/`504`（数据库连通或超时，已脱敏）、`500`（简洁错误摘要）分层提示，严禁展示原始堆栈。
+
+---
+
+## 2. 端到端数据流向与页面跳转地图
+
+前端以**“自底向上配置、自顶向下监控、双向无死角跳转”**组织完整 `5 × 5` 同步生命周期：
+
+```mermaid
+flowchart LR
+    Env["1. 环境配置\n/environments\n定义 Dev/Test/Prod 与 ${VAR}"] --> Ds["2. 数据源管理\n/datasources\n5 库结构化配置 + ${VAR} 插值 + 测通"]
+    Ds --> Jobs["3. 同步作业列表 (默认首页)\n/jobs\nCron / 启停 / 立即触发 / 最近状态"]
+    Jobs -->|"新建 / 编辑"| JobEdit["4. 多阶段作业编排\n/jobs/:id/edit\nStage 1 -> Stage 2 顺序执行"]
+    JobEdit -->|"配置单表"| TaskDrawer["5. 单表与列映射抽屉\nTaskConfigDrawer\n元数据探查 / 无主键防呆 / 列映射"]
+    JobEdit -->|"预览目标 DDL"| SchemaModal["6. 表结构计划弹窗\nSchemaPlanModal\n同构/异构 DDL / 409 破坏性熔断"]
+    Jobs -->|"立即触发 (202)\n或点最近状态"| RunDetail["8. 运行详情与实时监控\n/runs/:runId\n2s 轮询 / 序列校准 / 取消运行"]
+    Jobs -->|"历史记录"| RunsList["7. 运行历史列表\n/runs?jobId=\n分页筛选 / 快捷取消"]
+    RunsList -->|"查看详情"| RunDetail
+    RunDetail -->|"点击作业名回跳"| JobEdit
+    RunDetail -->|"点击失败表诊断"| DiagDrawer["9. 8 KB 诊断日志抽屉\nDiagnosticDrawer\nerrorSummary + diagnosticExcerpt"]
+```
+
+### 页面跳转与路由表 (`src/router/index.ts`)
+
+| 路由路径 | 页面组件 | 上游入口 | 下游跳转 / 浮层 |
+| :--- | :--- | :--- | :--- |
+| `/` | 重定向至 `/jobs` | 默认进入控制台 | — |
+| `/jobs` | `JobsListView.vue` | 侧边栏 `同步作业` | `+ 新建` → `/jobs/new`；`编辑` → `/jobs/:id/edit`；`触发(202)` / 点击 `lastRunStatus` → `/runs/:runId`；`历史` → `/runs?jobId=:id` |
+| `/jobs/new` | `JobEditorView.vue` | `/jobs` 新建按钮 | `TaskConfigDrawer`、`SchemaPlanModal`；保存成功 → `/jobs/:id/edit` 或 `/jobs` |
+| `/jobs/:id/edit` | `JobEditorView.vue` | `/jobs` 编辑、`/runs/:runId` 作业名链接 | `TaskConfigDrawer`、`SchemaPlanModal`、`立即触发` → `/runs/:runId` |
+| `/runs` | `RunsMonitorView.vue` | 侧边栏 `运行监控`、`/jobs` 历史按钮、顶栏健康点 | 点击行 / `详情` → `/runs/:runId` |
+| `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit` |
+| `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源` | `DataSourceFormDrawer`（新建 / 编辑 / 保存前测通）、已保存环境测通弹窗 |
+| `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置` | 左主右从内联编辑（无多余二级页面） |
+
+---
+
+## 3. 统一视觉与交互契约 (Unified Design & Interaction Contract)
+
+所有 6 个页面与 4 类浮层必须严格执行以下统一规则，消除任何跨页漂移：
+
+### 3.1 全局唯一壳层 (`AppShell.vue`)
+- **左侧固定导航栏 (`200px`)**：
+  - 顶部标识：无衬线加粗 `EtlKit.Synchronizer`（**禁止衬线字体、禁止版本号徽章**）；
+  - 严格 **4 个一级菜单**（顺序固定）：
+    1. `同步作业` (`/jobs`)
+    2. `运行监控` (`/runs`，当 `health.activeRuns > 0` 时右侧显示实心 `#0F62FE` 蓝底白字胶囊数字，为 `0` 时隐藏）
+    3. `数据源` (`/datasources`)
+    4. `环境配置` (`/environments`)
+  - **底部完全留空**（禁止版本文案、禁止假用户卡片）。
+- **顶部栏 (`48px`)**：
+  - 左侧：当前页标题或两级面包屑（如 `环境配置`、`同步作业 / 订单中心 SQLServer → Doris`、`运行监控 / 运行详情 #a84f2c19`）；
+  - 右侧：严格 **4 个真实控件**（**严禁出现用户头像图标**）：
+    1. 全局环境选择器（来自 `GET /api/environments`，如 `Prod` 红点 / `Test` 琥珀点 / `Dev` 蓝点）；
+    2. 后端健康状态点（来自 `GET /health` 每 `15s` 探针：绿点 `API 在线` / 红点 `API 离线`，点击跳转 `/runs?status=Running`）；
+    3. `API 文档` 外链按钮（新标签页打开 `/scalar/v1`）；
+    4. 浅色 / 暗黑主题切换图标按钮。
+
+### 3.2 色彩、徽章与文案统一规范
+- **基础色（浅色默认 / 暗黑可选）**：画布 `#F6F8FA` / `#0D1117`、面板 `#FFFFFF` / `#161B22`、表头 `#F0F3F6` / `#1F2630`、边框 `#E2E8F0` / `#30363D`、主色 `#0F62FE` / `#4589FF`、主/次文字 `#0F172A` & `#475569` / `#E6EDF3` & `#8B949E`、SQL 与日志深底 `#0F172A` / `#090D13`。
+- **5 数据库引擎徽章 (`EngineBadge.vue`)**：
+  - `SqlServer`：`SQL Server` (`#B91C1C` / `#FEF2F2`，默认端口 `1433`，默认 Schema `dbo`)
+  - `MySql`：`MySQL` (`#0369A1` / `#F0F9FF`，默认端口 `3306`，默认 Schema `databaseName`)
+  - `Doris`：`Apache Doris` (`#0F766E` / `#F0FDFA`，默认端口 `9030`，HTTP `8030`/`8040`，默认 Schema `databaseName`)
+  - `Oracle`：`Oracle` (`#C2410C` / `#FFF7ED`，默认端口 `1521`，默认 Schema `UPPER(username)`)
+  - `Postgres`：`PostgreSQL` (`#3730A3` / `#EEF2FF`，默认端口 `5432`，默认 Schema `public`)
+- **同步模式统一中文标签 (`SyncMode`)**：全站统一且不可混用英文缩写——`FullOverwrite` → **`全量覆盖`**、`IncrementalAppend` → **`增量追加`**、`IncrementalUpsert` → **`增量合并`**。
+- **6 运行状态语义徽章 (`RunStatusBadge.vue`)**：
+  - 活跃态：`Queued`（`排队中` 灰）、`Running`（`运行中` 蓝 + 脉冲点）；
+  - 终态：`Succeeded`（`已成功` 绿）、`PartiallyFailed`（`部分失败` 琥珀）、`Failed`（`已失败` 红）、`Cancelled`（`已取消` 浅灰）。
+- **浮层遮罩与表格防裁切规范**：
+  - 所有抽屉（`DataSourceFormDrawer` `560px`、`TaskConfigDrawer` `680px`、`DiagnosticDrawer` `480px`）与弹窗（`SchemaPlanModal` `840px`）必须使用 `Naive UI` **全视口均匀半透明遮罩**（覆盖侧边栏、顶栏与主内容区），**严禁挤压或推窄底层表格列宽导致文字竖排或按钮裁切**。
+- **空态与文案极简规则**：
+  - 禁止冗余长段说明横幅与副标题堆砌；仅在高风险防呆点（MySQL `trustedForLocalInfile`、无主键锁定全量、破坏性 DDL 阻断、删除引用冲突）就地给出 1 句精准中文提示；
+  - 表格无数据时统一展示简洁空态 + 主创建动作按钮。
+
+---
+
+## 4. 后端 29 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
+
+全站 29 个后端端点均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+
+| 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| 平台 (3) | `GET` | `/health` | — | `useHealthStore`（`15s` 轮询，驱动顶栏在线点与侧边栏 `activeRuns` 蓝点） |
+| | `GET` | `/openapi/v1.json` | — | 构建期 `npm run api:gen` 生成 `src/api/schema.d.ts` |
+| | `GET` | `/scalar/v1` | — | 顶栏 `API 文档` 外链入口 |
+| 环境 (5) | `GET` | `/api/environments` | — | `useEnvironmentStore` 初始化、顶栏切换器、`/environments` 左侧列表 |
+| | `GET` | `/api/environments/{key}` | path `key` | `/environments` 选中刷新详情与深度校验 |
+| | `POST` | `/api/environments` | `UpsertEnvironmentRequest` | `/environments` 新建环境（`201`，重名 `409`） |
+| | `POST` | `/api/environments/{key}/update` | `UpsertEnvironmentRequest` | `/environments` 保存已有环境（编辑态锁定 `key` 只读以防误 Upsert 新环境） |
+| | `POST` | `/api/environments/{key}/delete` | — | `/environments` 删除环境（`204`，被数据源/作业引用时提示 `409`） |
+| 数据源 (9) | `GET` | `/api/datasources` | `?engine=` | `useDataSourceStore` 与 `/datasources` 引擎筛选列表 |
+| | `GET` | `/api/datasources/{id}` | path `id` | `DataSourceFormDrawer` 打开编辑态时拉取最新详情（避免过期缓存） |
+| | `POST` | `/api/datasources` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 新建数据源（`201`，重名 `409`） |
+| | `POST` | `/api/datasources/{id}/update` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 更新数据源（未改密码传 `password: null`） |
+| | `POST` | `/api/datasources/{id}/delete` | — | `/datasources` 删除数据源（`204`，被表任务引用时提示 `409`） |
+| | `POST` | `/api/datasources/test` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 保存前临时测通（处理 `200` `isSuccess:false` 及 `400/502/504`） |
+| | `POST` | `/api/datasources/{id}/test` | `?environmentKey=` 或 Body | `/datasources` 列表行按选定环境一键测通并展示 `capabilities` |
+| | `GET` | `/api/datasources/{id}/tables` | `?schema=&environmentKey=` | `TaskConfigDrawer` 源表/目标表级联下拉列表（含 `estimatedRowCount`） |
+| | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | `?schema=&environmentKey=` | `TaskConfigDrawer` 探查列、主键、自增列、`isIdentityAlways` 与 `currentMaxAutoIncrementValue` |
+| 表结构 (2) | `POST` | `/api/schema/plan` | `SchemaPlanRequest` | `SchemaPlanModal` 预览同构/异构 DDL、`safeActions`、`blockingDiffs`、`effectiveTargetSchema` 与 `warnings` |
+| | `POST` | `/api/schema/apply` | `SchemaApplyRequest` | `SchemaPlanModal` 仅当 `canProceed === true` 且用户勾选确认后执行（`!canProceed` 后端返回 `409`） |
+| 作业 (7) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表（含 `isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
+| | `GET` | `/api/jobs/{id}` | path `id` | `JobEditorView` 加载作业全局设置与按 Stage 排序的 `tasks` |
+| | `POST` | `/api/jobs` | `UpsertSyncJobRequest` | `JobEditorView` 新建作业（至少 1 个任务，校验 Cron 与水位线） |
+| | `POST` | `/api/jobs/{id}/update` | `UpsertSyncJobRequest` | `JobEditorView` 更新作业（强回传已有 `task.id` 保留水位线） |
+| | `POST` | `/api/jobs/{id}/enabled` | `SetJobEnabledRequest` | `JobsListView` 行内开关快捷启停定时调度 |
+| | `POST` | `/api/jobs/{id}/delete` | — | `JobsListView` 删除作业（`isRunning === true` 时禁用，防 `409`） |
+| | `POST` | `/api/jobs/{id}/trigger` | `?environmentKey=` 或 Body | `JobsListView` / `JobEditorView` 立即触发（返回 `202` + `SyncRunSummaryResponse` 直达 `/runs/:id`） |
+| 运行 (3) | `GET` | `/api/runs` | `?jobId=&status=&page=&pageSize=` | `RunsMonitorView` 分页查询历史（`PagedRunsResponse`，`pageSize` 钳制 `1..200`） |
+| | `GET` | `/api/runs/{runId}` | path `runId` | `RunDetailView` 详情与活跃态 `2s` 串行轮询（含运行级与表级日志） |
+| | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（解析 `CancelRunResponse`） |
+
+---
+
+## 5. 各模块与组件详细交互规格
+
+### 5.1 环境配置 (`EnvironmentsView.vue` — `/environments`)
+- **左主右从布局**：
+  - **左侧列表**：顶部 `+ 新建`；逐行展示 `key` 徽章、`name` 及 `defaultBatchSize / maxParallelTables / defaultCommandTimeoutSeconds` 三组等宽数字（后端空库默认预置 `Dev`、`Test`、`Prod`）。
+  - **右侧表单**（严格映射 `UpsertEnvironmentRequest` / `EnvironmentResponse`）：
+    - `key`（新建校验 `^[A-Za-z0-9_-]{1,64}$`，编辑态只读）、`name`（必填）、`description`（选填）；
+    - `defaultBatchSize`（默认 `2000`，`> 0`）、`maxParallelTables`（默认 `4`，`> 0`）、`defaultCommandTimeoutSeconds`（默认 `120`，`> 0`）；
+    - `${VAR}` 字典表：严格 **2 列输入**（`变量名` 校验 `^[A-Za-z_][A-Za-z0-9_]*$` | `变量值`）+ 复制 `${KEY}` 图标 + 删除图标；
+    - 底部操作：`保存`、`删除`（二次确认，遇 `409` 直接呈现后端引用详情）。
+
+### 5.2 数据源管理 (`DataSourcesView.vue` + `DataSourceFormDrawer.vue` + `DriverOptionsForm.vue`)
+- **主列表**：
+  - 顶部：引擎筛选标签（`全部` + 5 引擎，默认选中 `全部`）+ 名称搜索 + `+ 新建数据源`；
+  - 表格列：`名称`、`引擎 (EngineBadge)`、`连接地址 (host:effectivePort，${VAR} 高亮)`、`数据库 / 默认 Schema`、`环境`、`密码 (hasPassword ? "******" : "未设置")`、`操作 (测通 / 编辑 / 删除)`。
+  - 行内 `测通` 支持按当前全局环境或弹窗临时指定 `environmentKey` 调用 `POST /api/datasources/{id}/test`。
+- **右侧编辑抽屉 (`DataSourceFormDrawer.vue`, `560px` 全视口遮罩)**：
+  - **严禁裸连接串**；编辑态打开时调用 `GET /api/datasources/{id}` 拉取最新状态；
+  - **基础连接区**：`name`、`engine`（5 选 1，切换时同步默认端口与 Schema 占位提示）、`environmentKey`、`host`、`port`（`0` 表示自动采用引擎默认端口，否则 `1..65535`）、`databaseName`、`defaultSchema`、`username`、`password`；
+  - **`${VAR}` 快捷插入 (`VarInsertInput.vue`)**：挂载于 **`host`、`databaseName`、`defaultSchema`、`username`** 及 `KeyValueTable.vue` 的 `extraSafeParameters`/`beHostMap` 值输入框尾部（`{}` 图标），前端同步校验禁止 `; \0 \r \n ' "` 等非法字符（`host` 额外禁空白与 `()=`；Oracle `databaseName` 额外禁 `()=`）；
+  - **密码只写交互**：新建时推荐填写（支持无密本地开发库留空）；编辑且 `hasPassword === true` 时输入框留空、placeholder 为 `已加密，留空不修改`，未输入则提交 `password: null`，绝不回填 `"******"`；
+  - **动态驱动选项 (`DriverOptionsForm.vue`)**：
+    - 通用折叠组：`connectTimeoutSeconds`（默认 `15`）、`commandTimeoutSeconds`（空则继承环境）、`batchSizeOverride`、`useSsl`（默认 `false`）、`trustServerCertificate`（默认 `true`）；
+    - `Doris` 专属组：`feHttpPort (8030)`、`beHttpPort (8040)`、`streamLoadTimeoutSeconds (600)`、`maxFilterRatio (0.0)`、`probeConnectTimeoutMilliseconds (1500)`、`twoPhaseCommit (false)`，折叠项 `beHostMap`（支持 `${VAR}`，附 1 句说明默认 `1.5s` 自动回退 `feHost`）；隐藏 `trustedForLocalInfile`；
+    - `MySql` 安全门控：默认折叠且关闭 `trustedForLocalInfile`；开启时弹出 1 句安全警示（仅可信内网自建实例启用，云 RDS 保持关闭自动走安全多行 `INSERT`）；
+    - `extraSafeParameters`（折叠键值表）：按 `engine` 提供后端白名单键联想，输入全局高危黑名单键（如 `Integrated Security`、`Passfile`、`TNS_ADMIN`、`Wallet_Location`、`AllowLoadLocalInfile`、`Server` 等）即时标红拦截；
+  - **测通结果条**：`POST /api/datasources/test` 返回 `200` 时按 `isSuccess` 展示：
+    - 成功（绿）：`serverVersion`、`latencyMs` + `capabilities` 标签（Doris：`alive_be_count`、`recommended_replication_num`、`fe_http_port`、`be_http_port`；MySQL：`local_infile`、`max_allowed_packet`、`trusted_for_local_infile`）；
+    - 失败（红）：`latencyMs` + 脱敏 `errorMessage`；`400/502/504` 交由全局 `ProblemDetails` 呈现。
+
+### 5.3 同步作业列表与多阶段编排 (`JobsListView.vue` + `JobEditorView.vue` + `TaskConfigDrawer.vue` + `SchemaPlanModal.vue`)
+
+#### A. 同步作业列表 (`/jobs` — 默认首页)
+- 顶部：名称搜索 + 环境筛选 + `+ 新建作业`；
+- 表格列：`作业名称`（附简短描述）、`环境`、`Cron / 时区 / 下次执行 (nextRunAtUtc)`、`表数 (taskCount)`、`最近状态`（`isRunning === true` 展示蓝点运行中；有 `lastRunId` 时可点击直达 `/runs/:lastRunId`）、`启用开关`（`POST /api/jobs/{id}/enabled`）、`操作`；
+- 操作列：
+  - `触发`：一键按默认环境触发，旁附小箭头弹出环境覆盖触发菜单（`POST /api/jobs/{id}/trigger` 返回 `202` + `SyncRunSummaryResponse`，Toast 带“查看监控”跳转 `/runs/:id`；运行中触发返回 `409`）；
+  - `历史`（跳转 `/runs?jobId=:id`）、`编辑`（`/jobs/:id/edit`）、`删除`（`isRunning === true` 时禁用，提示先取消活跃运行）。
+
+#### B. 作业编辑器 (`/jobs/new` & `/jobs/:id/edit`)
+- **全局表单**：`name`、`description`、`environmentKey`、`cronExpression`（5/6 字段 + 3 枚常用快捷芯片：`*/5 * * * *` / `0 * * * *` / `0 2 * * *`）、`timeZoneId`（默认 `UTC`，常用时区可选 `Asia/Shanghai`）、`maxParallelTables`（默认继承环境，`>= 1`）、`maxRetryAttempts`（强约束 `0..10`，默认 `2`）、`isEnabled`、`continueOnStageFailure`（默认 `false`）。
+- **分阶段表列表 (`ExecutionStage`)**：
+  - 按 `Stage 1`、`Stage 2`... 纵向分组展示（无连线画布），顶部可 `+ 新增阶段`、每阶段内可 `+ 添加表任务` 及上下调整阶段；
+  - 每行展示：`[源引擎] sourceSchema.sourceTable → [目标引擎] targetSchema.targetTable`、统一中文 `syncMode` 标签、`BatchSize`、`watermarkColumn`、`isEnabled` 开关、`DDL 预览`、`配置`、`删除`；
+  - **水位线防回退保护**：编辑提交 `POST /api/jobs/{id}/update` 时强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`（本地状态仅用于 `TaskConfigDrawer` 只读展示），让后端自动继承数据库最新实时 `LastWatermarkValue`，防止保存配置回退并发运行推进的水位线；仅在用户显式勾选 `resetWatermark: true` 时重置。
+
+#### C. 单表配置与列映射抽屉 (`TaskConfigDrawer.vue` + `ColumnMappingTable.vue`, `680px` 全视口遮罩)
+- **源/目级联探查**：选 `sourceDataSourceId` → 拉取 `tables` → 选 `sourceTable` → 拉取 `schema`（展示 `hasPrimaryKey`、`primaryKeyColumnNames`、`autoIncrementColumnName`、`currentMaxAutoIncrementValue`）；选 `targetDataSourceId` → 支持选已有表或手动键入新表名。
+- **模式与无主键防呆**：
+  - 若 `!sourceSchema.hasPrimaryKey && logicalKeyColumns.length === 0`，**自动锁定 `syncMode = FullOverwrite` 并禁用 `IncrementalAppend` 与 `IncrementalUpsert`**（完全匹配后端 `SyncTableTask.ValidateAgainstSourceSchema`），给出 1 句简短提示并开放 `logicalKeyColumns` 多选框以解锁增量模式；
+  - 当 `syncMode === 'IncrementalAppend'` 时标记 `watermarkColumn` 必填（匹配保存期校验）；
+  - 编辑已有任务时展示当前 `lastWatermarkValue`，并提供带二次确认的 `resetWatermark` 开关；
+  - `parameterizedFilterSql` 提示不含 `WHERE`，前端拦截 `;`、`--`、`/*`、`*/` 及 `DROP/DELETE/UPDATE/INSERT/ALTER/TRUNCATE/CREATE/EXEC/EXECUTE/MERGE/GRANT/REVOKE/INTO/COPY/CALL`。
+- **批次与边界策略**：
+  - `batchSize` 分段单选：`1000` / `2000`（默认）/ `5000` / `10000` / `自定义`（`> 0`）；
+  - `maxBatchBytes` 默认 `33554432`（展示为 `32 MiB`，支持展开调整）；
+  - `schemaSyncPolicy`（`AutoSyncSafeAdditive` / `CreateIfMissing` / `RequireExisting`）；
+  - 折叠区：`oracleEmptyStringPolicy`（`RelaxColumnNullability` / `ReplaceWithSingleSpace` / `FailOnEmpty`，涉及 Oracle 时默认展开）与 `highPrecisionNumericPolicy`（`PassThroughAsStringOrRound` / `RoundToDecimal28` / `FailOnOverflow`）。
+- **列映射表格 (`ColumnMappingTable.vue`)**：完整映射 `ColumnMapping` 全部 5 个字段——`isIncluded`（勾选）、`sourceColumn`（带 `PK #n`、`AutoInc`、Oracle `ALWAYS` 标记与源原生/规范类型）、`targetColumn`（大小写不敏感自动填充，可编辑）、`targetTypeOverride`（可选 `CanonicalDataType`）、`defaultValueWhenNull`（可选空值兜底）。
+
+#### D. 目标表结构计划与 DDL 确认弹窗 (`SchemaPlanModal.vue`, `840px` 全视口遮罩)
+- 调用 `POST /api/schema/plan`，展示：`sourceEngine → targetEngine`、`isHomogeneous`（`同构克隆` / `异构映射`）、`targetTableExists`（`新建表` / `已有表`）、`policy`、`canProceed` 结论徽章、`warnings`（如有）、`diffs` 列表（`safeActions` 绿标 + `blockingDiffs` 红标），以及双 Tab 视图：**SQL DDL 预览**（`#0F172A` 等宽代码块 + 一键复制）与 **目标表最终列结构 (`effectiveTargetSchema`)**。
+- **严格双态门控（对齐 `SchemaEndpoints.cs` 409 熔断）**：
+  - `canProceed === true` 且 `safeActions.length > 0`：需勾选“我已审阅并确认应用上述 DDL”后启用 `执行变更`（`POST /api/schema/apply`）；若 `safeActions.length === 0` 显示“结构已一致，无需变更”；
+  - `canProceed === false`（含破坏性变更 `DropColumn`/`TypeNarrowingOrMismatch`/`PrimaryKeyMismatch`/`KeyColumnAlteration` 或策略阻断）：顶部红色阻断提示，**禁用 `执行变更` 按钮**（因后端无论 `allowDestructive` 为何值均返回 `409 Conflict`），引导人工修改目标表 DDL 或调整策略后重测。
+
+### 5.4 运行监控与诊断日志 (`RunsMonitorView.vue` + `RunDetailView.vue` + `DiagnosticDrawer.vue`)
+- **运行历史 (`/runs`)**：
+  - 筛选栏：所属作业（支持 URL `?jobId=` 初始化）、状态（6 态 + 全部）、手动刷新；
+  - 分页表格（对接 `PagedRunsResponse`：`page >= 1`，`pageSize` 提供 `20 / 50 / 100`）：`作业名称`、`环境`、`触发方式 (Manual/Cron)`、`状态`、`表进度 (succeededTables/totalTables)`、`读 / 写行数`、`批次数`、`开始时间 / 耗时`、`操作 (详情 / 活跃态取消)`。
+- **运行详情 (`/runs/:runId`)**：
+  - **状态机严格一致**：
+    - 仅当 `status` 为 `Queued` 或 `Running` 时：启动 `2s` 串行轮询（后台标签页降频 `6s`）、头部展示 `● 2s 轮询` 指示与红色 `取消运行` 按钮（确认后调 `POST /api/runs/{runId}/cancel` 并提示 `cancelSignaled` 结果）；
+    - 一旦进入终态（`Succeeded` / `PartiallyFailed` / `Failed` / `Cancelled`）：**立即停止轮询、移除 `2s 轮询` 标签与 `取消运行` 按钮**，改为展示完成时间与总耗时。
+  - **顶部信息条**：作业名称（可点击回跳 `/jobs/:syncJobId/edit`）、`RunStatusBadge`、`environmentKey`、`triggerSource`、4 项汇总指标（`表 succeeded/total`、`读 rowsRead`、`写 rowsWritten`、`批 batchesProcessed`）与最后心跳；若运行级存在 `errorSummary` 或 `diagnosticExcerpt`，展示顶部红色提示条并可打开诊断抽屉。
+  - **表级明细表 (`tableLogs`)**：全宽不挤压展示 `Stage`、`源表 → 目标表`、`模式`、`状态`、`重试 (attemptCount)`、`读 / 写行数 (batchesProcessed 悬浮)`、`推进水位线 (newWatermarkValue)`、`自增校准 (autoIncrementReseededTo)`、`诊断` 按钮。
+  - **诊断日志抽屉 (`DiagnosticDrawer.vue`, `480px` 全视口遮罩)**：仅展示真实 `errorSummary` 与最多 `8 KB` 的 `diagnosticExcerpt`（`#0F172A` 等宽面板 + `自动换行` / `复制` / `导出 .log`）。
+
+---
+
+## 6. 安全与数据一致性护栏对照表 (`AGENTS.md` §3 & §4)
+
+| `AGENTS.md` 护栏 | 前端精确落地 | 归属组件 |
+| :--- | :--- | :--- |
+| **3.1 零裸连接串与参数白名单** | 仅结构化字段；按引擎白名单联想并即时阻断 24+ 高危键与非法连接字符 | `DataSourceFormDrawer`, `DriverOptionsForm` |
+| **3.2 密码只写脱敏** | 编辑态留空显示占位提示、未改传 `password: null`；绝不回填 `"******"` | `DataSourceFormDrawer` |
+| **3.3 MySQL `LOCAL INFILE` 门控** | 默认折叠关闭，开启弹出 1 句安全警示；Doris 彻底隐藏 | `DriverOptionsForm` |
+| **3.4 过滤 SQL 防注入** | `parameterizedFilterSql` 禁止 `WHERE` 及 `;`/注释/DDL/DML 关键字 | `TaskConfigDrawer` |
+| **3.5 Doris 307 / NAT 自适应** | 展示 `8030`/`8040`/`1500ms` 默认回退说明、可选 `beHostMap` 与 BE 测通能力标签 | `DriverOptionsForm`, `DataSourcesView` |
+| **3.6 仅限 `GET` / `POST`** | `openapi-fetch` 中间件代码级断言拦截非 `GET`/`POST` 请求 | `src/api/client.ts` |
+| **4.1 五库主键自增保真与校准** | 列映射标注 `PK`/`AutoInc`/`ALWAYS`；运行详情专列回显 `autoIncrementReseededTo` | `ColumnMappingTable`, `RunDetailView` |
+| **4.2 `FullOverwrite` 影子表切换** | 选中全量覆盖时标注影子表原子置换保障，避免误解生产表预清空 | `TaskConfigDrawer` |
+| **4.3 Doris 8 KB 错误诊断** | 失败表与运行级支持一键打开 `DiagnosticDrawer` 完整查阅并导出 `diagnosticExcerpt` | `RunDetailView`, `DiagnosticDrawer` |
+| **4.4 无主键防呆与水位线保真** | 无主键且无逻辑键锁定 `FullOverwrite`；更新作业强制回传 `task.id` 保留水位线 | `TaskConfigDrawer`, `JobEditorView` |
+| **4.5 破坏性 DDL `409` 熔断** | `canProceed === false` 时红色警示并禁用应用按钮，杜绝无效提交 | `SchemaPlanModal` |
+
+---
+
+## 7. `web/` 已落地低耦合目录结构
+
+```text
+web/
+├── .nvmrc                                   # Node.js 22+（对齐 package.json engines.node >= 22.0.0）
+├── index.html
+├── package.json                             # dev / type-check / build / preview / api:gen (54921)
+├── tsconfig.json
+├── vite.config.ts                           # /api, /openapi, /scalar, /health -> http://localhost:54921
+└── src/
+    ├── main.ts
+    ├── App.vue
+    ├── api/
+    │   ├── schema.d.ts                      # openapi-typescript 自动生成（严禁手改）
+    │   ├── types.ts                         # 从 schema.d.ts 派生的 DTO/枚举别名（零手写重复 DTO）
+    │   ├── problemDetails.ts                # RFC 9457 ProblemDetails 解析与脱敏错误文案
+    │   └── client.ts                        # openapi-fetch + GET/POST 断言 + 全局错误通知
+    ├── styles/
+    │   ├── tokens.css                       # 浅色/暗黑 Design System CSS 令牌与 tabular-nums 规范
+    │   └── layout.css                       # 200px 侧边栏、48px 顶栏、防裁切表格与抽屉布局样式
+    ├── theme/
+    │   └── naiveTheme.ts                    # Naive UI 浅色/暗黑 GlobalThemeOverrides 映射
+    ├── constants/
+    │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、参数白/黑名单
+    │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、Oracle/高精度策略与过滤 SQL 预检
+    ├── composables/
+    │   ├── useAdaptivePolling.ts            # 2s 串行轮询 + 后台降频 + 终态自动停止
+    │   ├── useClipboard.ts                  # 一键复制与提示封装
+    │   └── useFormatters.ts                 # 时间、千分位数值、耗时与相对心跳格式化
+    ├── router/
+    │   └── index.ts                         # 6 视图路由（/ 重定向至 /jobs）
+    ├── stores/
+    │   ├── health.ts                        # /health 15s 轮询与 activeRuns
+    │   ├── environments.ts                  # 环境列表与全局当前 environmentKey
+    │   ├── datasources.ts                   # 数据源缓存与按引擎统计
+    │   └── ui.ts                            # 浅色/暗黑主题与表格密度
+    ├── layout/
+    │   └── AppShell.vue                     # 200px 4 项纯文字空底侧边栏 + 48px 无头像顶栏
+    ├── views/
+    │   ├── EnvironmentsView.vue             # /environments
+    │   ├── DataSourcesView.vue              # /datasources
+    │   ├── JobsListView.vue                 # /jobs (默认首页)
+    │   ├── JobEditorView.vue                # /jobs/new & /jobs/:id/edit
+    │   ├── RunsMonitorView.vue              # /runs
+    │   └── RunDetailView.vue                # /runs/:runId
+    └── components/
+        ├── common/
+        │   ├── CodeViewer.vue               # 等宽 SQL / 日志查看器（换行/复制/导出 .log）
+        │   ├── EngineBadge.vue              # 5 库统一引擎徽章
+        │   ├── EnvTag.vue                   # 环境语义徽章
+        │   ├── KeyValueTable.vue            # 通用键值编辑器（白名单联想/黑名单拦截/${VAR}）
+        │   ├── RunStatusBadge.vue           # 6 种 SyncRunStatus 状态徽章
+        │   ├── SyncModeBadge.vue            # 统一中文 SyncMode 徽章
+        │   └── VarInsertInput.vue           # ${VAR} 变量快捷插入输入框
+        ├── datasources/
+        │   ├── ConnectionTestResultBar.vue  # 连接测通结果与 Doris/MySQL capabilities 回显条
+        │   ├── DataSourceFormDrawer.vue     # 结构化数据源表单抽屉（零裸连接串 + 只写密码）
+        │   └── DriverOptionsForm.vue        # 按 DbEngine 动态裁剪的安全驱动参数表单
+        ├── jobs/
+        │   ├── ColumnMappingTable.vue       # 列映射、PK/自增/ALWAYS 标记与类型覆盖表
+        │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 熔断弹窗
+        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片
+        │   └── TaskConfigDrawer.vue         # 单表元数据探查、无主键防呆与策略抽屉
+        └── runs/
+            └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志抽屉
+```
+
+---
+
+## 8. Google Stitch 最终原型资产清单 (Final 6 Screens)
+
+> 统一设计系统：`Minimal Precision Console (v2)` (`assets/16404228743665406480`)，所属项目 `projects/210390412118295431`。全部 6 张终稿已通过视觉一致性验收并完成 Phase 2 前端工程落地。
+
+| 序号 | 对应路由与页面 / 浮层 | 本地终稿文件 | Stitch 资源标识 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `/environments` 环境配置 | `stitch_final_1_environments.png` | `projects/210390412118295431/screens/395698ec58934f3abc946582c5aca64e` | ✅ 已落地 |
+| **2** | `/datasources` 数据源与驱动抽屉 | `stitch_final_2_datasources.png` | `projects/210390412118295431/screens/05d99a563ef7484d826b66656a3a9d87` | ✅ 已落地 |
+| **3** | `/jobs` 同步作业列表（默认首页） | `stitch_final_3_jobs_list.png` | `projects/210390412118295431/screens/ea608db439894f7ab9301f6376df5c27` | ✅ 已落地 |
+| **4** | `/jobs/:id/edit` + `TaskConfigDrawer` 单表与列映射抽屉 | `stitch_final_4_job_editor_task_drawer.png` | `projects/210390412118295431/screens/41d9a7e3a7ec47b98f5275e2f74c5387` | ✅ 已落地 |
+| **5** | `/jobs/:id/edit` + `SchemaPlanModal` DDL 预览弹窗 | `stitch_final_5_schema_ddl_modal.png` | `projects/210390412118295431/screens/15c5baa90d084c52938fcafa71811c4d` | ✅ 已落地 |
+| **6** | `/runs/:runId` + `DiagnosticDrawer` 运行详情与诊断抽屉 | `stitch_final_6_runs_detail_diagnostic.png` | `projects/210390412118295431/screens/9de9d71b748e4def94c2cacfdb562e20` | ✅ 已落地 |
+
+- **实施状态**：✅ Phase 2 `web/` 已按规格完整实现并通过 `npm run type-check`、`npm run build` 与 `dotnet test` 验收。

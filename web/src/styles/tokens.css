@@ -1,0 +1,172 @@
+/* ==========================================================================
+ * EtlKit.Synchronizer 全局设计令牌 (Single Source of Truth: Light + Dark)
+ * 严禁在业务页面散落硬编码色值，所有表面色、边框色、引擎徽章色与状态色统一从此处消费。
+ * ========================================================================== */
+
+:root {
+  /* 基础表面与层级 */
+  --bg-canvas: #f6f8fa;
+  --bg-surface: #ffffff;
+  --bg-surface-muted: #f8fafc;
+  --bg-table-header: #f0f3f6;
+  --bg-hover: #f1f5f9;
+  --bg-active: #eef4ff;
+
+  /* 边框与分割线 */
+  --border-color: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  /* 品牌主色 */
+  --color-primary: #0f62fe;
+  --color-primary-hover: #0353e9;
+  --color-primary-soft: #edf5ff;
+
+  /* 文字层级 */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  /* 代码与 8 KB 诊断终端面（浅色与暗黑统一深底以保证 SQL / 日志对比度） */
+  --code-bg: #0f172a;
+  --code-header-bg: #1e293b;
+  --code-border: #334155;
+  --code-text: #e2e8f0;
+  --code-line-num: #64748b;
+
+  /* 语义状态色 */
+  --status-success-fg: #15803d;
+  --status-success-bg: #dcfce7;
+  --status-warning-fg: #b45309;
+  --status-warning-bg: #fef3c7;
+  --status-error-fg: #b91c1c;
+  --status-error-bg: #fee2e2;
+  --status-info-fg: #0f62fe;
+  --status-info-bg: #dbeafe;
+  --status-neutral-fg: #475569;
+  --status-neutral-bg: #e2e8f0;
+
+  /* 五种数据库引擎专属徽章色（严格对齐 docs/frontend-design.md §3.2） */
+  --engine-sqlserver-fg: #b91c1c;
+  --engine-sqlserver-bg: #fef2f2;
+  --engine-sqlserver-border: #fecaca;
+
+  --engine-mysql-fg: #0369a1;
+  --engine-mysql-bg: #f0f9ff;
+  --engine-mysql-border: #bae6fd;
+
+  --engine-doris-fg: #0f766e;
+  --engine-doris-bg: #f0fdfa;
+  --engine-doris-border: #99f6e4;
+
+  --engine-oracle-fg: #c2410c;
+  --engine-oracle-bg: #fff7ed;
+  --engine-oracle-border: #fed7aa;
+
+  --engine-postgres-fg: #3730a3;
+  --engine-postgres-bg: #eef2ff;
+  --engine-postgres-border: #c7d2fe;
+
+  /* 环境徽章色（Prod 红 / Test 琥珀 / Dev 蓝 / 自定义中性） */
+  --env-prod-fg: #b91c1c;
+  --env-prod-bg: #fef2f2;
+  --env-prod-dot: #dc2626;
+
+  --env-test-fg: #b45309;
+  --env-test-bg: #fffbeb;
+  --env-test-dot: #d97706;
+
+  --env-dev-fg: #1d4ed8;
+  --env-dev-bg: #eff6ff;
+  --env-dev-dot: #2563eb;
+
+  --env-custom-fg: #334155;
+  --env-custom-bg: #f1f5f9;
+  --env-custom-dot: #64748b;
+
+  /* 字体与几何尺寸 */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --sidebar-width: 200px;
+  --topbar-height: 48px;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme='dark'] {
+  --bg-canvas: #0d1117;
+  --bg-surface: #161b22;
+  --bg-surface-muted: #1c222b;
+  --bg-table-header: #1f2630;
+  --bg-hover: #212833;
+  --bg-active: rgba(69, 137, 255, 0.16);
+
+  --border-color: #30363d;
+  --border-strong: #484f58;
+
+  --color-primary: #4589ff;
+  --color-primary-hover: #78a9ff;
+  --color-primary-soft: rgba(69, 137, 255, 0.16);
+
+  --text-primary: #e6edf3;
+  --text-secondary: #9aa5b1;
+  --text-muted: #8b949e;
+  --text-inverse: #0d1117;
+
+  --code-bg: #090d13;
+  --code-header-bg: #161b22;
+  --code-border: #30363d;
+  --code-text: #e6edf3;
+  --code-line-num: #6e7681;
+
+  --status-success-fg: #4ade80;
+  --status-success-bg: rgba(34, 197, 94, 0.16);
+  --status-warning-fg: #fbbf24;
+  --status-warning-bg: rgba(245, 158, 11, 0.16);
+  --status-error-fg: #f87171;
+  --status-error-bg: rgba(239, 68, 68, 0.16);
+  --status-info-fg: #60a5fa;
+  --status-info-bg: rgba(59, 130, 246, 0.18);
+  --status-neutral-fg: #9ca3af;
+  --status-neutral-bg: rgba(148, 163, 184, 0.16);
+
+  --engine-sqlserver-fg: #fca5a5;
+  --engine-sqlserver-bg: rgba(185, 28, 28, 0.22);
+  --engine-sqlserver-border: rgba(248, 113, 113, 0.35);
+
+  --engine-mysql-fg: #7dd3fc;
+  --engine-mysql-bg: rgba(3, 105, 161, 0.22);
+  --engine-mysql-border: rgba(56, 189, 248, 0.35);
+
+  --engine-doris-fg: #5eead4;
+  --engine-doris-bg: rgba(15, 118, 110, 0.22);
+  --engine-doris-border: rgba(45, 212, 191, 0.35);
+
+  --engine-oracle-fg: #fdba74;
+  --engine-oracle-bg: rgba(194, 65, 12, 0.22);
+  --engine-oracle-border: rgba(251, 146, 60, 0.35);
+
+  --engine-postgres-fg: #a5b4fc;
+  --engine-postgres-bg: rgba(55, 48, 163, 0.26);
+  --engine-postgres-border: rgba(129, 140, 248, 0.35);
+
+  --env-prod-fg: #fca5a5;
+  --env-prod-bg: rgba(220, 38, 38, 0.2);
+  --env-prod-dot: #f87171;
+
+  --env-test-fg: #fcd34d;
+  --env-test-bg: rgba(217, 119, 6, 0.2);
+  --env-test-dot: #fbbf24;
+
+  --env-dev-fg: #93c5fd;
+  --env-dev-bg: rgba(37, 99, 235, 0.22);
+  --env-dev-dot: #60a5fa;
+
+  --env-custom-fg: #cbd5e1;
+  --env-custom-bg: rgba(148, 163, 184, 0.18);
+  --env-custom-dot: #94a3b8;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+}

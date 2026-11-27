@@ -36,13 +36,14 @@ EtlKit.Synchronizer/
 ├── docs/
 │   ├── architecture.md                    # 四层架构、数据面/控制面边界、6 表元数据模型与 DI 生命周期映射
 │   ├── database-matrix.md                 # 五库驱动读写、主键/自增校准 SQL、DDL 映射与自适应回退全集
-│   └── openapi-contract.md                # OpenAPI 端点契约、${VAR} 插值、密码脱敏与 Vue 3 对接指南
+│   ├── openapi-contract.md                # OpenAPI 端点契约、${VAR} 插值、密码脱敏与 Vue 3 对接指南
+│   └── frontend-design.md                 # Phase 2 独立前端控制台最终设计规格书（含 29 接口映射与 Stitch 原型清单）
 ├── .agents/
 │   └── skills/                            # 随项目演进持续迭代的 Antigravity 活体工程技能 (Living Skills)
 │       ├── db-adapter-playbook/           # 五库读写器与 Schema 适配器开发/排障手册
 │       ├── backend-feature-evolution/     # 后端模型、管道、编排器与 OpenAPI 演进手册
 │       └── vue3-frontend-blueprint/       # Phase 2 Vue 3 (latest) 前端脚手架与契约联调蓝图
-└── web/                                   # [Phase 2] 独立 Vue 3 + TypeScript + Vite + Pinia 前端工程
+└── web/                                   # Phase 2 独立前端控制台（Vue 3.5+ + TypeScript + Vite 6 + Pinia + Naive UI）
 ```
 
 ---
@@ -72,11 +73,29 @@ dotnet run --project src/EtlKit.Synchronizer.Api/EtlKit.Synchronizer.Api.csproj
 
 默认本地数据文件（SQLite WAL 元数据库 `synchronizer.db` 与 DataProtection 密钥环）会自动初始化在应用数据目录 `App_Data/` 下，零外部依赖即可启动。
 
+### 4. 启动独立前端控制台（Phase 2 `web/`，需 Node.js `v22+`）
+
+后端 API 启动后（默认 `http://localhost:54921`），在新终端运行前端开发服务（访问 `http://127.0.0.1:5173`，Vite 已自动代理 `/api`、`/openapi`、`/scalar`、`/health`）：
+
+```powershell
+cd web
+npm install
+npm run dev
+```
+
+常用前端契约同步与构建校验命令：
+
+```powershell
+npm run api:gen      # 从 http://localhost:54921/openapi/v1.json 重新生成 src/api/schema.d.ts
+npm run type-check   # vue-tsc 严格类型检查
+npm run build        # 类型检查 + Vite 生产构建
+```
+
 ---
 
 ## OpenAPI 契约与 Scalar 交互式调试台
 
-服务启动后（假设监听地址为 `http://localhost:5000`，以控制台实际输出端口为准）：
+服务启动后（`launchSettings.json` 默认监听 `http://localhost:54921` / `https://localhost:54920`，以控制台实际输出端口为准）：
 
 | 入口名称 | 相对路径 | 用途说明 |
 | :--- | :--- | :--- |
@@ -96,6 +115,7 @@ dotnet run --project src/EtlKit.Synchronizer.Api/EtlKit.Synchronizer.Api.csproj
 - **系统架构设计**：`docs/architecture.md` — 四层职责边界、`EtlKit` `RowBatch` 流式管道、分阶段并发编排器、SQLite 6 表 ER 图与 `Microsoft DI` 生命周期表。
 - **五库工程矩阵**：`docs/database-matrix.md` — SQL Server / MySQL / Doris / Oracle / PostgreSQL 驱动机制、主键与自增高水位校准 SQL、同构/异构 DDL 规则及 Doris `307` / 云 MySQL 自适应算法。
 - **OpenAPI 接口契约**：`docs/openapi-contract.md` — 五大资源域 REST 接口定义、`${VAR}` 环境变量插值、密码只写脱敏与 Phase 2 `Vue 3` 对接规范。
+- **前端控制台设计规格**：`docs/frontend-design.md` — Phase 2 `Vue 3 + Naive UI` 最终前端规格、端到端数据流向、29 端点 1:1 覆盖矩阵与 Google Stitch 6 屏终稿资产清单。
 
 ### 工作区活体技能 (`.agents/skills/`)
 - **`db-adapter-playbook`** (`.agents/skills/db-adapter-playbook/SKILL.md` + `references/five-db-quirks.md`)：新增、修改或排查任意五库 `IDbSourceReader` / `IDbTargetWriter` / `IDbDialectSchemaProvider` 时的标准作业手册与驱动避坑清单。

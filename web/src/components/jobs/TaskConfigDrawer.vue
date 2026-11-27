@@ -1,0 +1,297 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue';
+import {
+  NAlert, NButton, NCollapse, NCollapseItem, NDrawer, NDrawerContent,
+  NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpace, NSwitch, NTag, useMessage,
+} from 'naive-ui';
+import { FileCode2, RefreshCw } from 'lucide-vue-next';
+import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
+import type {
+  ColumnMapping, SchemaPlanRequest, SyncMode, TableSchemaResponse, TableSummary, UpsertSyncTableTaskRequest,
+} from '@/api/types';
+import {
+  BATCH_SIZE_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES,
+  HIGH_PRECISION_NUMERIC_POLICY_OPTIONS, ORACLE_EMPTY_STRING_POLICY_OPTIONS,
+  SCHEMA_SYNC_POLICY_OPTIONS, SYNC_MODE_OPTIONS, validateFilterSql,
+} from '@/constants/syncPolicies';
+import { ENGINE_META } from '@/constants/engines';
+import { useDataSourceStore } from '@/stores/datasources';
+import ColumnMappingTable from './ColumnMappingTable.vue';
+
+/**
+ * 单表任务与列映射配置抽屉（Screen 4，680px 全视口遮罩）：
+ * 承担源/目表级联探查、无主键锁定全量防呆、过滤 SQL 预检、批次阈值、水位线保护及字段映射编辑。
+ */
+const props = defineProps<{
+  show: boolean;
+  task: UpsertSyncTableTaskRequest | null;
+  environmentKey?: string;
+  defaultBatchSize?: number;
+}>();
+
+const emit = defineEmits<{
+  'update:show': [value: boolean];
+  save: [task: UpsertSyncTableTaskRequest];
+  'preview-ddl': [request: SchemaPlanRequest];
+}>();
+
+const message = useMessage();
+const dsStore = useDataSourceStore();
+
+// Naive UI NSelect 要求可变数组选项，避免 readonly 常量数组触发 TS4104
+const schemaPolicyOptions = [...SCHEMA_SYNC_POLICY_OPTIONS];
+const oraclePolicyOptions = [...ORACLE_EMPTY_STRING_POLICY_OPTIONS];
+const highPrecisionOptions = [...HIGH_PRECISION_NUMERIC_POLICY_OPTIONS];
+
+const draft = reactive<UpsertSyncTableTaskRequest>({});
+const sourceTables = ref<TableSummary[]>([]);
+const targetTables = ref<TableSummary[]>([]);
+const sourceSchemaInfo = ref<TableSchemaResponse | null>(null);
+const targetSchemaInfo = ref<TableSchemaResponse | null>(null);
+const loadingSource = ref(false);
+const loadingTarget = ref(false);
+const customBatchMode = ref(false);
+const expandedAdvanced = ref<string[]>([]);
+
+const dsOptions = computed(() =>
+  dsStore.items.map((ds) => ({ label: `[${ds.engine ? ENGINE_META[ds.engine].shortName : '?'}] ${ds.name ?? ds.id}`, value: ds.id ?? '' })),
+);
+const sourceTableOptions = computed(() =>
+  sourceTables.value.map((t) => ({ label: t.estimatedRowCount != null ? `${t.tableName} (~${t.estimatedRowCount.toLocaleString()} 行)` : t.tableName, value: t.tableName })),
+);
+const targetTableOptions = computed(() => targetTables.value.map((t) => ({ label: t.tableName, value: t.tableName })));
+const sourceColumnOptions = computed(() =>
+  (sourceSchemaInfo.value?.columns ?? []).map((c) => ({ label: c.name ?? '', value: c.name ?? '' })),
+);
+/** 无主键防呆护栏（AGENTS.md §4.4）：无物理主键且未指定逻辑键时锁定全量覆盖，禁用全部增量模式 */
+const isNoPkLocked = computed(() =>
+  Boolean(sourceSchemaInfo.value && !sourceSchemaInfo.value.hasPrimaryKey && !(draft.logicalKeyColumns?.length)),
+);
+const filterSqlError = computed(() => validateFilterSql(draft.parameterizedFilterSql));
+const maxBatchMiB = computed({
+  get: () => Math.max(1, Math.round((draft.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES) / 1_048_576)),
+  set: (mib: number | null) => { draft.maxBatchBytes = Math.max(1, mib ?? 32) * 1_048_576; },
+});
+const canPreviewDdl = computed(() =>
+  Boolean(draft.sourceDataSourceId && draft.sourceTable?.trim() && draft.targetDataSourceId && draft.targetTable?.trim()),
+);
+
+watch(isNoPkLocked, (locked) => {
+  if (locked && draft.syncMode !== 'FullOverwrite') draft.syncMode = 'FullOverwrite';
+});
+
+function buildAutoMappings(srcCols: TableSchemaResponse['columns'], tgtCols?: TableSchemaResponse['columns']): ColumnMapping[] {
+  const tgtByLower = new Map<string, string>();
+  for (const col of tgtCols ?? []) if (col.name) tgtByLower.set(col.name.toLowerCase(), col.name);
+  return (srcCols ?? []).map((col) => {
+    const src = col.name ?? '';
+    return { sourceColumn: src, targetColumn: tgtByLower.get(src.toLowerCase()) ?? src, isIncluded: true, targetTypeOverride: null, defaultValueWhenNull: null };
+  });
+}
+
+async function fetchTables(dsId: string, schema: string | null | undefined, side: 'source' | 'target') {
+  const flag = side === 'source' ? loadingSource : loadingTarget;
+  flag.value = true;
+  try {
+    const res = await apiClient.GET('/api/datasources/{id}/tables', {
+      params: { path: { id: dsId }, query: { schema: schema?.trim() || undefined, environmentKey: props.environmentKey || undefined } },
+    });
+    const list = unwrapApiResponse(res) ?? [];
+    if (side === 'source') sourceTables.value = list;
+    else targetTables.value = list;
+  } catch (err) {
+    message.error(extractErrorMessage(err, `加载${side === 'source' ? '源' : '目标'}表列表失败`));
+  } finally {
+    flag.value = false;
+  }
+}
+
+async function fetchTableSchema(dsId: string, tableName: string, schema?: string | null): Promise<TableSchemaResponse> {
+  const res = await apiClient.GET('/api/datasources/{id}/tables/{tableName}/schema', {
+    params: { path: { id: dsId, tableName }, query: { schema: schema?.trim() || undefined, environmentKey: props.environmentKey || undefined } },
+  });
+  return unwrapApiResponse(res);
+}
+
+async function loadSourceSchema(rebuildMappings: boolean) {
+  if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) { sourceSchemaInfo.value = null; return; }
+  loadingSource.value = true;
+  try {
+    const info = await fetchTableSchema(draft.sourceDataSourceId, draft.sourceTable.trim(), draft.sourceSchema);
+    sourceSchemaInfo.value = info;
+    if (rebuildMappings || !draft.columnMappings?.length) {
+      draft.columnMappings = buildAutoMappings(info.columns, targetSchemaInfo.value?.columns);
+    }
+  } catch (err) {
+    sourceSchemaInfo.value = null;
+    message.error(extractErrorMessage(err, '探查源表元数据失败'));
+  } finally {
+    loadingSource.value = false;
+  }
+}
+
+async function loadTargetSchemaIfExists() {
+  const table = draft.targetTable?.trim();
+  if (!draft.targetDataSourceId || !table || !targetTables.value.some((t) => t.tableName.toLowerCase() === table.toLowerCase())) {
+    targetSchemaInfo.value = null;
+    return;
+  }
+  try {
+    targetSchemaInfo.value = await fetchTableSchema(draft.targetDataSourceId, table, draft.targetSchema);
+  } catch {
+    targetSchemaInfo.value = null;
+  }
+}
+
+function handleSourceDsChange(id: string | null) {
+  draft.sourceDataSourceId = id ?? ''; draft.sourceTable = ''; sourceTables.value = []; sourceSchemaInfo.value = null;
+  if (id) { draft.sourceSchema = dsStore.byId(id)?.defaultSchema ?? null; void fetchTables(id, draft.sourceSchema, 'source'); }
+}
+function handleSourceTableChange(tableName: string | null) {
+  draft.sourceTable = tableName ?? '';
+  const match = sourceTables.value.find((t) => t.tableName === tableName);
+  if (match?.schemaName) draft.sourceSchema = match.schemaName;
+  if (tableName && !draft.targetTable) draft.targetTable = tableName;
+  void loadSourceSchema(true);
+}
+function handleTargetDsChange(id: string | null) {
+  draft.targetDataSourceId = id ?? ''; targetTables.value = []; targetSchemaInfo.value = null;
+  if (id) { draft.targetSchema = dsStore.byId(id)?.defaultSchema ?? null; void fetchTables(id, draft.targetSchema, 'target').then(() => loadTargetSchemaIfExists()); }
+}
+const buildPlanRequest = (): SchemaPlanRequest => ({
+  sourceDataSourceId: draft.sourceDataSourceId, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable?.trim() ?? '',
+  targetDataSourceId: draft.targetDataSourceId, targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable?.trim() ?? '',
+  environmentKey: props.environmentKey || null, syncMode: draft.syncMode ?? 'FullOverwrite', schemaSyncPolicy: draft.schemaSyncPolicy ?? 'AutoSyncSafeAdditive',
+  logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])], columnMappings: (draft.columnMappings ?? []).map((m) => ({ ...m })),
+  oracleEmptyStringPolicy: draft.oracleEmptyStringPolicy ?? 'RelaxColumnNullability', highPrecisionNumericPolicy: draft.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
+});
+function handleConfirm() {
+  if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) return message.warning('请选择源数据源和源表');
+  if (!draft.targetDataSourceId || !draft.targetTable?.trim()) return message.warning('请选择目标数据源并填写目标表名');
+  if (draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn?.trim()) return message.warning('增量追加模式必须指定水位线列');
+  if (filterSqlError.value) return message.warning(filterSqlError.value);
+  if (!draft.batchSize || draft.batchSize < 1) return message.warning('批次大小必须大于 0');
+  emit('save', {
+    ...draft, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable.trim(),
+    targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable.trim(),
+    parameterizedFilterSql: draft.parameterizedFilterSql?.trim() || null, watermarkColumn: draft.watermarkColumn?.trim() || null,
+    logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])], columnMappings: (draft.columnMappings ?? []).map((m) => ({ ...m })),
+  });
+  emit('update:show', false);
+}
+watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
+  if (!visible || !incoming) return;
+  Object.assign(draft, {
+    id: incoming.id ?? null, executionStage: incoming.executionStage ?? 1, isEnabled: incoming.isEnabled ?? true,
+    sourceDataSourceId: incoming.sourceDataSourceId ?? '', sourceSchema: incoming.sourceSchema ?? null, sourceTable: incoming.sourceTable ?? '',
+    parameterizedFilterSql: incoming.parameterizedFilterSql ?? null, targetDataSourceId: incoming.targetDataSourceId ?? '',
+    targetSchema: incoming.targetSchema ?? null, targetTable: incoming.targetTable ?? '', syncMode: incoming.syncMode ?? 'FullOverwrite',
+    schemaSyncPolicy: incoming.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: incoming.batchSize ?? props.defaultBatchSize ?? DEFAULT_BATCH_SIZE,
+    maxBatchBytes: incoming.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES, watermarkColumn: incoming.watermarkColumn ?? null,
+    lastWatermarkValue: incoming.lastWatermarkValue ?? null, resetWatermark: incoming.resetWatermark ?? false,
+    logicalKeyColumns: [...(incoming.logicalKeyColumns ?? [])], columnMappings: (incoming.columnMappings ?? []).map((m) => ({ ...m })),
+    oracleEmptyStringPolicy: incoming.oracleEmptyStringPolicy ?? 'RelaxColumnNullability', highPrecisionNumericPolicy: incoming.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
+  });
+  customBatchMode.value = !BATCH_SIZE_PRESETS.includes((draft.batchSize ?? DEFAULT_BATCH_SIZE) as 1000 | 2000 | 5000 | 10000);
+  expandedAdvanced.value = dsStore.byId(draft.sourceDataSourceId)?.engine === 'Oracle' || dsStore.byId(draft.targetDataSourceId)?.engine === 'Oracle' ? ['advanced'] : [];
+  sourceSchemaInfo.value = null; targetSchemaInfo.value = null;
+  if (draft.sourceDataSourceId) { void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source'); if (draft.sourceTable) void loadSourceSchema(false); }
+  if (draft.targetDataSourceId) void fetchTables(draft.targetDataSourceId, draft.targetSchema, 'target').then(() => loadTargetSchemaIfExists());
+}, { immediate: true });
+</script>
+
+<template>
+  <NDrawer :show="show" :width="680" placement="right" @update:show="(v) => emit('update:show', v)">
+    <NDrawerContent :title="draft.id ? '编辑表同步任务' : '添加表同步任务'" closable>
+      <div class="drawer-sections">
+        <section class="drawer-sec">
+          <h4 class="section-title">1. 源与目标表</h4>
+          <div class="grid-2">
+            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :value="draft.sourceDataSourceId || null" :options="dsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
+            <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="!draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
+            <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
+            <div class="field"><label>目标数据源 *</label><NSelect size="small" filterable :value="draft.targetDataSourceId || null" :options="dsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" /></div>
+            <div class="field"><label>目标 Schema</label><NInput v-model:value="draft.targetSchema" size="small" class="mono" placeholder="留空默认" /></div>
+            <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
+          </div>
+          <div v-if="sourceSchemaInfo" class="meta-pills">
+            <NTag size="small" :bordered="false" :type="sourceSchemaInfo.hasPrimaryKey ? 'info' : 'warning'">{{ sourceSchemaInfo.hasPrimaryKey ? `PK: ${(sourceSchemaInfo.primaryKeyColumnNames ?? []).join(', ')}` : '无物理主键' }}</NTag>
+            <NTag v-if="sourceSchemaInfo.autoIncrementColumnName" size="small" :bordered="false" type="success">自增: {{ sourceSchemaInfo.autoIncrementColumnName }}</NTag>
+            <NTag v-if="sourceSchemaInfo.currentMaxAutoIncrementValue != null" size="small" :bordered="false" class="mono">MaxID: {{ sourceSchemaInfo.currentMaxAutoIncrementValue }}</NTag>
+            <span class="muted-text tabular-nums">共 {{ sourceSchemaInfo.columns?.length ?? 0 }} 列</span>
+          </div>
+        </section>
+
+        <section class="drawer-sec">
+          <h4 class="section-title">2. 同步策略与批次</h4>
+          <NAlert v-if="isNoPkLocked" type="warning" :bordered="false">源表无物理主键且未指定逻辑键，已锁定为「全量覆盖」并禁用增量追加与增量合并；指定逻辑键后可解锁。</NAlert>
+          <div class="grid-2">
+            <div class="field">
+              <label>同步模式</label>
+              <NRadioGroup :value="draft.syncMode ?? 'FullOverwrite'" size="small" @update:value="(v: SyncMode) => (draft.syncMode = v)">
+                <NRadioButton v-for="opt in SYNC_MODE_OPTIONS" :key="opt.value" :value="opt.value" :disabled="isNoPkLocked && opt.value !== 'FullOverwrite'">{{ opt.label }}</NRadioButton>
+              </NRadioGroup>
+              <span v-if="draft.syncMode === 'FullOverwrite'" class="muted-text">采用影子临时表原子置换，中途失败不损毁生产表</span>
+            </div>
+            <div class="field"><label>表结构同步策略</label><NSelect v-model:value="draft.schemaSyncPolicy" size="small" :options="schemaPolicyOptions" /></div>
+            <div class="field"><label>逻辑主键列（无物理主键时解锁增量）</label><NSelect v-model:value="draft.logicalKeyColumns" size="small" multiple filterable clearable :options="sourceColumnOptions" placeholder="可选，替代物理主键" /></div>
+            <div class="field"><label>水位线列 {{ draft.syncMode === 'IncrementalAppend' ? '*（增量追加必填）' : '（可选）' }}</label><NSelect v-model:value="draft.watermarkColumn" size="small" filterable clearable :options="sourceColumnOptions" placeholder="如 updated_at / id" :status="draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn ? 'error' : undefined" /></div>
+          </div>
+          <div v-if="draft.id && draft.lastWatermarkValue" class="watermark-bar">
+            <span class="muted-text">当前水位线：<code class="mono">{{ draft.lastWatermarkValue }}</code></span>
+            <NSpace :size="6" align="center"><span class="muted-text">保存时重置</span><NSwitch v-model:value="draft.resetWatermark" size="small" /></NSpace>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>单批行数 (BatchSize)</label>
+              <NSpace :size="6" align="center" :wrap="true">
+                <NButton v-for="p in BATCH_SIZE_PRESETS" :key="p" size="tiny" :type="!customBatchMode && draft.batchSize === p ? 'primary' : 'default'" :secondary="customBatchMode || draft.batchSize !== p" @click="() => { customBatchMode = false; draft.batchSize = p; }">{{ p }}</NButton>
+                <NButton size="tiny" :type="customBatchMode ? 'primary' : 'default'" :secondary="!customBatchMode" @click="customBatchMode = true">自定义</NButton>
+                <NInputNumber v-if="customBatchMode" v-model:value="draft.batchSize" size="tiny" :min="1" :max="100000" style="width: 92px" />
+              </NSpace>
+            </div>
+            <div class="field"><label>单批内存上限 (MiB，默认 32)</label><NInputNumber v-model:value="maxBatchMiB" size="small" :min="1" :max="256" /></div>
+          </div>
+          <div class="field">
+            <label>源表过滤条件（无需写 WHERE，严禁分号/注释/DDL）</label>
+            <NInput v-model:value="draft.parameterizedFilterSql" size="small" class="mono" clearable placeholder="例如：is_deleted = 0 AND tenant_id = 1001" :status="filterSqlError ? 'error' : undefined" />
+            <span v-if="filterSqlError" class="err-hint">{{ filterSqlError }}</span>
+          </div>
+          <NCollapse v-model:expanded-names="expandedAdvanced">
+            <NCollapseItem title="高级方言兼容策略（Oracle 空串 / 超长高精度数值）" name="advanced">
+              <div class="grid-2">
+                <div class="field"><label>Oracle 空字符串策略</label><NSelect v-model:value="draft.oracleEmptyStringPolicy" size="small" :options="oraclePolicyOptions" /></div>
+                <div class="field"><label>高精度数值策略 (&gt;28 位)</label><NSelect v-model:value="draft.highPrecisionNumericPolicy" size="small" :options="highPrecisionOptions" /></div>
+              </div>
+            </NCollapseItem>
+          </NCollapse>
+        </section>
+
+        <section class="drawer-sec">
+          <h4 class="section-title">3. 字段映射与类型覆盖</h4>
+          <ColumnMappingTable :model-value="draft.columnMappings ?? []" :source-columns="sourceSchemaInfo?.columns ?? []" :target-columns="targetSchemaInfo?.columns ?? []" @update:model-value="(v) => (draft.columnMappings = v)" />
+        </section>
+      </div>
+      <template #footer>
+        <div class="drawer-footer">
+          <NButton size="small" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl', buildPlanRequest())"><template #icon><FileCode2 :size="14" /></template>预览目标表 DDL</NButton>
+          <div class="drawer-footer-actions">
+            <NButton size="small" @click="emit('update:show', false)">取消</NButton>
+            <NButton size="small" type="primary" :disabled="Boolean(filterSqlError)" @click="handleConfirm">确定</NButton>
+          </div>
+        </div>
+      </template>
+    </NDrawerContent>
+  </NDrawer>
+</template>
+
+<style scoped>
+.drawer-sections { display: flex; flex-direction: column; gap: 15px; }
+.drawer-sec { display: flex; flex-direction: column; gap: 8px; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.meta-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--bg-surface-muted); border: 1px solid var(--border-color); }
+.watermark-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--status-warning-bg); color: var(--status-warning-fg); font-size: 12px; }
+.err-hint { font-size: 12px; color: var(--status-error-fg); }
+</style>

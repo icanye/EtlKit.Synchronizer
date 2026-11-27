@@ -13,9 +13,10 @@
 - **JSON 序列化约定**：
   - 属性命名统一使用 **`camelCase`**（如 `environmentKey`、`batchSize`）；
   - 所有枚举类型统一使用 **`JsonStringEnumConverter`** 序列化为可读字符串（如 `"SqlServer"`、`"FullOverwrite"`、`"AutoSyncSafeAdditive"`），方便前端表单直连与调试阅读；
+  - 启用 **`JsonIgnoreCondition.WhenWritingNull`**：响应体中值为 `null` 的属性会被直接省略，前端必须按可选/`undefined` 安全读取可空字段；
   - 时间字段统一采用 **UTC ISO-8601** 格式（如 `"2026-11-25T03:30:00Z"`）。
 - **标准错误响应（RFC 9457 `ProblemDetails`）**：
-  - `400 Bad Request`：DTO 参数校验失败、非法连接选项、无主键表配置了 `IncrementalUpsert`、缺失 `${VAR}` 环境变量等；
+  - `400 Bad Request`：DTO 参数校验失败、非法连接选项、无主键表未指定 `logicalKeyColumns` 却配置了增量模式、缺失 `${VAR}` 环境变量等；
   - `404 Not Found`：指定环境、数据源、作业或运行记录不存在；
   - `409 Conflict`：名称/Key 唯一键冲突、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
   - `502 Bad Gateway` / `504 Gateway Timeout`：目标/源数据库连接测试失败或 DDL 执行异常（在 `detail` 中返回已脱敏的数据库错误与诊断信息）。
@@ -25,7 +26,7 @@
 ## 2. 环境变量插值 (`${VAR}`) 与密码脱敏规则
 
 ### 2.1 `${VAR}` 动态插值 (`IEnvironmentInterpolator`)
-数据源配置中的 `host`、`databaseName`、`defaultSchema`、`username` 以及 `options.extraSafeParameters` 的值均支持 `${VAR_NAME}` 占位符语法：
+数据源配置中的 `host`、`databaseName`、`defaultSchema`、`username`、`options.extraSafeParameters` 的值以及 `options.doris.beHostMap` 的键值均支持 `${VAR_NAME}` 占位符语法：
 - 当执行连接测试、表结构探查或同步作业时，后端按当前指定的 `environmentKey`（优先级：手动触发覆盖值 > `SyncJob.environmentKey` > `DataSourceProfile.environmentKey`）加载 `EnvironmentProfile.variables` 字典进行替换。
 - 若存在未定义的 `${VAR_NAME}`，立即中止连接并返回 `400 ProblemDetails`，明确指出缺失的变量名列表。
 
@@ -75,8 +76,8 @@
 | `POST` | `/api/datasources` | 创建数据源（密码加密入库，校验安全参数白名单） |
 | `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码） |
 | `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源 |
-| `POST` | `/api/datasources/test` | 保存前临时测试未落盘的数据源连接可用性与服务端版本 |
-| `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 下的连通性（Doris 同时探测 FE SQL `:9030` 与存活 BE 节点数） |
+| `POST` | `/api/datasources/test` | 保存前临时测试未落盘的数据源连接可用性与服务端版本（常规数据库连接失败返回 `200` 及 `{ isSuccess: false, errorMessage }`） |
+| `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 或 JSON `{ "environmentKey": "Prod" }` 下的连通性（返回 `ConnectionTestResult`，含引擎专属 `capabilities`：Doris 返回 `alive_be_count`、`recommended_replication_num`、`fe_http_port`、`be_http_port`；MySQL 返回 `local_infile`、`max_allowed_packet`、`trusted_for_local_infile`） |
 
 **创建数据源请求示例 (`POST /api/datasources`)**：
 ```json
@@ -118,9 +119,9 @@
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET` | `/api/datasources/{id}/tables` | 列出数据源下的所有表（支持 `?schema=dbo&environmentKey=Prod`） |
-| `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | 探查单表完整列结构、主键顺序、自增属性、规范化类型与当前最大自增值 |
-| `POST` | `/api/schema/plan` | 对比源表与目标表（或生成全新同构/异构 `CREATE TABLE` DDL），返回 `SchemaSyncPlan` 及 `isDestructive` 风险评估 |
-| `POST` | `/api/schema/apply` | 在目标库执行经确认的建表或增量 `ALTER TABLE` 计划（传入 `allowDestructive: false/true`） |
+| `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | 探查单表完整列结构、主键顺序、自增属性、规范化类型与当前最大自增值（支持 `?schema=dbo&environmentKey=Prod`） |
+| `POST` | `/api/schema/plan` | 对比源表与目标表（或生成全新同构/异构 `CREATE TABLE` DDL），返回 `SchemaSyncPlan`（含 `effectiveTargetSchema`）及 `isDestructive` 风险评估 |
+| `POST` | `/api/schema/apply` | 在目标库执行经确认的安全建表或增量 `ALTER TABLE` 计划（当 `canProceed === false` 即存在破坏性或策略阻断差异时，无论 `allowDestructive` 为何值均返回 `409 Conflict` 熔断） |
 
 **表结构计划响应示例 (`POST /api/schema/plan`)**：
 ```json
@@ -154,6 +155,12 @@
       "sqlStatement": "..."
     }
   ],
+  "effectiveTargetSchema": {
+    "engine": "Doris",
+    "schemaName": "ods_mall",
+    "tableName": "orders",
+    "columns": []
+  },
   "warnings": []
 }
 ```
@@ -170,9 +177,9 @@
 | `POST` | `/api/jobs/{id}/update` | 更新同步作业及子表任务列表，实时热重载 Cron 调度计划 |
 | `POST` | `/api/jobs/{id}/enabled` | 快捷启停作业定时调度（`{ "isEnabled": true }`） |
 | `POST` | `/api/jobs/{id}/delete` | 删除同步作业（若有活跃运行先拒绝或提示取消） |
-| `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持可选覆盖 `{ "environmentKey": "Test" }`），返回 `202 Accepted` 及新创建的 `runId` |
+| `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持 `?environmentKey=Test` 或可选 JSON `{ "environmentKey": "Test" }`），返回 `202 Accepted` 及完整 `SyncRunSummaryResponse` |
 
-**创建同步作业请求示例 (`POST /api/jobs`)**：
+**创建/更新同步作业请求示例 (`POST /api/jobs` / `POST /api/jobs/{id}/update`)**：
 ```json
 {
   "name": "订单中心 SQLServer -> Doris 增量同步",
@@ -186,7 +193,9 @@
   "continueOnStageFailure": false,
   "tasks": [
     {
+      "id": "33333333-3333-3333-3333-333333333333",
       "executionStage": 1,
+      "isEnabled": true,
       "sourceDataSourceId": "11111111-1111-1111-1111-111111111111",
       "sourceSchema": "dbo",
       "sourceTable": "Orders",
@@ -199,11 +208,13 @@
       "batchSize": 2000,
       "maxBatchBytes": 33554432,
       "watermarkColumn": "UpdatedAt",
+      "lastWatermarkValue": null,
+      "resetWatermark": false,
       "logicalKeyColumns": [],
       "columnMappings": [
-        { "sourceColumn": "OrderId", "targetColumn": "order_id" },
-        { "sourceColumn": "BuyerName", "targetColumn": "buyer_name" },
-        { "sourceColumn": "UpdatedAt", "targetColumn": "updated_at" }
+        { "sourceColumn": "OrderId", "targetColumn": "order_id", "isIncluded": true },
+        { "sourceColumn": "BuyerName", "targetColumn": "buyer_name", "isIncluded": true },
+        { "sourceColumn": "UpdatedAt", "targetColumn": "updated_at", "isIncluded": true }
       ],
       "oracleEmptyStringPolicy": "RelaxColumnNullability",
       "highPrecisionNumericPolicy": "PassThroughAsStringOrRound"
@@ -211,6 +222,7 @@
   ]
 }
 ```
+> 注：更新作业（`POST /api/jobs/{id}/update`）时务必原样回传已有任务的 `id`（且 `resetWatermark: false`），否则后端将视作新任务而无法继承原有的 `lastWatermarkValue`。
 
 ---
 
@@ -218,34 +230,34 @@
 
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/runs` | 分页查询运行历史（支持 `?jobId=...&status=Running&page=1&pageSize=20`） |
-| `GET` | `/api/runs/{runId}` | 查询单次 `SyncRun` 汇总及每张表的 `SyncTableRunLog` 实时读写行数、批次计数、序列校准值、心跳时间与错误诊断摘要 |
-| `POST` | `/api/runs/{runId}/cancel` | 立即向正在排队或执行中的 `runId` 发送协作式取消信号，中断底层读写流 |
+| `GET` | `/api/runs` | 分页查询运行历史（支持 `?jobId=...&status=Running&page=1&pageSize=20`，`page >= 1`，`pageSize` 范围 `1..200`，返回 `PagedRunsResponse: { items, totalCount, page, pageSize }`） |
+| `GET` | `/api/runs/{runId}` | 查询单次 `SyncRun` 汇总（含运行级 `errorSummary` / `diagnosticExcerpt`）及每张表的 `SyncTableRunLog` 实时读写行数、批次计数、推进水位线、序列校准值、心跳时间与错误诊断摘要 |
+| `POST` | `/api/runs/{runId}/cancel` | 立即向正在排队或执行中的 `runId` 发送协作式取消信号，中断底层读写流，返回 `CancelRunResponse: { runId, cancelSignaled, status }` |
 
 ---
 
 ## 4. Phase 2 独立前端 (`Vue 3 latest`) 集成指南
 
-后端 Phase 1 稳定后，独立前端置于仓库根目录 `web/` 下，按以下规范与本契约无感咬合：
+后端 Phase 1 稳定后，独立前端置于仓库根目录 `web/` 下，详细页面与交互设计见 [frontend-design.md](./frontend-design.md)，按以下规范与本契约无感咬合：
 
-1. **推荐前端技术栈**：
+1. **已确认前端技术栈**：
    - 核心框架：`Vue 3.5+` (`<script setup lang="ts">`) + `Vite 6+` + `TypeScript 5+`
    - 状态与数据请求：`Pinia` + **`openapi-typescript` & `openapi-fetch`**
-   - UI 组件库：`Element Plus` 或 `Naive UI`（适合高密度多列字段映射表格、Cron 编辑器与 DDL 代码高亮预览）
+   - UI 组件库：**`Naive UI`**（适配高密度多列字段映射表格、轻量抽屉与 DDL/8 KB 日志等宽展示）
 2. **契约驱动强类型代码生成（禁止手写重复接口类型）**：
-   在 `web/package.json` 中配置脚本：
+   在 `web/package.json` 中配置脚本（对齐 `launchSettings.json` 默认 HTTP 端口 `54921`）：
    ```json
    {
      "scripts": {
-       "api:gen": "openapi-typescript http://localhost:5000/openapi/v1.json -o src/api/schema.d.ts"
+       "api:gen": "openapi-typescript http://localhost:54921/openapi/v1.json -o src/api/schema.d.ts"
      }
    }
    ```
    一旦后端修改 DTO 或路由，执行 `npm run api:gen`，TypeScript 编译器即可在编译期捕获所有前后端字段不匹配问题。
 3. **开发环境 Vite 代理配置**：
-   在 `web/vite.config.ts` 中将 `/api`、`/openapi`、`/health` 代理至后端本地端口，避免开发环境繁琐的 CORS 配置。
+   在 `web/vite.config.ts` 中将 `/api`、`/openapi`、`/scalar`、`/health` 代理至 `http://localhost:54921`（支持 `VITE_API_TARGET` 覆盖），避免开发环境繁琐的 CORS 配置。
 4. **前端关键交互约束**：
-   - **密码框交互**：编辑数据源时若 `hasPassword === true`，密码输入框显示占位提示“已保存加密密码，留空保持不变”，未改动时提交 `password: null`；
+   - **密码框交互**：编辑数据源时若 `hasPassword === true`，密码输入框保持空白并显示占位提示“已加密，留空不修改”，未改动时提交 `password: null`；
    - **批次大小预设与自定义**：提供快捷分段选项 `1000` / `2000`（默认）/ `5000` / `10000` 及自定义输入；
-   - **无主键表防呆联动**：当 `/api/datasources/{id}/tables/{table}/schema` 返回该源表无主键列时，若用户未在界面勾选 `logicalKeyColumns`，自动禁用 `IncrementalUpsert` 选项并锁定为 `FullOverwrite`；
-   - **DDL 预览确认弹窗**：调用 `/api/schema/plan` 返回 `hasDestructiveChanges === true` 或首次异构建表时，弹出 SQL 预览框供用户审阅确认后再执行。
+   - **无主键表防呆联动**：当 `/api/datasources/{id}/tables/{table}/schema` 返回该源表无主键列且用户未指定 `logicalKeyColumns` 时，前端自动锁定为 `FullOverwrite` 并禁用 `IncrementalUpsert` 与 `IncrementalAppend`（与后端 `SyncTableTask.ValidateAgainstSourceSchema` 完全一致）；
+   - **DDL 预览确认与 409 熔断**：调用 `/api/schema/plan` 返回 `canProceed === true` 且含安全操作时由用户勾选确认后再调用 `/api/schema/apply`；当 `canProceed === false`（存在破坏性或策略阻断差异）时以红色警示阻断自动执行。
