@@ -25,6 +25,22 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
     [GeneratedRegex(@"\bTABLESPACE\s+""?[^""\s]+""?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TablespaceClauseRegex();
 
+    [GeneratedRegex(
+        @"^\s*CREATE\s+TABLE\s+(?:(?:""(?:[^""]|"""")+""|[A-Za-z0-9_$#]+)\s*\.\s*)?(?:""(?:[^""]|"""")+""|[A-Za-z0-9_$#]+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CreateTableHeaderRegex();
+
+    [GeneratedRegex(
+        @"\bCONSTRAINT\s+(?:""(?:[^""]|"""")+""|[A-Za-z0-9_$#]+)\s+(?=(?:PRIMARY\s+KEY|UNIQUE|CHECK|NOT\s+NULL)\b)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NamedConstraintPrefixRegex();
+
+    [GeneratedRegex(@"\bSTART\s+WITH\s+\d+\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex IdentityStartWithRegex();
+
+    [GeneratedRegex(@"\bGENERATED\s+BY\s+DEFAULT\s+AS\s+IDENTITY\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GeneratedByDefaultRegex();
+
     /// <summary>
     /// 初始化 <see cref="OracleSchemaProvider"/> 实例。
     /// </summary>
@@ -94,15 +110,16 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
                 LatencyMs = sw.ElapsedMilliseconds
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             sw.Stop();
-            _logger.LogWarning("Oracle 数据源 '{DataSource}' 连通性测试失败: {Message}", connection.DataSourceName, ex.Message);
+            string safeMessage = SqlDialectHelper.SanitizeErrorMessage(ex.Message, connection.DecryptedPassword);
+            _logger.LogWarning("Oracle 数据源 '{DataSource}' 连通性测试失败: {Message}", connection.DataSourceName, safeMessage);
             return new ConnectionTestResult
             {
                 IsSuccess = false,
                 LatencyMs = sw.ElapsedMilliseconds,
-                ErrorMessage = $"Oracle 连接失败：{ex.Message}"
+                ErrorMessage = $"Oracle 连接失败：{safeMessage}"
             };
         }
     }
@@ -203,12 +220,28 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
         SqlDialectHelper.ValidateIdentifier(tableName, nameof(tableName));
         string owner = ResolveEffectiveOwner(connection, schemaName);
 
-        const string sql = """
+        // 必须 INNER JOIN ALL_TABLES 排除视图，且优先执行精确大小写匹配；
+        // 仅当精确匹配无结果时才回退大小写无关匹配并限定单张物理表，杜绝同 Schema 下 "Orders" 与 "ORDERS" 串表合并。
+        await using var conn = new OracleConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        var exactResult = await QueryTableColumnsAsync(conn, owner, tableName, exactMatch: true, connection.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
+        if (exactResult is not null)
+        {
+            return exactResult;
+        }
+
+        return await QueryTableColumnsAsync(conn, owner, tableName, exactMatch: false, connection.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
+    }
+
+    internal static string BuildInspectTableColumnsSql(bool exactMatch) => exactMatch
+        ? """
             SELECT
                 c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE,
                 c.CHAR_LENGTH, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE,
                 c.NULLABLE, ic.GENERATION_TYPE, pk.POSITION, cc.COMMENTS
-            FROM ALL_TAB_COLUMNS c
+            FROM ALL_TABLES t
+            INNER JOIN ALL_TAB_COLUMNS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
             LEFT JOIN ALL_TAB_IDENTITY_COLS ic ON ic.OWNER = c.OWNER AND ic.TABLE_NAME = c.TABLE_NAME AND ic.COLUMN_NAME = c.COLUMN_NAME
             LEFT JOIN (
                 SELECT acc.OWNER, acc.TABLE_NAME, acc.COLUMN_NAME, acc.POSITION
@@ -217,14 +250,46 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
                 WHERE ac.CONSTRAINT_TYPE = 'P'
             ) pk ON pk.OWNER = c.OWNER AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
             LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME
-            WHERE (c.OWNER = :owner OR UPPER(c.OWNER) = UPPER(:owner))
-              AND (c.TABLE_NAME = :tbl OR UPPER(c.TABLE_NAME) = UPPER(:tbl))
+            WHERE t.OWNER = :owner
+              AND t.TABLE_NAME = :tbl
             ORDER BY c.COLUMN_ID
+            """
+        : """
+            SELECT
+                c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE,
+                c.CHAR_LENGTH, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE,
+                c.NULLABLE, ic.GENERATION_TYPE, pk.POSITION, cc.COMMENTS
+            FROM ALL_TABLES t
+            INNER JOIN ALL_TAB_COLUMNS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
+            LEFT JOIN ALL_TAB_IDENTITY_COLS ic ON ic.OWNER = c.OWNER AND ic.TABLE_NAME = c.TABLE_NAME AND ic.COLUMN_NAME = c.COLUMN_NAME
+            LEFT JOIN (
+                SELECT acc.OWNER, acc.TABLE_NAME, acc.COLUMN_NAME, acc.POSITION
+                FROM ALL_CONSTRAINTS ac
+                INNER JOIN ALL_CONS_COLUMNS acc ON acc.OWNER = ac.OWNER AND acc.CONSTRAINT_NAME = ac.CONSTRAINT_NAME
+                WHERE ac.CONSTRAINT_TYPE = 'P'
+            ) pk ON pk.OWNER = c.OWNER AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
+            LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME
+            WHERE UPPER(t.OWNER) = UPPER(:owner)
+              AND UPPER(t.TABLE_NAME) = UPPER(:tbl)
+            ORDER BY
+                CASE WHEN t.OWNER = :owner THEN 0 ELSE 1 END,
+                CASE WHEN t.TABLE_NAME = UPPER(:tbl) THEN 0 ELSE 1 END,
+                t.OWNER, t.TABLE_NAME, c.COLUMN_ID
             """;
 
-        await using var conn = new OracleConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var cmd = new OracleCommand(sql, conn) { BindByName = true, CommandTimeout = connection.EffectiveCommandTimeoutSeconds };
+    private static async Task<TableSchema?> QueryTableColumnsAsync(
+        OracleConnection conn,
+        string owner,
+        string tableName,
+        bool exactMatch,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
+        await using var cmd = new OracleCommand(BuildInspectTableColumnsSql(exactMatch), conn)
+        {
+            BindByName = true,
+            CommandTimeout = timeoutSeconds
+        };
         cmd.Parameters.Add(new OracleParameter("owner", owner));
         cmd.Parameters.Add(new OracleParameter("tbl", tableName));
 
@@ -235,8 +300,20 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            actualOwner ??= reader.GetString(0);
-            actualTable ??= reader.GetString(1);
+            string rowOwner = reader.GetString(0);
+            string rowTable = reader.GetString(1);
+
+            if (actualOwner is null)
+            {
+                actualOwner = rowOwner;
+                actualTable = rowTable;
+            }
+            else if (!string.Equals(actualOwner, rowOwner, StringComparison.Ordinal) ||
+                     !string.Equals(actualTable, rowTable, StringComparison.Ordinal))
+            {
+                // 大小写无关回退命中多张大小写同名表时，严格只保留排序最优先的第一张物理表，杜绝串表合并列
+                break;
+            }
 
             string dataType = reader.GetString(4).ToUpperInvariant();
             int? charLen = await reader.IsDBNullAsync(5, ct).ConfigureAwait(false) ? null : Convert.ToInt32(reader.GetDecimal(5), CultureInfo.InvariantCulture);
@@ -309,7 +386,7 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
 
         if (!string.IsNullOrWhiteSpace(sourceSchema.NativeCreateTableDdl))
         {
-            return NormalizeMetadataDdl(sourceSchema.NativeCreateTableDdl, sourceSchema.SchemaName, sourceSchema.TableName, targetOwner, targetTableName);
+            return NormalizeMetadataDdl(sourceSchema.NativeCreateTableDdl, targetOwner, targetTableName, autoIncrementSeed);
         }
 
         if (sourceConnection is not null && !string.IsNullOrWhiteSpace(sourceConnection.Host))
@@ -344,10 +421,10 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
                 string? rawDdl = Convert.ToString(await ddlCmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
                 if (!string.IsNullOrWhiteSpace(rawDdl))
                 {
-                    return NormalizeMetadataDdl(rawDdl, sourceSchema.SchemaName, sourceSchema.TableName, targetOwner, targetTableName);
+                    return NormalizeMetadataDdl(rawDdl, targetOwner, targetTableName, autoIncrementSeed);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogDebug(ex, "DBMS_METADATA.GET_DDL 提取受限，回退基于目录列定义拼装同构 Oracle CREATE TABLE");
             }
@@ -479,18 +556,42 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
             ? schemaOverride
             : (!string.IsNullOrWhiteSpace(connection.DefaultSchema) ? connection.DefaultSchema : connection.Username.ToUpperInvariant());
 
-    private string NormalizeMetadataDdl(string rawDdl, string? sourceOwner, string sourceTable, string targetOwner, string targetTable)
+    /// <summary>
+    /// 标准化 <c>DBMS_METADATA.GET_DDL</c> 返回的同构建表 DDL：
+    /// 1. 强制改写 <c>GENERATED ALWAYS</c> 为 <c>GENERATED BY DEFAULT</c>；
+    /// 2. 剥离跨环境表空间子句与具名约束名（避免同 Schema 克隆触发 <c>ORA-02264</c> 约束重名）；
+    /// 3. 无论 <c>sourceOwner</c> 是否为空，均通过正则强制替换为目标 <c>"OWNER"."TABLE"</c>；
+    /// 4. 若提供 <paramref name="autoIncrementSeed"/>，自动校准自增列的 <c>START WITH</c> 初始种子。
+    /// </summary>
+    internal string NormalizeMetadataDdl(string rawDdl, string targetOwner, string targetTable, long? autoIncrementSeed = null)
     {
         string normalized = rawDdl.Trim().TrimEnd('/', ';', ' ', '\r', '\n');
         normalized = GeneratedAlwaysRegex().Replace(normalized, "GENERATED BY DEFAULT AS IDENTITY");
         normalized = TablespaceClauseRegex().Replace(normalized, string.Empty);
 
-        if (!string.IsNullOrWhiteSpace(sourceOwner))
+        // 强制正则替换建表头部的目标属主与表名（彻底解决 sourceOwner 为空时跳过替换的问题）
+        normalized = CreateTableHeaderRegex().Replace(
+            normalized,
+            $"CREATE TABLE {QuoteIdentifier(targetOwner)}.{QuoteIdentifier(targetTable)}",
+            count: 1);
+
+        // 剥离具名约束前缀（如 CONSTRAINT "PK_ORDERS" PRIMARY KEY -> PRIMARY KEY），避免同 Schema 克隆报 ORA-02264 名称冲突
+        normalized = NamedConstraintPrefixRegex().Replace(normalized, string.Empty);
+
+        if (autoIncrementSeed.HasValue)
         {
-            normalized = normalized.Replace(
-                $"{QuoteIdentifier(sourceOwner)}.{QuoteIdentifier(sourceTable)}",
-                $"{QuoteIdentifier(targetOwner)}.{QuoteIdentifier(targetTable)}",
-                StringComparison.OrdinalIgnoreCase);
+            long safeSeed = Math.Max(1L, autoIncrementSeed.Value);
+            if (IdentityStartWithRegex().IsMatch(normalized))
+            {
+                normalized = IdentityStartWithRegex().Replace(normalized, $"START WITH {safeSeed}", count: 1);
+            }
+            else if (GeneratedByDefaultRegex().IsMatch(normalized))
+            {
+                normalized = GeneratedByDefaultRegex().Replace(
+                    normalized,
+                    $"GENERATED BY DEFAULT AS IDENTITY (START WITH {safeSeed})",
+                    count: 1);
+            }
         }
 
         return normalized.Trim();
@@ -526,12 +627,17 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
         _ => dataType
     };
 
-    private static CanonicalDataType MapOracleToCanonicalType(string dataType, int? precision, int? scale) => dataType switch
+    /// <summary>
+    /// 将 Oracle 原生类型与精度映射为标准中间类型：
+    /// <c>NUMBER(5/10/19)</c> 值域分别超过 <see cref="short.MaxValue"/> / <see cref="int.MaxValue"/> / <see cref="long.MaxValue"/>，
+    /// 故严格按 <c>&lt;=4 -&gt; Int16</c>、<c>&lt;=9 -&gt; Int32</c>、<c>&lt;=18 -&gt; Int64</c> 映射，其余归入 <see cref="CanonicalDataType.Decimal"/> 防止读取溢出。
+    /// </summary>
+    internal static CanonicalDataType MapOracleToCanonicalType(string dataType, int? precision, int? scale) => dataType switch
     {
         "NUMBER" when (scale is null or 0) && precision == 1 => CanonicalDataType.Boolean,
-        "NUMBER" when (scale is null or 0) && precision is <= 5 => CanonicalDataType.Int16,
-        "NUMBER" when (scale is null or 0) && precision is <= 10 => CanonicalDataType.Int32,
-        "NUMBER" when (scale is null or 0) && precision is <= 19 => CanonicalDataType.Int64,
+        "NUMBER" when (scale is null or 0) && precision is <= 4 => CanonicalDataType.Int16,
+        "NUMBER" when (scale is null or 0) && precision is <= 9 => CanonicalDataType.Int32,
+        "NUMBER" when (scale is null or 0) && precision is <= 18 => CanonicalDataType.Int64,
         "NUMBER" => CanonicalDataType.Decimal,
         "BINARY_FLOAT" => CanonicalDataType.Float,
         "BINARY_DOUBLE" or "FLOAT" => CanonicalDataType.Double,

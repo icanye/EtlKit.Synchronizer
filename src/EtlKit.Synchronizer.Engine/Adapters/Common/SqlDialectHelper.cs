@@ -14,9 +14,20 @@ namespace EtlKit.Synchronizer.Engine.Adapters.Common;
 public static partial class SqlDialectHelper
 {
     [GeneratedRegex(
-        @"\b(DROP|ALTER|TRUNCATE|DELETE|INSERT|UPDATE|MERGE|EXEC|EXECUTE|CREATE|GRANT|REVOKE|INTO|COPY|CALL)\b",
+        @"\b(DROP|ALTER|TRUNCATE|DELETE|INSERT|UPDATE|MERGE|EXEC|EXECUTE|CREATE|GRANT|REVOKE|INTO|COPY|CALL|UNION|SELECT|WAITFOR|SLEEP|BENCHMARK|LOAD_FILE|OUTFILE|DUMPFILE|OPENROWSET|OPENDATASOURCE|SHUTDOWN)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DangerousSqlKeywordRegex();
+
+    /// <summary>
+    /// 对错误消息或日志文本中的敏感凭据执行统一脱敏替换，防止明文密码外泄至日志或 API 响应。
+    /// </summary>
+    /// <param name="message">原始错误消息。</param>
+    /// <param name="secret">需要隐藏的敏感密码。</param>
+    /// <returns>已脱敏的文本。</returns>
+    public static string SanitizeErrorMessage(string message, string? secret) =>
+        string.IsNullOrEmpty(secret) || string.IsNullOrEmpty(message)
+            ? message
+            : message.Replace(secret, "******", StringComparison.Ordinal);
 
     /// <summary>
     /// 校验数据库标识符（库名、Schema 名、表名、列名）合法性，拒绝空串、超长名称及任何控制字符（如空字节 <c>\0</c> 或换行符）。
@@ -49,7 +60,8 @@ public static partial class SqlDialectHelper
     }
 
     /// <summary>
-    /// 校验任务可选的 <see cref="SyncTableTask.ParameterizedFilterSql"/> 片段，拦截多语句分号、SQL 注释及危险 DDL/DML 关键字。
+    /// 校验任务可选的 <see cref="SyncTableTask.ParameterizedFilterSql"/> 片段，
+    /// 统一拦截多语句分号、各库 SQL 注释（含 MySQL/Doris <c>#</c>）、危险 DDL/DML/子查询/延时关键字以及未闭合引号与不平衡括号。
     /// </summary>
     /// <param name="filterSql">不含前导 <c>WHERE</c> 的过滤表达式。</param>
     /// <returns>安全过滤表达式；为空时返回 <see langword="null"/>。</returns>
@@ -61,21 +73,92 @@ public static partial class SqlDialectHelper
         }
 
         string trimmed = filterSql.Trim();
-        if (trimmed.Contains(';') ||
-            trimmed.Contains("--", StringComparison.Ordinal) ||
-            trimmed.Contains("/*", StringComparison.Ordinal) ||
-            trimmed.Contains("*/", StringComparison.Ordinal) ||
-            trimmed.Contains('\0'))
+        if (trimmed.Contains('\0'))
+        {
+            throw new ArgumentException("ParameterizedFilterSql 严禁包含空字节控制字符。", nameof(filterSql));
+        }
+
+        // 在剥离单引号字符串字面量的同时校验引号闭合与括号严格配平（防止通过 '1=1) UNION SELECT ... WHERE (1=1' 逃逸外层括号）
+        var outsideLiterals = new StringBuilder(trimmed.Length);
+        bool inSingleQuote = false;
+        int parenDepth = 0;
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char ch = trimmed[i];
+            if (inSingleQuote)
+            {
+                if (ch == '\\')
+                {
+                    // 禁止 MySQL 反斜杠转义引号绕过词法边界
+                    throw new ArgumentException("ParameterizedFilterSql 严禁在字符串字面量中使用反斜杠转义。", nameof(filterSql));
+                }
+
+                if (ch == '\'')
+                {
+                    // 标准 SQL 使用双写单引号 '' 表示字面量中的单引号
+                    if (i + 1 < trimmed.Length && trimmed[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    inSingleQuote = false;
+                    outsideLiterals.Append(' ');
+                }
+
+                continue;
+            }
+
+            if (ch == '\'')
+            {
+                inSingleQuote = true;
+                outsideLiterals.Append(' ');
+                continue;
+            }
+
+            if (ch == '(')
+            {
+                parenDepth++;
+            }
+            else if (ch == ')')
+            {
+                parenDepth--;
+                if (parenDepth < 0)
+                {
+                    throw new ArgumentException("ParameterizedFilterSql 存在未匹配的右括号，已拦截括号逃逸注入。", nameof(filterSql));
+                }
+            }
+
+            outsideLiterals.Append(ch);
+        }
+
+        if (inSingleQuote)
+        {
+            throw new ArgumentException("ParameterizedFilterSql 存在未闭合的单引号字符串字面量。", nameof(filterSql));
+        }
+
+        if (parenDepth != 0)
+        {
+            throw new ArgumentException("ParameterizedFilterSql 括号未正确配平。", nameof(filterSql));
+        }
+
+        string nonLiteralSql = outsideLiterals.ToString();
+        if (nonLiteralSql.Contains(';') ||
+            nonLiteralSql.Contains('#') ||
+            nonLiteralSql.Contains("--", StringComparison.Ordinal) ||
+            nonLiteralSql.Contains("/*", StringComparison.Ordinal) ||
+            nonLiteralSql.Contains("*/", StringComparison.Ordinal))
         {
             throw new ArgumentException(
-                "ParameterizedFilterSql 严禁包含分号多语句、SQL 注释符（-- 或 /* */）以及空字节。",
+                "ParameterizedFilterSql 严禁包含分号多语句及 SQL 注释符（--、/* */ 或 #）。",
                 nameof(filterSql));
         }
 
-        if (DangerousSqlKeywordRegex().IsMatch(trimmed))
+        if (DangerousSqlKeywordRegex().IsMatch(nonLiteralSql))
         {
             throw new ArgumentException(
-                "ParameterizedFilterSql 检测到被禁止的 DDL/DML/执行类 SQL 关键字。",
+                "ParameterizedFilterSql 检测到被禁止的 DDL/DML/UNION/SELECT/延时或文件读写类 SQL 关键字。",
                 nameof(filterSql));
         }
 
@@ -84,21 +167,47 @@ public static partial class SqlDialectHelper
 
     /// <summary>
     /// 生成全量覆盖（<see cref="SyncMode.FullOverwrite"/>）专用的影子临时表名，格式为 <c>{target}__stg_{8位随机十六进制}</c>。
+    /// 严格按 UTF-8 字节预算截断前缀，防止中文或多字节表名超出 PostgreSQL（63 字节）/ Oracle（128 字节）标识符上限导致随机后缀丢失。
     /// </summary>
     /// <param name="targetTableName">正式目标表名称。</param>
-    /// <param name="maxIdentifierLength">目标引擎标识符最大字符长度（如 PostgreSQL 为 63）。</param>
-    /// <returns>符合引擎长度限制的唯一影子表名。</returns>
-    public static string BuildStagingTableName(string targetTableName, int maxIdentifierLength = 63)
+    /// <param name="maxIdentifierLength">目标引擎标识符最大 UTF-8 字节长度（如 PostgreSQL 为 63，Oracle 预留至 116）。</param>
+    /// <returns>符合引擎 UTF-8 字节长度限制的唯一影子表名。</returns>
+    public static string BuildStagingTableName(string targetTableName, int maxIdentifierLength = 63) =>
+        BuildBoundedTableName(targetTableName, "__stg_", maxIdentifierLength);
+
+    /// <summary>
+    /// 生成带指定中缀与 8 位随机十六进制后缀、且严格满足 UTF-8 字节上限的辅助表名（如影子表 <c>__stg_</c> 或切换备份表 <c>__bak_</c>）。
+    /// </summary>
+    /// <param name="targetTableName">基础目标表名。</param>
+    /// <param name="infix">固定中缀标识（如 <c>__stg_</c>、<c>__bak_</c>）。</param>
+    /// <param name="maxUtf8Bytes">允许的最大 UTF-8 字节数。</param>
+    /// <returns>UTF-8 字节长度不超过 <paramref name="maxUtf8Bytes"/> 的唯一表名。</returns>
+    internal static string BuildBoundedTableName(string targetTableName, string infix, int maxUtf8Bytes)
     {
         ValidateIdentifier(targetTableName, nameof(targetTableName));
-        ArgumentOutOfRangeException.ThrowIfLessThan(maxIdentifierLength, 20);
+        ArgumentException.ThrowIfNullOrWhiteSpace(infix);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxUtf8Bytes, 20);
 
-        string suffix = $"__stg_{Guid.NewGuid().ToString("N")[..8]}";
-        int maxPrefixLength = maxIdentifierLength - suffix.Length;
-        string safePrefix = targetTableName.Length <= maxPrefixLength
-            ? targetTableName
-            : targetTableName[..maxPrefixLength];
+        string suffix = $"{infix}{Guid.NewGuid().ToString("N")[..8]}";
+        int suffixBytes = Encoding.UTF8.GetByteCount(suffix);
+        int maxPrefixBytes = Math.Max(1, maxUtf8Bytes - suffixBytes);
 
+        // 按 Unicode 标量值（Rune）累加 UTF-8 字节长度截断，既不超字节上限，也不劈裂 UTF-16 代理对
+        var prefixBuilder = new StringBuilder(targetTableName.Length);
+        int usedBytes = 0;
+        foreach (Rune rune in targetTableName.EnumerateRunes())
+        {
+            int runeBytes = rune.Utf8SequenceLength;
+            if (usedBytes + runeBytes > maxPrefixBytes)
+            {
+                break;
+            }
+
+            prefixBuilder.Append(rune);
+            usedBytes += runeBytes;
+        }
+
+        string safePrefix = prefixBuilder.Length > 0 ? prefixBuilder.ToString() : "t";
         return string.Concat(safePrefix, suffix);
     }
 
@@ -204,23 +313,33 @@ public static partial class SqlDialectHelper
 
     /// <summary>
     /// 将持久化的字符串水位线还原为对应 <see cref="CanonicalDataType"/> 的强类型参数值。
+    /// 对 <see cref="CanonicalDataType.DateTimeUtc"/> 强制使用 <see cref="DateTimeStyles.AssumeUniversal"/> 并返回 <see cref="DateTimeOffset"/>，
+    /// 避免宿主机本地时区偏移与 SQL Server / Oracle 精度/时区失真；对 <see cref="CanonicalDataType.Int128"/> 使用 <see cref="Int128.Parse(string, IFormatProvider?)"/> 避免 28 位溢出。
     /// </summary>
     public static object ParseWatermarkValue(string rawWatermark, CanonicalDataType canonicalType)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rawWatermark);
+        string trimmed = rawWatermark.Trim();
         return canonicalType switch
         {
-            CanonicalDataType.Int16 => short.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.Int32 => int.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.Int64 => long.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.Decimal or CanonicalDataType.Int128 => decimal.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.Float => float.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.Double => double.Parse(rawWatermark, CultureInfo.InvariantCulture),
-            CanonicalDataType.DateOnly => DateOnly.Parse(rawWatermark, CultureInfo.InvariantCulture).ToDateTime(TimeOnly.MinValue),
-            CanonicalDataType.DateTimeUtc => DateTimeOffset.Parse(rawWatermark, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).UtcDateTime,
-            CanonicalDataType.DateTimeUnspecified => DateTime.Parse(rawWatermark, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-            CanonicalDataType.Guid => Guid.Parse(rawWatermark),
-            _ => rawWatermark
+            CanonicalDataType.Int16 => short.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.Int32 => int.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.Int64 => long.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.Int128 => Int128.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.Decimal => decimal.TryParse(trimmed, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal dec)
+                ? dec
+                : trimmed,
+            CanonicalDataType.Float => float.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.Double => double.Parse(trimmed, CultureInfo.InvariantCulture),
+            CanonicalDataType.DateOnly => DateOnly.Parse(trimmed, CultureInfo.InvariantCulture).ToDateTime(TimeOnly.MinValue),
+            // 无时区后缀的 UTC 水位线文本必须按 AssumeUniversal 解析，防止在 UTC+8 等宿主机上被静默减去 8 小时偏移
+            CanonicalDataType.DateTimeUtc => DateTimeOffset.Parse(
+                trimmed,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal),
+            CanonicalDataType.DateTimeUnspecified => DateTime.Parse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            CanonicalDataType.Guid => Guid.Parse(trimmed),
+            _ => trimmed
         };
     }
 
@@ -262,7 +381,7 @@ public static partial class SqlDialectHelper
     }
 
     /// <summary>
-    /// 判断源端期望的标准类型能否无损写入既有目标列的标准类型。
+    /// 判断源端期望的标准类型能否无损写入既有目标列的标准类型（完整涵盖 5x5 异构落盘等价映射）。
     /// </summary>
     public static bool AreCanonicalTypesCompatible(CanonicalDataType desired, CanonicalDataType existing, DbEngine targetEngine)
     {
@@ -276,9 +395,34 @@ public static partial class SqlDialectHelper
             return true;
         }
 
-        if (targetEngine == DbEngine.Oracle &&
-            desired is CanonicalDataType.Guid or CanonicalDataType.TimeOnly &&
+        // MySQL/Doris 异构建表将 DateTimeUtc 落盘为 DATETIME(6)，读回时为 DateTimeUnspecified
+        if (targetEngine is DbEngine.MySql or DbEngine.Doris &&
+            desired == CanonicalDataType.DateTimeUtc &&
+            existing == CanonicalDataType.DateTimeUnspecified)
+        {
+            return true;
+        }
+
+        // MySQL(CHAR(36))、Doris(VARCHAR(36))、Oracle(VARCHAR2(36 CHAR)) 均以定长字符串承载 Guid
+        if (targetEngine is DbEngine.MySql or DbEngine.Doris or DbEngine.Oracle &&
+            desired == CanonicalDataType.Guid &&
             existing == CanonicalDataType.String)
+        {
+            return true;
+        }
+
+        // Doris(VARCHAR(32)) 与 Oracle(VARCHAR2(32 CHAR)) 以字符串承载 TimeOnly
+        if (targetEngine is DbEngine.Doris or DbEngine.Oracle &&
+            desired == CanonicalDataType.TimeOnly &&
+            existing == CanonicalDataType.String)
+        {
+            return true;
+        }
+
+        // Doris 异构建表将 Bytes 落盘为 STRING/VARCHAR(255)（Base64），并将 Key 列的 Float/Double 落盘为 DECIMAL(38, s)
+        if (targetEngine == DbEngine.Doris &&
+            ((desired == CanonicalDataType.Bytes && existing == CanonicalDataType.String) ||
+             (desired is CanonicalDataType.Float or CanonicalDataType.Double && existing == CanonicalDataType.Decimal)))
         {
             return true;
         }
@@ -289,10 +433,86 @@ public static partial class SqlDialectHelper
             (CanonicalDataType.Int16, CanonicalDataType.Int32 or CanonicalDataType.Int64 or CanonicalDataType.Decimal) => true,
             (CanonicalDataType.Int32, CanonicalDataType.Int64 or CanonicalDataType.Decimal) => true,
             (CanonicalDataType.Int64, CanonicalDataType.Decimal) => true,
+            // 五库异构同步将 Int128 落盘为 DECIMAL/NUMERIC/NUMBER(38, 0)，二次探查读回为 Decimal
+            (CanonicalDataType.Int128, CanonicalDataType.Decimal) => true,
             (CanonicalDataType.Float, CanonicalDataType.Double) => true,
             (CanonicalDataType.DateOnly, CanonicalDataType.DateTimeUnspecified or CanonicalDataType.DateTimeUtc) => true,
             _ => false
         };
+    }
+
+    /// <summary>
+    /// 结合列长度与精度元数据判断源端期望列能否无损写入既有目标列（涵盖 <c>Guid-&gt;String(&gt;=36)</c>、<c>TimeOnly-&gt;String(&gt;=32)</c>、<c>Int128-&gt;Decimal(&gt;=38)</c> 与 <c>Decimal</c> 精度缩窄检查）。
+    /// </summary>
+    public static bool AreColumnsCompatibleWithoutNarrowing(ColumnSchema desired, ColumnSchema existing, DbEngine targetEngine)
+    {
+        ArgumentNullException.ThrowIfNull(desired);
+        ArgumentNullException.ThrowIfNull(existing);
+
+        if (!AreCanonicalTypesCompatible(desired.CanonicalType, existing.CanonicalType, targetEngine))
+        {
+            return false;
+        }
+
+        if (desired.CanonicalType == CanonicalDataType.Guid && existing.CanonicalType == CanonicalDataType.String)
+        {
+            int existingCap = existing.MaxLength is null or <= 0 ? int.MaxValue : existing.MaxLength.Value;
+            return existingCap >= 36;
+        }
+
+        if (desired.CanonicalType == CanonicalDataType.TimeOnly && existing.CanonicalType == CanonicalDataType.String)
+        {
+            int existingCap = existing.MaxLength is null or <= 0 ? int.MaxValue : existing.MaxLength.Value;
+            return existingCap >= 32;
+        }
+
+        if (desired.CanonicalType == CanonicalDataType.Int128 && existing.CanonicalType == CanonicalDataType.Decimal)
+        {
+            if (existing.Precision.HasValue)
+            {
+                int integerDigits = existing.Precision.Value - (existing.Scale ?? 0);
+                return integerDigits >= 38;
+            }
+
+            return true;
+        }
+
+        if (IsDecimalNarrowed(desired, existing, targetEngine))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 判断 <see cref="CanonicalDataType.Decimal"/> 目标列的总精度、小数位或整数位容量是否窄于源端期望定义。
+    /// </summary>
+    public static bool IsDecimalNarrowed(ColumnSchema desired, ColumnSchema existing, DbEngine targetEngine)
+    {
+        if (desired.CanonicalType != CanonicalDataType.Decimal ||
+            existing.CanonicalType != CanonicalDataType.Decimal ||
+            !existing.Precision.HasValue ||
+            !desired.Precision.HasValue)
+        {
+            return false;
+        }
+
+        int maxEnginePrecision = targetEngine switch
+        {
+            DbEngine.MySql => 65,
+            DbEngine.Postgres => 1000,
+            _ => 38
+        };
+
+        int desiredP = Math.Min(desired.Precision.Value, maxEnginePrecision);
+        int desiredS = Math.Clamp(desired.Scale ?? 0, 0, desiredP);
+        int existingP = existing.Precision.Value;
+        int existingS = existing.Scale ?? 0;
+
+        return existingP < desiredP ||
+               existingS < desiredS ||
+               (existingP - existingS) < (desiredP - desiredS);
     }
 
     /// <summary>
@@ -382,14 +602,7 @@ public static partial class SqlDialectHelper
                 continue;
             }
 
-            bool decimalNarrowed = desiredCol.CanonicalType == CanonicalDataType.Decimal &&
-                                   existingCol.CanonicalType == CanonicalDataType.Decimal &&
-                                   existingCol.Precision.HasValue &&
-                                   desiredCol.Precision.HasValue &&
-                                   (existingCol.Precision.Value < desiredCol.Precision.Value ||
-                                    (existingCol.Scale ?? 0) < (desiredCol.Scale ?? 0));
-
-            if (decimalNarrowed || !AreCanonicalTypesCompatible(desiredCol.CanonicalType, existingCol.CanonicalType, targetEngine))
+            if (!AreColumnsCompatibleWithoutNarrowing(desiredCol, existingCol, targetEngine))
             {
                 diffs.Add(new SchemaDiffItem
                 {

@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -465,7 +466,7 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
 
         var desiredKeys = desiredTargetSchema.PrimaryKeyColumns.Select(c => c.Name).ToList();
         var existingKeys = existingTargetSchema.PrimaryKeyColumns.Select(c => c.Name).ToList();
-        if (!desiredKeys.SequenceEqual(existingKeys, StringComparer.OrdinalIgnoreCase))
+        if (desiredKeys.Count > 0 && !desiredKeys.SequenceEqual(existingKeys, StringComparer.OrdinalIgnoreCase))
         {
             diffs.Add(new SchemaDiffItem
             {
@@ -474,6 +475,9 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
                 Description = $"Doris 目标表 UNIQUE KEY 列 [{string.Join(", ", existingKeys)}] 与期望键列 [{string.Join(", ", desiredKeys)}] 不一致。"
             });
         }
+
+        // 若源端本身即为 Doris（同构同步），desired.MaxLength 已是 UTF-8 字节长度，禁止再次 ×3 膨胀
+        bool sourceIsDoris = (desiredTargetSchema.SourceEngine ?? desiredTargetSchema.Engine) == DbEngine.Doris;
 
         var existingMap = existingTargetSchema.Columns.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
         var desiredSet = new HashSet<string>(desiredTargetSchema.Columns.Select(c => c.Name), StringComparer.OrdinalIgnoreCase);
@@ -494,7 +498,7 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
                     continue;
                 }
 
-                string dorisType = MapCanonicalToDorisType(desired, isKeyColumn: false, autoIncrementSeed: null);
+                string dorisType = MapCanonicalToDorisType(desired, isKeyColumn: false, autoIncrementSeed: null, sourceMaxLengthIsUtf8Bytes: sourceIsDoris);
                 diffs.Add(new SchemaDiffItem
                 {
                     DiffType = SchemaDiffType.AddColumn,
@@ -506,7 +510,7 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
                 continue;
             }
 
-            EvaluateDorisColumnDiff(formattedTable, desired, existing, diffs);
+            EvaluateDorisColumnDiff(formattedTable, desired, existing, sourceIsDoris, diffs);
         }
 
         foreach (var existing in existingTargetSchema.Columns)
@@ -559,11 +563,12 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
         var sb = new StringBuilder();
         sb.AppendLine($"CREATE TABLE IF NOT EXISTS {formattedTable} (");
 
+        bool sourceIsDoris = targetSchema.SourceEngine == DbEngine.Doris;
         var colLines = new List<string>(orderedColumns.Count);
         foreach (var col in orderedColumns)
         {
             bool isKey = keyNameSet.Contains(col.Name);
-            string dorisType = MapCanonicalToDorisType(col, isKey, autoIncrementSeed);
+            string dorisType = MapCanonicalToDorisType(col, isKey, autoIncrementSeed, sourceMaxLengthIsUtf8Bytes: sourceIsDoris);
             bool forceNotNull = col.IsAutoIncrement || (hasUniqueKeys && isKey);
             string nullClause = (!forceNotNull && col.IsNullable) ? "NULL" : "NOT NULL";
             string autoIncClause = BuildAutoIncrementClause(col, autoIncrementSeed);
@@ -587,30 +592,19 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
         return sb.ToString();
     }
 
-    private void EvaluateDorisColumnDiff(string formattedTable, ColumnSchema desired, ColumnSchema existing, List<SchemaDiffItem> diffs)
+    private void EvaluateDorisColumnDiff(
+        string formattedTable,
+        ColumnSchema desired,
+        ColumnSchema existing,
+        bool sourceIsDoris,
+        List<SchemaDiffItem> diffs)
     {
-        // Doris 自增列固定提升为 BIGINT，若源侧为 Int32 自增而目标侧为 Int64 视为兼容
-        bool compatibleAutoIncWidening = desired.IsAutoIncrement
-            && desired.CanonicalType == CanonicalDataType.Int32
-            && existing.CanonicalType == CanonicalDataType.Int64;
-
-        if (desired.CanonicalType != existing.CanonicalType && !compatibleAutoIncWidening)
+        if (desired.CanonicalType == CanonicalDataType.String && existing.CanonicalType == CanonicalDataType.String)
         {
-            diffs.Add(new SchemaDiffItem
-            {
-                DiffType = existing.IsPrimaryKey ? SchemaDiffType.KeyColumnAlteration : SchemaDiffType.TypeNarrowingOrMismatch,
-                ColumnName = desired.Name,
-                IsDestructive = true,
-                Description = $"Doris 列 '{desired.Name}' 类型不匹配（期望 {desired.CanonicalType}，现有 {existing.CanonicalType}）。"
-            });
-            return;
-        }
-
-        if (desired.CanonicalType == CanonicalDataType.String)
-        {
-            int desiredBytes = ComputeDesiredDorisStringByteLength(desired, existing.IsPrimaryKey);
+            int desiredBytes = ComputeDesiredDorisStringByteLength(desired, existing.IsPrimaryKey, sourceIsDoris);
             int existingBytes = existing.MaxLength is null or <= 0 ? int.MaxValue : existing.MaxLength.Value;
 
+            // 仅当目标字符串列容量窄于源端所需字节宽度时才需扩宽或阻断；目标更宽（desiredBytes < existingBytes）属于完全安全场景，不得误判缩窄
             if (desiredBytes > existingBytes)
             {
                 if (existing.IsPrimaryKey)
@@ -637,16 +631,20 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
                     });
                 }
             }
-            else if (desiredBytes < existingBytes && !existing.IsPrimaryKey)
+
+            return;
+        }
+
+        // 统一复用 5x5 类型兼容性与 Decimal(p, s) 精度缩窄校验（兼容 DateTimeUtc->DateTimeUnspecified、Guid/TimeOnly/Bytes->String、Int16/Int32 AutoInc->Int64、Float/Double Key->Decimal、Int128->Decimal）
+        if (!SqlDialectHelper.AreColumnsCompatibleWithoutNarrowing(desired, existing, DbEngine.Doris))
+        {
+            diffs.Add(new SchemaDiffItem
             {
-                diffs.Add(new SchemaDiffItem
-                {
-                    DiffType = SchemaDiffType.TypeNarrowingOrMismatch,
-                    ColumnName = desired.Name,
-                    IsDestructive = true,
-                    Description = $"Doris 列 '{desired.Name}' 存在缩窄风险，已拦截自动修改。"
-                });
-            }
+                DiffType = existing.IsPrimaryKey ? SchemaDiffType.KeyColumnAlteration : SchemaDiffType.TypeNarrowingOrMismatch,
+                ColumnName = desired.Name,
+                IsDestructive = true,
+                Description = $"Doris 列 '{desired.Name}' 类型不兼容或目标精度窄于源端（期望 {desired.CanonicalType}，现有 {existing.NativeType}）。"
+            });
         }
     }
 
@@ -834,7 +832,11 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
             : " AUTO_INCREMENT";
     }
 
-    private static string MapCanonicalToDorisType(ColumnSchema col, bool isKeyColumn, long? autoIncrementSeed)
+    private static string MapCanonicalToDorisType(
+        ColumnSchema col,
+        bool isKeyColumn,
+        long? autoIncrementSeed,
+        bool sourceMaxLengthIsUtf8Bytes = false)
     {
         if (col.IsAutoIncrement)
         {
@@ -852,7 +854,7 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
             CanonicalDataType.Float => isKeyColumn ? "DECIMAL(38, 8)" : "FLOAT",
             CanonicalDataType.Double => isKeyColumn ? "DECIMAL(38, 10)" : "DOUBLE",
             CanonicalDataType.Decimal => $"DECIMAL({Math.Clamp(col.Precision ?? 28, 1, 38)}, {Math.Clamp(col.Scale ?? 6, 0, Math.Min(38, Math.Clamp(col.Precision ?? 28, 1, 38)))})",
-            CanonicalDataType.String => FormatDorisStringType(col, isKeyColumn),
+            CanonicalDataType.String => FormatDorisStringType(col, isKeyColumn, sourceMaxLengthIsUtf8Bytes),
             CanonicalDataType.Bytes => isKeyColumn ? "VARCHAR(255)" : "STRING",
             CanonicalDataType.DateOnly => "DATE",
             CanonicalDataType.TimeOnly => "VARCHAR(32)",
@@ -863,19 +865,22 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
         };
     }
 
-    private static string FormatDorisStringType(ColumnSchema col, bool isKeyColumn)
+    private static string FormatDorisStringType(ColumnSchema col, bool isKeyColumn, bool sourceMaxLengthIsUtf8Bytes)
     {
-        int byteLen = ComputeDesiredDorisStringByteLength(col, isKeyColumn);
+        int byteLen = ComputeDesiredDorisStringByteLength(col, isKeyColumn, sourceMaxLengthIsUtf8Bytes);
         return byteLen == int.MaxValue ? "STRING" : $"VARCHAR({byteLen})";
     }
 
-    private static int ComputeDesiredDorisStringByteLength(ColumnSchema col, bool isKeyColumn)
+    private static int ComputeDesiredDorisStringByteLength(ColumnSchema col, bool isKeyColumn, bool sourceMaxLengthIsUtf8Bytes)
     {
-        // Doris VARCHAR(N) 按 UTF-8 字节计量：Key 列封顶 VARCHAR(255)；非 Key 列扩展为 min(65533, N * 3)，超过则升级为 STRING
+        // Doris VARCHAR(N) 按 UTF-8 字节计量：
+        // - 同构 Doris->Doris 源 MaxLength 已是字节长度，直接复用不再乘 3；
+        // - 异构其他库->Doris 源 MaxLength 为字符数，按 3 字节/字符扩容（Key 列封顶 VARCHAR(255)，非 Key 超 65533 升级为 STRING）。
+        long factor = sourceMaxLengthIsUtf8Bytes ? 1L : 3L;
         if (isKeyColumn)
         {
             return col.MaxLength is > 0
-                ? (int)Math.Clamp((long)col.MaxLength.Value * 3L, 1L, 255L)
+                ? (int)Math.Clamp((long)col.MaxLength.Value * factor, 1L, 255L)
                 : 255;
         }
 
@@ -884,7 +889,7 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
             return int.MaxValue;
         }
 
-        long expandedBytes = (long)col.MaxLength.Value * 3L;
+        long expandedBytes = (long)col.MaxLength.Value * factor;
         return expandedBytes <= 65_533L ? (int)expandedBytes : int.MaxValue;
     }
 

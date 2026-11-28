@@ -108,7 +108,7 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
             return plan;
         }
 
-        PlanExistingTargetTableDiffs(task, desiredTargetSchema, existingTargetSchema, targetDialect, plan);
+        PlanExistingTargetTableDiffs(task, sourceSchema, desiredTargetSchema, existingTargetSchema, targetDialect, plan);
         return plan;
     }
 
@@ -243,12 +243,21 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
 
     private static void PlanExistingTargetTableDiffs(
         SyncTableTask task,
+        TableSchema sourceSchema,
         TableSchema desiredTargetSchema,
         TableSchema existingTargetSchema,
         IDbDialectSchemaProvider targetDialect,
         SchemaSyncPlan plan)
     {
-        var diffs = targetDialect.GenerateAdditiveAlterDdl(desiredTargetSchema, existingTargetSchema);
+        // 当源表无物理主键、用户通过 LogicalKeyColumns 执行 Upsert 且既有目标表同样无物理主键时，
+        // ProjectTargetSchema 为自动建表提升的逻辑主键标记不应触发既有表的 PrimaryKeyMismatch 熔断。
+        TableSchema diffDesiredSchema = !sourceSchema.HasPrimaryKey &&
+                                        task.LogicalKeyColumns.Count > 0 &&
+                                        !existingTargetSchema.HasPrimaryKey
+            ? StripSyntheticPrimaryKeyFlags(desiredTargetSchema)
+            : desiredTargetSchema;
+
+        var diffs = targetDialect.GenerateAdditiveAlterDdl(diffDesiredSchema, existingTargetSchema);
 
         foreach (var diff in diffs)
         {
@@ -276,9 +285,37 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
             }
         }
 
-        // 将既有目标表的真实列名大小写与原生类型回填至有效结构（防止 SQL Server SqlBulkCopy 因大小写差异映射失败）
+        // 将既有目标表的真实列名大小写、原生类型与真实物理主键元数据回填至有效结构
         plan.EffectiveTargetSchema = MergeEffectiveSchemaWithTargetCasing(desiredTargetSchema, existingTargetSchema);
     }
+
+    private static TableSchema StripSyntheticPrimaryKeyFlags(TableSchema desiredSchema) =>
+        new()
+        {
+            Engine = desiredSchema.Engine,
+            SourceEngine = desiredSchema.SourceEngine,
+            SchemaName = desiredSchema.SchemaName,
+            TableName = desiredSchema.TableName,
+            Comment = desiredSchema.Comment,
+            NativeCreateTableDdl = desiredSchema.NativeCreateTableDdl,
+            Columns = desiredSchema.Columns.Select(c => new ColumnSchema
+            {
+                Name = c.Name,
+                Ordinal = c.Ordinal,
+                NativeType = c.NativeType,
+                CanonicalType = c.CanonicalType,
+                MaxLength = c.MaxLength,
+                Precision = c.Precision,
+                Scale = c.Scale,
+                IsNullable = c.IsNullable,
+                IsPrimaryKey = false,
+                PrimaryKeyOrdinal = null,
+                IsAutoIncrement = c.IsAutoIncrement,
+                IsIdentityAlways = c.IsIdentityAlways,
+                DefaultExpression = c.DefaultExpression,
+                Comment = c.Comment
+            }).ToList()
+        };
 
     private static TableSchema MergeEffectiveSchemaWithTargetCasing(
         TableSchema desiredSchema,
@@ -292,6 +329,8 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
         {
             if (existingByName.TryGetValue(desiredCol.Name, out var existingCol))
             {
+                // 物理主键与序号必须严格以目标表真实元数据为准，绝不能用 LogicalKeyColumns 伪造 IsPrimaryKey = true，
+                // 否则 PostgreSQL 会误走 ON CONFLICT 报 42P10，SQL Server 会对可空列执行 ADD PRIMARY KEY 报 Error 8111。
                 mergedCols.Add(new ColumnSchema
                 {
                     Name = existingCol.Name,
@@ -302,8 +341,8 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
                     Precision = existingCol.Precision ?? desiredCol.Precision,
                     Scale = existingCol.Scale ?? desiredCol.Scale,
                     IsNullable = existingCol.IsNullable,
-                    IsPrimaryKey = existingCol.IsPrimaryKey || desiredCol.IsPrimaryKey,
-                    PrimaryKeyOrdinal = existingCol.PrimaryKeyOrdinal ?? desiredCol.PrimaryKeyOrdinal,
+                    IsPrimaryKey = existingCol.IsPrimaryKey,
+                    PrimaryKeyOrdinal = existingCol.PrimaryKeyOrdinal,
                     IsAutoIncrement = existingCol.IsAutoIncrement,
                     IsIdentityAlways = existingCol.IsIdentityAlways,
                     DefaultExpression = existingCol.DefaultExpression,
@@ -319,6 +358,7 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
         return new TableSchema
         {
             Engine = existingTargetSchema.Engine,
+            SourceEngine = desiredSchema.SourceEngine,
             SchemaName = existingTargetSchema.SchemaName ?? desiredSchema.SchemaName,
             TableName = existingTargetSchema.TableName,
             Comment = existingTargetSchema.Comment ?? desiredSchema.Comment,

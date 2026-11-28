@@ -80,15 +80,16 @@ public sealed class SqlServerSchemaProvider : IDbDialectSchemaProvider
                 LatencyMs = sw.ElapsedMilliseconds
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             sw.Stop();
-            _logger.LogWarning("SQL Server 数据源 '{DataSource}' 连通性测试失败: {Message}", connection.DataSourceName, ex.Message);
+            string safeMessage = SqlDialectHelper.SanitizeErrorMessage(ex.Message, connection.DecryptedPassword);
+            _logger.LogWarning("SQL Server 数据源 '{DataSource}' 连通性测试失败: {Message}", connection.DataSourceName, safeMessage);
             return new ConnectionTestResult
             {
                 IsSuccess = false,
                 LatencyMs = sw.ElapsedMilliseconds,
-                ErrorMessage = $"SQL Server 连接失败：{ex.Message}"
+                ErrorMessage = $"SQL Server 连接失败：{safeMessage}"
             };
         }
     }

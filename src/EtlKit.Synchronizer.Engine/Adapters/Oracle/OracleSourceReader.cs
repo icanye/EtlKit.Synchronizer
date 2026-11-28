@@ -81,7 +81,9 @@ public sealed class OracleSourceReader : IDbSourceReader
 
         if (watermarkValue is not null)
         {
-            cmd.Parameters.Add(new OracleParameter("watermark", watermarkValue));
+            var wmCol = sourceSchema.Columns.First(c =>
+                string.Equals(c.Name, task.WatermarkColumn, StringComparison.OrdinalIgnoreCase));
+            BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
         _logger.LogDebug("开始流式读取 Oracle 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
@@ -99,6 +101,53 @@ public sealed class OracleSourceReader : IDbSourceReader
         {
             yield return batch;
         }
+    }
+
+    /// <summary>
+    /// 按源列精确类型向 <see cref="OracleCommand"/> 绑定 <c>:watermark</c> 参数：
+    /// <see cref="CanonicalDataType.DateTimeUtc"/> 显式绑定为 <see cref="OracleDbType.TimeStampTZ"/>（规避会话时区偏差），
+    /// <see cref="CanonicalDataType.Int128"/> 与超 28 位数值转为 <see cref="OracleDecimal"/> 防止溢出。
+    /// </summary>
+    internal static void BindWatermarkParameter(OracleCommand cmd, object watermarkValue, ColumnSchema watermarkColumn)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentNullException.ThrowIfNull(watermarkValue);
+        ArgumentNullException.ThrowIfNull(watermarkColumn);
+
+        string native = watermarkColumn.NativeType.ToUpperInvariant();
+        OracleParameter param = watermarkColumn.CanonicalType switch
+        {
+            CanonicalDataType.DateTimeUtc => new OracleParameter("watermark", OracleDbType.TimeStampTZ)
+            {
+                Value = watermarkValue switch
+                {
+                    DateTimeOffset dto => dto,
+                    DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
+                    _ => DateTimeOffset.Parse(Convert.ToString(watermarkValue, System.Globalization.CultureInfo.InvariantCulture)!, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal)
+                }
+            },
+            CanonicalDataType.DateTimeUnspecified => new OracleParameter(
+                "watermark",
+                native == "DATE" ? OracleDbType.Date : OracleDbType.TimeStamp)
+            {
+                Value = watermarkValue is DateTimeOffset dto ? dto.UtcDateTime : watermarkValue
+            },
+            CanonicalDataType.DateOnly => new OracleParameter("watermark", OracleDbType.Date)
+            {
+                Value = watermarkValue
+            },
+            CanonicalDataType.Int128 => new OracleParameter("watermark", OracleDbType.Decimal)
+            {
+                Value = OracleDecimal.Parse(Convert.ToString(watermarkValue, System.Globalization.CultureInfo.InvariantCulture)!.Trim())
+            },
+            CanonicalDataType.Decimal when watermarkValue is string s => new OracleParameter("watermark", OracleDbType.Decimal)
+            {
+                Value = OracleDecimal.Parse(s.Trim())
+            },
+            _ => new OracleParameter("watermark", watermarkValue)
+        };
+
+        cmd.Parameters.Add(param);
     }
 
     private static async ValueTask<object?> ReadOracleCellAsync(

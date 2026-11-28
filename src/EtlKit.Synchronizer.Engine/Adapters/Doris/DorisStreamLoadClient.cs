@@ -37,6 +37,7 @@ public sealed class DorisStreamLoadClient
 
     private readonly Func<HttpClient> _httpClientProvider;
     private readonly ILogger<DorisStreamLoadClient> _logger;
+    private readonly Func<string, int, int, CancellationToken, Task<bool>>? _tcpProbeAsync;
     private readonly ConcurrentDictionary<Guid, CachedBeRoute> _routeCache = new();
 
     /// <summary>
@@ -54,6 +55,8 @@ public sealed class DorisStreamLoadClient
 
         _httpClientProvider = () => httpClientFactory.CreateClient(HttpClientName);
         _logger = logger;
+        // 生产环境将 BE 端口连通性 TCP 探测与大载荷 600s Stream Load PUT 解耦，避免大微批超时误判为 BE 不可达
+        _tcpProbeAsync = ProbeTcpEndpointAsync;
     }
 
     /// <summary>
@@ -64,12 +67,24 @@ public sealed class DorisStreamLoadClient
     public DorisStreamLoadClient(
         HttpClient httpClient,
         ILogger<DorisStreamLoadClient> logger)
+        : this(httpClient, logger, tcpProbeAsync: null)
+    {
+    }
+
+    /// <summary>
+    /// 供单元测试同时注入自定义 <see cref="HttpClient"/> 与模拟 TCP 端口探测器的内部构造函数。
+    /// </summary>
+    internal DorisStreamLoadClient(
+        HttpClient httpClient,
+        ILogger<DorisStreamLoadClient> logger,
+        Func<string, int, int, CancellationToken, Task<bool>>? tcpProbeAsync)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(logger);
 
         _httpClientProvider = () => httpClient;
         _logger = logger;
+        _tcpProbeAsync = tcpProbeAsync;
     }
 
     /// <summary>
@@ -156,7 +171,11 @@ public sealed class DorisStreamLoadClient
         int defaultFePort = dorisOpts.FeHttpPort > 0 ? dorisOpts.FeHttpPort : 8030;
 
         string resolvedHost = redirectLocation.Host;
-        int resolvedPort = redirectLocation.IsDefaultPort ? defaultBePort : redirectLocation.Port;
+        // 仅当重定向 URL 未显式声明端口且为默认端口时回退 BeHttpPort；若显式指定 :80 / :443 则严格保留
+        bool redirectHasExplicitPort = HasExplicitPortInUriText(redirectLocation.OriginalString);
+        int resolvedPort = redirectLocation.IsDefaultPort && !redirectHasExplicitPort
+            ? defaultBePort
+            : redirectLocation.Port;
         bool portExplicitlyMapped = false;
 
         if (dorisOpts.BeHostMap.TryGetValue(redirectLocation.Host, out string? mappedEndpoint) &&
@@ -181,6 +200,155 @@ public sealed class DorisStreamLoadClient
             Port = resolvedPort
         };
         return uriBuilder.Uri;
+    }
+
+    /// <summary>
+    /// 提交处于 <c>PRECOMMITTED</c> 状态的 Doris 两阶段提交（2PC）Stream Load 事务。
+    /// 向 FE 发送 <c>PUT /api/{db}/{table}/_stream_load_2pc</c>（携带 <c>txn_id</c>、<c>txn_operation: commit</c> 与 Basic Auth），
+    /// 并对可能出现的 <c>307</c> 重定向复用相同的 SSRF 安全校验。
+    /// </summary>
+    /// <param name="target">目标 Doris 连接上下文。</param>
+    /// <param name="databaseName">目标数据库名。</param>
+    /// <param name="tableName">目标表名（或影子表名）。</param>
+    /// <param name="txnId">预提交阶段返回的 Doris 事务 ID。</param>
+    /// <param name="ct">取消令牌。</param>
+    public Task CommitTransactionAsync(
+        ResolvedConnectionContext target,
+        string databaseName,
+        string tableName,
+        long txnId,
+        CancellationToken ct = default) =>
+        SendTwoPhaseCommitOperationAsync(target, databaseName, tableName, txnId, operation: "commit", ct);
+
+    /// <summary>
+    /// 中止处于 <c>PRECOMMITTED</c> 状态的 Doris 两阶段提交（2PC）Stream Load 事务，释放服务端预提交资源。
+    /// </summary>
+    /// <param name="target">目标 Doris 连接上下文。</param>
+    /// <param name="databaseName">目标数据库名。</param>
+    /// <param name="tableName">目标表名（或影子表名）。</param>
+    /// <param name="txnId">预提交阶段返回的 Doris 事务 ID。</param>
+    /// <param name="ct">取消令牌。</param>
+    public Task AbortTransactionAsync(
+        ResolvedConnectionContext target,
+        string databaseName,
+        string tableName,
+        long txnId,
+        CancellationToken ct = default) =>
+        SendTwoPhaseCommitOperationAsync(target, databaseName, tableName, txnId, operation: "abort", ct);
+
+    private async Task SendTwoPhaseCommitOperationAsync(
+        ResolvedConnectionContext target,
+        string databaseName,
+        string tableName,
+        long txnId,
+        string operation,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(txnId, 0L);
+
+        var dorisOpts = target.Options.Doris;
+        string scheme = target.Options.UseSsl ? Uri.UriSchemeHttps : Uri.UriSchemeHttp;
+        int fePort = dorisOpts.FeHttpPort > 0 ? dorisOpts.FeHttpPort : 8030;
+        var fe2pcUri = new Uri(
+            $"{scheme}://{FormatHostForUri(target.Host)}:{fePort}/api/{Uri.EscapeDataString(databaseName)}/{Uri.EscapeDataString(tableName)}/_stream_load_2pc");
+
+        int timeoutSec = dorisOpts.StreamLoadTimeoutSeconds > 0 ? dorisOpts.StreamLoadTimeoutSeconds : 600;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+        HttpClient client = _httpClientProvider();
+        using var feReq = CreateTwoPhaseCommitRequest(fe2pcUri, target, txnId, operation);
+        using var feResp = await client.SendAsync(feReq, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+
+        HttpResponseMessage finalResponse = feResp;
+        HttpResponseMessage? redirectedResponse = null;
+
+        try
+        {
+            if (IsRedirectStatus(feResp.StatusCode))
+            {
+                Uri rawLocation = feResp.Headers.Location
+                    ?? throw new InvalidOperationException($"Doris 2PC ({operation}) 重定向响应缺失 Location 头（txn_id={txnId}）。");
+                Uri absoluteLocation = rawLocation.IsAbsoluteUri ? rawLocation : new Uri(fe2pcUri, rawLocation);
+                bool forceRewrite = IsLoopbackHost(absoluteLocation.Host) && !IsLoopbackHost(target.Host);
+                Uri safeRedirectUri = ValidateAndResolveRedirectUri(absoluteLocation, target, forceRewriteToFeHost: forceRewrite);
+
+                try
+                {
+                    using var redirectReq = CreateTwoPhaseCommitRequest(safeRedirectUri, target, txnId, operation);
+                    redirectedResponse = await client.SendAsync(redirectReq, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!forceRewrite && !dorisOpts.BeHostMap.ContainsKey(absoluteLocation.Host) && IsBeConnectFailure(ex, timeoutCts.Token))
+                {
+                    Uri fallbackUri = ValidateAndResolveRedirectUri(absoluteLocation, target, forceRewriteToFeHost: true);
+                    using var fallbackReq = CreateTwoPhaseCommitRequest(fallbackUri, target, txnId, operation);
+                    redirectedResponse = await client.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+                }
+
+                finalResponse = redirectedResponse;
+            }
+
+            string rawBody = await finalResponse.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            string opLabel = $"2pc_{operation}_{txnId}";
+            if (!finalResponse.IsSuccessStatusCode)
+            {
+                string excerpt = SanitizeText(TruncateText(rawBody, 1024), target.DecryptedPassword);
+                throw new DorisStreamLoadException(
+                    $"Doris 2PC {operation} 失败（HTTP {(int)finalResponse.StatusCode}, txn_id={txnId}）：{excerpt}",
+                    status: $"HTTP_{(int)finalResponse.StatusCode}",
+                    label: opLabel,
+                    errorUrl: null,
+                    diagnosticExcerpt: excerpt);
+            }
+
+            DorisTwoPhaseCommitWireResponse? wire;
+            try
+            {
+                wire = JsonSerializer.Deserialize<DorisTwoPhaseCommitWireResponse>(rawBody, ResponseJsonOptions);
+            }
+            catch (JsonException jsonEx)
+            {
+                string excerpt = SanitizeText(TruncateText(rawBody, 1024), target.DecryptedPassword);
+                throw new DorisStreamLoadException(
+                    $"Doris 2PC {operation} 返回了非 JSON 响应（txn_id={txnId}）：{excerpt}",
+                    status: "InvalidJson",
+                    label: opLabel,
+                    errorUrl: null,
+                    diagnosticExcerpt: excerpt,
+                    innerException: jsonEx);
+            }
+
+            if (wire is null || !string.Equals(wire.Status, "Success", StringComparison.OrdinalIgnoreCase))
+            {
+                string detail = SanitizeText(wire?.Msg ?? wire?.Message ?? TruncateText(rawBody, 1024), target.DecryptedPassword);
+                throw new DorisStreamLoadException(
+                    $"Doris 2PC {operation} 失败（Status='{wire?.Status ?? "Missing"}', txn_id={txnId}）：{detail}",
+                    status: wire?.Status ?? "MissingStatus",
+                    label: opLabel,
+                    errorUrl: null,
+                    diagnosticExcerpt: detail);
+            }
+        }
+        finally
+        {
+            redirectedResponse?.Dispose();
+        }
+    }
+
+    private static HttpRequestMessage CreateTwoPhaseCommitRequest(
+        Uri endpointUri,
+        ResolvedConnectionContext target,
+        long txnId,
+        string operation)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Put, endpointUri);
+        req.Headers.Authorization = BuildBasicAuthHeader(target.Username, target.DecryptedPassword);
+        req.Headers.TryAddWithoutValidation("txn_id", txnId.ToString(CultureInfo.InvariantCulture));
+        req.Headers.TryAddWithoutValidation("txn_operation", operation);
+        return req;
     }
 
     /// <summary>
@@ -317,11 +485,11 @@ public sealed class DorisStreamLoadClient
         }
 
         // 远端单机 Doris（如 priority_networks=127.0.0.1）常在 307 中通告 127.0.0.1:8040；
-        // 安全护栏绝不允许向客户端本机回环地址发送 Basic Auth，此处直接安全改写为 feHost:bePort 并快速探测。
+        // 安全护栏绝不允许向客户端本机回环地址发送 Basic Auth，此处直接安全改写为 feHost:bePort 并先探测 TCP 端口可达性。
         if (IsLoopbackHost(redirectLocation.Host) && !IsLoopbackHost(target.Host))
         {
             Uri loopbackFallbackUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
-            return await ProbeFeHostFallbackAsync(
+            return await SendViaFeHostFallbackAsync(
                 client,
                 redirectLocation.Authority,
                 loopbackFallbackUri,
@@ -329,27 +497,34 @@ public sealed class DorisStreamLoadClient
                 payload,
                 label,
                 isUniqueKeyMerge,
-                Math.Max(probeMs, 3000),
+                Math.Max(probeMs, 1500),
                 outerToken);
         }
 
         Uri directBeUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: false);
         bool hasCachedDirect = cached is not null && cached.ExpiresAtUtc > now && !cached.RewriteToFeHost;
 
-        // 若重定向返回的主机已经等于 feHost，无需跨主机回退，但未缓存时仍使用快速探测超时避免黑洞防火墙长时间卡死
+        // 若重定向返回的主机已经等于 feHost，无需跨主机回退；未缓存时先独立执行轻量 TCP 探测，确认可达后再使用完整的 600s 超时发送 PUT
         if (string.Equals(directBeUri.Host, target.Host, StringComparison.OrdinalIgnoreCase))
         {
-            using var sameHostProbeCts = hasCachedDirect
-                ? null
-                : CancellationTokenSource.CreateLinkedTokenSource(outerToken);
-            sameHostProbeCts?.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(probeMs, 3000)));
+            if (!hasCachedDirect && _tcpProbeAsync is not null)
+            {
+                bool reachable = await _tcpProbeAsync(directBeUri.Host, directBeUri.Port, Math.Max(probeMs, 1500), outerToken).ConfigureAwait(false);
+                if (!reachable)
+                {
+                    throw new DorisBeUnreachableException(
+                        $"Doris BE HTTP 端点 {directBeUri.Authority} TCP 端口探测不可达（可能被防火墙隔离未暴露 BE HTTP 端口）。",
+                        label);
+                }
+            }
+
             try
             {
                 using var sameHostReq = CreateStreamLoadPutRequest(directBeUri, target, payload, label, isUniqueKeyMerge);
                 var sameHostResp = await client.SendAsync(
                     sameHostReq,
                     HttpCompletionOption.ResponseHeadersRead,
-                    sameHostProbeCts?.Token ?? outerToken);
+                    outerToken);
                 CacheRouteDecision(target.DataSourceId, rewriteToFeHost: false);
                 return (sameHostResp, "DorisStreamLoad:DirectBe", false);
             }
@@ -362,11 +537,25 @@ public sealed class DorisStreamLoadClient
             }
         }
 
-        // 优先级 2：对未缓存或直连模式的外部 BE 执行快速超时探测（默认 1500ms）
-        using var probeCts = hasCachedDirect
-            ? null
-            : CancellationTokenSource.CreateLinkedTokenSource(outerToken);
-        probeCts?.CancelAfter(TimeSpan.FromMilliseconds(probeMs));
+        // 优先级 2：对未缓存的外部 BE 先执行 1.5s TCP 端口连通性探测（与 600s 大载荷 PUT 彻底解耦，避免大微批上传超时误降级）
+        if (!hasCachedDirect && _tcpProbeAsync is not null)
+        {
+            bool directReachable = await _tcpProbeAsync(directBeUri.Host, directBeUri.Port, probeMs, outerToken).ConfigureAwait(false);
+            if (!directReachable)
+            {
+                Uri fallbackUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
+                return await SendViaFeHostFallbackAsync(
+                    client,
+                    directBeUri.Authority,
+                    fallbackUri,
+                    target,
+                    payload,
+                    label,
+                    isUniqueKeyMerge,
+                    Math.Max(probeMs, 1500),
+                    outerToken);
+            }
+        }
 
         try
         {
@@ -374,17 +563,17 @@ public sealed class DorisStreamLoadClient
             var directResp = await client.SendAsync(
                 directReq,
                 HttpCompletionOption.ResponseHeadersRead,
-                probeCts?.Token ?? outerToken);
+                outerToken);
 
             CacheRouteDecision(target.DataSourceId, rewriteToFeHost: false);
             return (directResp, "DorisStreamLoad:DirectBe", false);
         }
         catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
         {
-            // 优先级 3：容器内网 IP（如 Docker 172.17.0.x）不可达或连接超时，
-            // 自动改写主机为 feHost:bePort，复用完全相同的确定性 label 安全探测并重发！
+            // 优先级 3：容器内网 IP（如 Docker 172.17.0.x）不可达或连接拒绝，
+            // 自动改写主机为 feHost:bePort，复用完全相同的确定性 label 安全重发！
             Uri fallbackUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
-            return await ProbeFeHostFallbackAsync(
+            return await SendViaFeHostFallbackAsync(
                 client,
                 directBeUri.Authority,
                 fallbackUri,
@@ -392,12 +581,12 @@ public sealed class DorisStreamLoadClient
                 payload,
                 label,
                 isUniqueKeyMerge,
-                Math.Max(probeMs, 3000),
+                Math.Max(probeMs, 1500),
                 outerToken);
         }
     }
 
-    private async Task<(HttpResponseMessage Response, string StrategyName, bool UsedFeRewrite)> ProbeFeHostFallbackAsync(
+    private async Task<(HttpResponseMessage Response, string StrategyName, bool UsedFeRewrite)> SendViaFeHostFallbackAsync(
         HttpClient client,
         string advertisedAuthority,
         Uri fallbackUri,
@@ -414,22 +603,48 @@ public sealed class DorisStreamLoadClient
             fallbackUri.Authority,
             label);
 
-        using var fallbackProbeCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
-        fallbackProbeCts.CancelAfter(TimeSpan.FromMilliseconds(fallbackProbeMs));
+        if (_tcpProbeAsync is not null)
+        {
+            bool fallbackReachable = await _tcpProbeAsync(fallbackUri.Host, fallbackUri.Port, fallbackProbeMs, outerToken).ConfigureAwait(false);
+            if (!fallbackReachable)
+            {
+                throw new DorisBeUnreachableException(
+                    $"Doris BE 地址 {advertisedAuthority} 与回退地址 {fallbackUri.Authority} TCP 端口均不可达（{fallbackProbeMs}ms 探测失败），将交由上层写入器切换 FE SQL 批量回退通道。",
+                    label);
+            }
+        }
 
         try
         {
+            // 确认回退端口可达后，必须使用完整的 outerToken（默认 600s StreamLoadTimeoutSeconds）执行大微批 PUT 上传
             using var fallbackReq = CreateStreamLoadPutRequest(fallbackUri, target, payload, label, isUniqueKeyMerge);
-            var fallbackResp = await client.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, fallbackProbeCts.Token);
+            var fallbackResp = await client.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
             CacheRouteDecision(target.DataSourceId, rewriteToFeHost: true);
             return (fallbackResp, "DorisStreamLoad:FeHostRewrite", true);
         }
         catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
         {
             throw new DorisBeUnreachableException(
-                $"Doris BE 地址 {advertisedAuthority} 与回退地址 {fallbackUri.Authority} 均不可达（{fallbackProbeMs}ms 探测超时或拒绝连接），将交由上层写入器切换 FE SQL 批量回退通道。",
+                $"Doris BE 地址 {advertisedAuthority} 与回退地址 {fallbackUri.Authority} 均不可达，将交由上层写入器切换 FE SQL 批量回退通道。",
                 label,
                 ex);
+        }
+    }
+
+    private static async Task<bool> ProbeTcpEndpointAsync(string host, int port, int timeoutMs, CancellationToken outerToken)
+    {
+        using var tcpClient = new TcpClient();
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+        probeCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(200, timeoutMs)));
+        try
+        {
+            string connectHost = host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
+            await tcpClient.ConnectAsync(connectHost, port, probeCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception) when (!outerToken.IsCancellationRequested)
+        {
+            return false;
         }
     }
 
@@ -536,6 +751,8 @@ public sealed class DorisStreamLoadClient
             {
                 Label = wire.Label ?? label,
                 Status = wire.Status,
+                TxnId = wire.TxnId > 0 ? wire.TxnId : null,
+                IsPreCommitted = target.Options.Doris.TwoPhaseCommit,
                 NumberLoadedRows = wire.NumberLoadedRows,
                 NumberFilteredRows = wire.NumberFilteredRows,
                 LoadBytes = wire.LoadBytes,
@@ -760,26 +977,40 @@ public sealed class DorisStreamLoadClient
         }
 
         // 防 SSRF 护栏 1：严禁跳转至云厂商实例元数据链路本地地址（AWS/GCP/Azure/Alibaba Cloud）并泄露 Basic Auth 头
-        if (host.Equals("169.254.169.254", StringComparison.OrdinalIgnoreCase) ||
-            host.Equals("metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
-            host.Equals("100.100.100.200", StringComparison.OrdinalIgnoreCase))
+        string normalizedHost = TrimIpv6Brackets(host.Trim());
+        if (normalizedHost.Equals("169.254.169.254", StringComparison.OrdinalIgnoreCase) ||
+            normalizedHost.Equals("metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
+            normalizedHost.Equals("100.100.100.200", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException($"安全护栏拦截了疑似云元数据 SSRF 的 Doris 重定向目标 '{host}'。");
         }
 
-        if (IPAddress.TryParse(host, out IPAddress? ip))
+        if (IPAddress.TryParse(normalizedHost, out IPAddress? ip))
         {
+            // 必须将 IPv4-mapped IPv6（如 ::ffff:169.254.169.254 或 ::ffff:127.0.0.1）还原为 IPv4 后再判定，防止绕过 SSRF 检查
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            // 显式拦截未指定地址 0.0.0.0 与 ::（在部分操作系统上会被路由至本机环回接口）
+            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            {
+                throw new InvalidOperationException($"安全护栏拦截了未指定地址 SSRF 重定向目标 '{host}'。");
+            }
+
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {
                 byte[] octets = ip.GetAddressBytes();
-                if (octets[0] == 169 && octets[1] == 254)
+                if ((octets[0] == 169 && octets[1] == 254) ||
+                    (octets[0] == 100 && octets[1] == 100 && octets[2] == 100 && octets[3] == 200))
                 {
-                    throw new InvalidOperationException($"安全护栏拦截了链路本地地址 SSRF 重定向目标 '{ip}'。");
+                    throw new InvalidOperationException($"安全护栏拦截了链路本地或云元数据地址 SSRF 重定向目标 '{ip}'。");
                 }
             }
             else if (ip.IsIPv6LinkLocal)
             {
-                throw new InvalidOperationException($"安全护栏拦截了 IPv6 链路本地重定向目标 '{ip}'。");
+                throw new InvalidOperationException($"安全护栏拦截了 IPv6 链路本地 SSRF 重定向目标 '{ip}'。");
             }
 
             if (IPAddress.IsLoopback(ip) && !IsLoopbackHost(configuredFeHost) && !portExplicitlyMapped)
@@ -787,7 +1018,7 @@ public sealed class DorisStreamLoadClient
                 throw new InvalidOperationException($"远端 Doris FE 不允许将流量重定向至宿主机环回地址 '{ip}'。");
             }
         }
-        else if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+        else if (normalizedHost.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
                  !IsLoopbackHost(configuredFeHost) &&
                  !portExplicitlyMapped)
         {
@@ -802,9 +1033,62 @@ public sealed class DorisStreamLoadClient
         }
     }
 
-    private static bool IsLoopbackHost(string host) =>
-        host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-        || (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip));
+    private static bool IsLoopbackHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        string normalized = TrimIpv6Brackets(host.Trim());
+        if (normalized.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(normalized, out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            return IPAddress.IsLoopback(ip);
+        }
+
+        return false;
+    }
+
+    private static string TrimIpv6Brackets(string host) =>
+        host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
+
+    private static bool HasExplicitPortInUriText(string uriText)
+    {
+        if (string.IsNullOrWhiteSpace(uriText))
+        {
+            return false;
+        }
+
+        int schemeEnd = uriText.IndexOf("://", StringComparison.Ordinal);
+        string withoutScheme = schemeEnd >= 0 ? uriText[(schemeEnd + 3)..] : uriText;
+        int pathStart = withoutScheme.IndexOfAny(['/', '?', '#']);
+        string authority = pathStart >= 0 ? withoutScheme[..pathStart] : withoutScheme;
+
+        int atIdx = authority.LastIndexOf('@');
+        if (atIdx >= 0)
+        {
+            authority = authority[(atIdx + 1)..];
+        }
+
+        if (authority.StartsWith('['))
+        {
+            int closingBracket = authority.IndexOf(']');
+            return closingBracket >= 0 && closingBracket + 1 < authority.Length && authority[closingBracket + 1] == ':';
+        }
+
+        int colonIdx = authority.LastIndexOf(':');
+        return colonIdx > 0 && colonIdx + 1 < authority.Length && int.TryParse(authority[(colonIdx + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out _);
+    }
 
     private static void ParseHostPortMapping(
         string mappedValue,
@@ -814,10 +1098,12 @@ public sealed class DorisStreamLoadClient
         out bool portExplicitlyMapped)
     {
         string trimmed = mappedValue.Trim();
-        if (Uri.TryCreate($"http://{trimmed}", UriKind.Absolute, out Uri? parsed) && !string.IsNullOrWhiteSpace(parsed.Host))
+        string candidate = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : $"http://{trimmed}";
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out Uri? parsed) && !string.IsNullOrWhiteSpace(parsed.Host))
         {
             host = parsed.Host;
-            if (!parsed.IsDefaultPort && trimmed.Contains(':', StringComparison.Ordinal))
+            // 不能用 !parsed.IsDefaultPort 判定是否显式传端口，否则 "be.internal:80" / "be.internal:443" 会被误判为未指定端口并覆盖为 8040
+            if (HasExplicitPortInUriText(candidate))
             {
                 port = parsed.Port;
                 portExplicitlyMapped = true;
@@ -902,6 +1188,7 @@ public sealed class DorisStreamLoadClient
 
     private sealed class DorisStreamLoadWireResponse
     {
+        public long TxnId { get; set; }
         public string? Status { get; set; }
         public string? ExistingJobStatus { get; set; }
         public string? Message { get; set; }
@@ -915,6 +1202,13 @@ public sealed class DorisStreamLoadClient
         [JsonPropertyName("ErrorURL")]
         public string? ErrorUrl { get; set; }
     }
+
+    private sealed class DorisTwoPhaseCommitWireResponse
+    {
+        public string? Status { get; set; }
+        public string? Msg { get; set; }
+        public string? Message { get; set; }
+    }
 }
 
 /// <summary>
@@ -927,6 +1221,12 @@ public sealed class DorisStreamLoadResult
 
     /// <summary>Doris 返回的状态码字符串（如 <c>Success</c> 或 <c>Label Already Exists</c>）。</summary>
     public string Status { get; init; } = string.Empty;
+
+    /// <summary>Doris 分配的事务 ID（启用 <c>TwoPhaseCommit</c> 时用于后续 <c>_stream_load_2pc</c> 提交或中止）。</summary>
+    public long? TxnId { get; init; }
+
+    /// <summary>指示本次批次是否处于两阶段提交的 <c>PRECOMMITTED</c> 预提交状态，需在整表落盘后统一提交。</summary>
+    public bool IsPreCommitted { get; init; }
 
     /// <summary>Doris 实际写入行数。</summary>
     public long NumberLoadedRows { get; init; }

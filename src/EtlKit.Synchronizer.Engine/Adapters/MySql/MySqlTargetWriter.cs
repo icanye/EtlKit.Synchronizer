@@ -6,6 +6,7 @@ using System.Text;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -203,9 +204,10 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
                 BulkCopyTimeout = target.EffectiveCommandTimeoutSeconds
             };
 
-            for (int i = 0; i < batch.Columns.Count; i++)
+            // MySqlBulkCopy 将 DestinationColumn 原样拼入 LOAD DATA LOCAL INFILE 列清单，必须反引号转义以兼容 order/group/key 等保留字列名
+            foreach (var mapping in BuildBulkCopyColumnMappings(batch.Columns))
             {
-                bulkCopy.ColumnMappings.Add(new MySqlBulkCopyColumnMapping(i, batch.Columns[i].Name));
+                bulkCopy.ColumnMappings.Add(mapping);
             }
 
             await using var batchReader = new RowBatchDbDataReader(batch);
@@ -223,6 +225,20 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
             warnings.Add(msg);
             return false;
         }
+    }
+
+    /// <summary>
+    /// 构造带反引号安全转义目标列名的 <see cref="MySqlBulkCopyColumnMapping"/> 集合。
+    /// </summary>
+    internal static List<MySqlBulkCopyColumnMapping> BuildBulkCopyColumnMappings(IReadOnlyList<ColumnSchema> columns)
+    {
+        var mappings = new List<MySqlBulkCopyColumnMapping>(columns.Count);
+        for (int i = 0; i < columns.Count; i++)
+        {
+            mappings.Add(new MySqlBulkCopyColumnMapping(i, QuoteIdentifier(columns[i].Name)));
+        }
+
+        return mappings;
     }
 
     private static async Task WriteBatchMultiRowAsync(
@@ -318,7 +334,7 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
                 if (c > 0) sql.Append(',');
                 string pName = $"@p{paramIdx++}";
                 sql.Append(pName);
-                cmd.Parameters.AddWithValue(pName, row[c] ?? DBNull.Value);
+                cmd.Parameters.AddWithValue(pName, NormalizeMySqlCellValue(row[c]));
             }
 
             sql.Append(')');
@@ -522,14 +538,17 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
             ? QuoteIdentifier(tableName)
             : $"{QuoteIdentifier(dbName)}.{QuoteIdentifier(tableName)}";
 
-    private static string BuildBoundedTempTableName(string baseTableName, string infix)
+    private static string BuildBoundedTempTableName(string baseTableName, string infix) =>
+        SqlDialectHelper.BuildBoundedTableName(baseTableName, infix, maxUtf8Bytes: 64);
+
+    private static object NormalizeMySqlCellValue(object? raw) => raw switch
     {
-        // MySQL 表标识符最长 64 字符（超出报 Error 1059），预留 14 字符给 __stg_xxxxxxxx 后缀
-        string suffix = $"{infix}{Guid.NewGuid().ToString("N")[..8]}";
-        int maxPrefix = 64 - suffix.Length;
-        string prefix = baseTableName.Length <= maxPrefix ? baseTableName : baseTableName[..maxPrefix];
-        return string.Concat(prefix, suffix);
-    }
+        null or DBNull => DBNull.Value,
+        DateTimeOffset dto => dto.UtcDateTime,
+        DateOnly d => d.ToDateTime(TimeOnly.MinValue),
+        TimeOnly t => t.ToTimeSpan(),
+        _ => raw
+    };
 
     private static string QuoteIdentifier(string identifier)
     {
@@ -548,8 +567,9 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
 
     /// <summary>
     /// 供 <see cref="MySqlBulkCopy"/> 零额外行分配流式读取 <see cref="RowBatch"/> 的轻量级内部只进读取器。
+    /// 自动将 <see cref="DateTimeOffset"/> 归一化为 UTC <see cref="DateTime"/>，避免跨库写入 MySQL 时触发类型强转异常。
     /// </summary>
-    private sealed class RowBatchDbDataReader(RowBatch batch) : DbDataReader
+    internal sealed class RowBatchDbDataReader(RowBatch batch) : DbDataReader
     {
         private int _index = -1;
         private bool _closed;
@@ -566,7 +586,7 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
         public override bool NextResult() => false;
         public override void Close() => _closed = true;
 
-        public override object GetValue(int ordinal) => batch.Rows[_index][ordinal] ?? DBNull.Value;
+        public override object GetValue(int ordinal) => NormalizeMySqlCellValue(batch.Rows[_index][ordinal]);
         public override bool IsDBNull(int ordinal) => batch.Rows[_index][ordinal] is null or DBNull;
         public override string GetName(int ordinal) => batch.Columns[ordinal].Name;
         public override string GetDataTypeName(int ordinal) => batch.Columns[ordinal].NativeType;
@@ -594,11 +614,22 @@ public sealed class MySqlTargetWriter : IDbTargetWriter
         public override bool GetBoolean(int ordinal) => Convert.ToBoolean(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override byte GetByte(int ordinal) => Convert.ToByte(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override char GetChar(int ordinal) => Convert.ToChar(GetValue(ordinal), CultureInfo.InvariantCulture);
-        public override DateTime GetDateTime(int ordinal) => (DateTime)GetValue(ordinal);
+        public override DateTime GetDateTime(int ordinal) => GetValue(ordinal) switch
+        {
+            DateTime dt => dt,
+            DateTimeOffset dto => dto.UtcDateTime,
+            DateOnly d => d.ToDateTime(TimeOnly.MinValue),
+            var other => Convert.ToDateTime(other, CultureInfo.InvariantCulture)
+        };
         public override decimal GetDecimal(int ordinal) => Convert.ToDecimal(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override double GetDouble(int ordinal) => Convert.ToDouble(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override float GetFloat(int ordinal) => Convert.ToSingle(GetValue(ordinal), CultureInfo.InvariantCulture);
-        public override Guid GetGuid(int ordinal) => (Guid)GetValue(ordinal);
+        public override Guid GetGuid(int ordinal) => GetValue(ordinal) switch
+        {
+            Guid g => g,
+            string s => Guid.Parse(s),
+            var other => (Guid)other
+        };
         public override short GetInt16(int ordinal) => Convert.ToInt16(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override int GetInt32(int ordinal) => Convert.ToInt32(GetValue(ordinal), CultureInfo.InvariantCulture);
         public override long GetInt64(int ordinal) => Convert.ToInt64(GetValue(ordinal), CultureInfo.InvariantCulture);

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -67,7 +68,7 @@ public sealed class DorisTargetWriter : IDbTargetWriter
         Guid effectiveRunId = target.CorrelationRunId ?? Guid.NewGuid();
 
         string? stagingTableName = task.SyncMode == SyncMode.FullOverwrite
-            ? BuildBoundedStagingTableName(targetSchema.TableName)
+            ? SqlDialectHelper.BuildStagingTableName(targetSchema.TableName, maxIdentifierLength: 64)
             : null;
         string writeTableName = stagingTableName ?? targetSchema.TableName;
 
@@ -89,6 +90,8 @@ public sealed class DorisTargetWriter : IDbTargetWriter
         bool loggedSqlFallbackWarning = false;
         MySqlConnection? fallbackConn = null;
         string writeQualifiedTable = FormatQualifiedTable(effectiveDb, writeTableName);
+        // 两阶段提交（TwoPhaseCommit = true）模式下记录所有处于 PRECOMMITTED 状态的事务 ID，整表完成后统一提交，任一失败时中止未提交事务
+        var pendingTwoPhaseTxnIds = new List<long>();
 
         try
         {
@@ -113,6 +116,21 @@ public sealed class DorisTargetWriter : IDbTargetWriter
                             label,
                             isUniqueKeyMerge,
                             ct);
+
+                        if (result.IsPreCommitted)
+                        {
+                            if (result.TxnId is not > 0)
+                            {
+                                throw new DorisStreamLoadException(
+                                    $"Doris 启用了 TwoPhaseCommit，但批次 #{batch.BatchSequence} (label={label}) 响应未返回有效 TxnId，无法完成事务提交。",
+                                    status: "MissingTxnId",
+                                    label: label,
+                                    errorUrl: null,
+                                    diagnosticExcerpt: null);
+                            }
+
+                            pendingTwoPhaseTxnIds.Add(result.TxnId.Value);
+                        }
 
                         strategyUsed = result.RouteStrategyUsed;
                         if (!loggedRewriteWarning && string.Equals(result.RouteStrategyUsed, "DorisStreamLoad:FeHostRewrite", StringComparison.Ordinal))
@@ -170,6 +188,14 @@ public sealed class DorisTargetWriter : IDbTargetWriter
                 });
             }
 
+            // 整表所有批次成功预提交后，必须在影子表原子置换之前逐一提交所有 2PC 事务，确保数据对查询与 REPLACE TABLE 可见
+            while (pendingTwoPhaseTxnIds.Count > 0)
+            {
+                long txnId = pendingTwoPhaseTxnIds[0];
+                await _streamLoadClient.CommitTransactionAsync(target, effectiveDb, writeTableName, txnId, ct);
+                pendingTwoPhaseTxnIds.RemoveAt(0);
+            }
+
             if (stagingTableName is not null)
             {
                 await ReplaceTargetWithStagingTableAsync(target, effectiveDb, targetSchema.TableName, stagingTableName, ct);
@@ -187,6 +213,11 @@ public sealed class DorisTargetWriter : IDbTargetWriter
         }
         catch
         {
+            if (pendingTwoPhaseTxnIds.Count > 0)
+            {
+                await TryAbortPendingTransactionsQuietlyAsync(target, effectiveDb, writeTableName, pendingTwoPhaseTxnIds);
+            }
+
             if (stagingTableName is not null)
             {
                 await TryDropStagingTableQuietlyAsync(target, effectiveDb, stagingTableName);
@@ -198,6 +229,25 @@ public sealed class DorisTargetWriter : IDbTargetWriter
             if (fallbackConn is not null)
             {
                 await fallbackConn.DisposeAsync();
+            }
+        }
+    }
+
+    private async Task TryAbortPendingTransactionsQuietlyAsync(
+        ResolvedConnectionContext target,
+        string dbName,
+        string tableName,
+        IReadOnlyList<long> pendingTxnIds)
+    {
+        foreach (long txnId in pendingTxnIds)
+        {
+            try
+            {
+                await _streamLoadClient.AbortTransactionAsync(target, dbName, tableName, txnId, CancellationToken.None);
+            }
+            catch (Exception abortEx)
+            {
+                _logger.LogWarning(abortEx, "中止 Doris 2PC 预提交事务 (txn_id={TxnId}, table={Table}) 时发生非致命异常。", txnId, tableName);
             }
         }
     }
@@ -315,14 +365,6 @@ public sealed class DorisTargetWriter : IDbTargetWriter
 
     private static string FormatQualifiedTable(string dbName, string tableName) =>
         $"{QuoteIdentifier(dbName)}.{QuoteIdentifier(tableName)}";
-
-    private static string BuildBoundedStagingTableName(string baseTableName)
-    {
-        string suffix = $"__stg_{Guid.NewGuid().ToString("N")[..8]}";
-        int maxPrefix = 64 - suffix.Length;
-        string prefix = baseTableName.Length <= maxPrefix ? baseTableName : baseTableName[..maxPrefix];
-        return string.Concat(prefix, suffix);
-    }
 
     private static string QuoteIdentifier(string identifier)
     {

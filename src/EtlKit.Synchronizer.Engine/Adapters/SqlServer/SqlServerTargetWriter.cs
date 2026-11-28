@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Text;
 using EtlKit.Synchronizer.Core.Abstractions;
@@ -96,6 +97,9 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
         string qualifiedLive = $"{quotedSchema}.{SqlServerSchemaProvider.QuoteSqlServerIdentifier(targetSchema.TableName)}";
         string qualifiedStaging = $"{quotedSchema}.{SqlServerSchemaProvider.QuoteSqlServerIdentifier(stagingTableName)}";
 
+        // 在拉取源端数据前快速检查外键引用：SQL Server 严禁 DROP 被子表外键引用的生产表（Error 3726），提前给出明确策略提示
+        await EnsureNoIncomingForeignKeysAsync(conn, qualifiedLive, schemaName, targetSchema.TableName, target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
+
         // 严禁预先 TRUNCATE 生产表：使用 SELECT TOP (0) * INTO 克隆全部列类型与 IDENTITY 属性至影子表，开启 TableLock 最小日志极速灌入
         await ExecuteSqlAsync(conn, null, $"SELECT TOP (0) * INTO {qualifiedStaging} FROM {qualifiedLive};", target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
 
@@ -135,6 +139,15 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
                 await ExecuteSqlAsync(conn, null, addPkSql, target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
             }
 
+            // SELECT TOP (0) * INTO 不会复制 DEFAULT 约束与非主键二级索引：置换上线前从生产表补全至影子表，防止切换后永久丢失索引与默认值
+            await CloneDefaultConstraintsAndSecondaryIndexesAsync(
+                conn,
+                schemaName,
+                targetSchema.TableName,
+                qualifiedStaging,
+                target.EffectiveCommandTimeoutSeconds,
+                ct).ConfigureAwait(false);
+
             // 所有批次落盘校验通过后，在元数据事务内原子删除旧表并将影子表重命名为正式表
             await using var swapTx = (SqlTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
             await ExecuteSqlAsync(conn, swapTx, $"DROP TABLE {qualifiedLive};", target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
@@ -164,6 +177,170 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
 
             throw;
         }
+    }
+
+    private static async Task EnsureNoIncomingForeignKeysAsync(
+        SqlConnection conn,
+        string qualifiedLive,
+        string schemaName,
+        string tableName,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
+        const string fkCheckSql = """
+            SELECT fk.name, OBJECT_SCHEMA_NAME(fk.parent_object_id), OBJECT_NAME(fk.parent_object_id)
+            FROM sys.foreign_keys fk
+            INNER JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
+            INNER JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
+            WHERE rs.name = @schema AND rt.name = @table;
+            """;
+
+        await using var cmd = new SqlCommand(fkCheckSql, conn) { CommandTimeout = timeoutSeconds };
+        cmd.Parameters.AddWithValue("@schema", schemaName);
+        cmd.Parameters.AddWithValue("@table", tableName);
+
+        var referencing = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            referencing.Add($"{reader.GetString(1)}.{reader.GetString(2)} ({reader.GetString(0)})");
+        }
+
+        if (referencing.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"SQL Server 目标表 {qualifiedLive} 正被下游外键引用 [{string.Join(", ", referencing)}]，无法执行 FullOverwrite 影子表 DROP 置换（Error 3726）。请改用 IncrementalUpsert 模式，或先在维护窗口解除外键约束后再执行全量覆盖。");
+        }
+    }
+
+    private async Task CloneDefaultConstraintsAndSecondaryIndexesAsync(
+        SqlConnection conn,
+        string schemaName,
+        string liveTableName,
+        string qualifiedStaging,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
+        // 1. 克隆列级 DEFAULT 约束（使用无名 DEFAULT 约束，避免与正式表约束名冲突）
+        const string defaultSql = """
+            SELECT c.name, dc.definition
+            FROM sys.default_constraints dc
+            INNER JOIN sys.columns c ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
+            INNER JOIN sys.tables t ON c.object_id = t.object_id
+            INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
+            WHERE s.name = @schema AND t.name = @table;
+            """;
+
+        var defaultDefs = new List<(string ColumnName, string Definition)>();
+        await using (var dcCmd = new SqlCommand(defaultSql, conn) { CommandTimeout = timeoutSeconds })
+        {
+            dcCmd.Parameters.AddWithValue("@schema", schemaName);
+            dcCmd.Parameters.AddWithValue("@table", liveTableName);
+            await using var reader = await dcCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                defaultDefs.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        foreach (var (colName, definition) in defaultDefs)
+        {
+            string addDefSql = $"ALTER TABLE {qualifiedStaging} ADD DEFAULT {definition} FOR {SqlServerSchemaProvider.QuoteSqlServerIdentifier(colName)};";
+            await ExecuteSqlAsync(conn, null, addDefSql, timeoutSeconds, ct).ConfigureAwait(false);
+        }
+
+        // 2. 克隆非主键二级索引与唯一索引（保留键列顺序、ASC/DESC、INCLUDE 列与过滤谓词 WHERE）
+        const string indexSql = """
+            SELECT
+                i.index_id, i.name, i.is_unique, i.type_desc, i.filter_definition,
+                c.name AS col_name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column
+            FROM sys.indexes i
+            INNER JOIN sys.tables t ON i.object_id = t.object_id
+            INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
+            INNER JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+            INNER JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE s.name = @schema AND t.name = @table
+              AND i.is_primary_key = 0
+              AND i.is_hypothetical = 0
+              AND i.type IN (1, 2)
+            ORDER BY i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id;
+            """;
+
+        var indexGroups = new Dictionary<int, (string Name, bool IsUnique, string TypeDesc, string? Filter, List<(string Col, bool Desc)> Keys, List<string> Includes)>();
+        await using (var idxCmd = new SqlCommand(indexSql, conn) { CommandTimeout = timeoutSeconds })
+        {
+            idxCmd.Parameters.AddWithValue("@schema", schemaName);
+            idxCmd.Parameters.AddWithValue("@table", liveTableName);
+            await using var reader = await idxCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                int indexId = reader.GetInt32(0);
+                if (!indexGroups.TryGetValue(indexId, out var entry))
+                {
+                    entry = (
+                        reader.GetString(1),
+                        reader.GetBoolean(2),
+                        reader.GetString(3),
+                        await reader.IsDBNullAsync(4, ct).ConfigureAwait(false) ? null : reader.GetString(4),
+                        [],
+                        []);
+                    indexGroups[indexId] = entry;
+                }
+
+                string colName = reader.GetString(5);
+                bool isDesc = reader.GetBoolean(7);
+                bool isIncluded = reader.GetBoolean(8);
+                if (isIncluded)
+                {
+                    entry.Includes.Add(colName);
+                }
+                else
+                {
+                    entry.Keys.Add((colName, isDesc));
+                }
+            }
+        }
+
+        foreach (var idx in indexGroups.Values)
+        {
+            if (idx.Keys.Count == 0)
+            {
+                continue;
+            }
+
+            string createIdxSql = BuildCreateSecondaryIndexSql(qualifiedStaging, idx.Name, idx.IsUnique, idx.TypeDesc, idx.Keys, idx.Includes, idx.Filter);
+            await ExecuteSqlAsync(conn, null, createIdxSql, timeoutSeconds, ct).ConfigureAwait(false);
+        }
+    }
+
+    internal static string BuildCreateSecondaryIndexSql(
+        string qualifiedStaging,
+        string indexName,
+        bool isUnique,
+        string typeDesc,
+        IReadOnlyList<(string ColumnName, bool IsDescending)> keyColumns,
+        IReadOnlyList<string> includeColumns,
+        string? filterDefinition)
+    {
+        string uniqueClause = isUnique ? "UNIQUE " : string.Empty;
+        string typeClause = string.Equals(typeDesc, "CLUSTERED", StringComparison.OrdinalIgnoreCase) ? "CLUSTERED" : "NONCLUSTERED";
+        string keysSql = string.Join(", ", keyColumns.Select(k =>
+            $"{SqlServerSchemaProvider.QuoteSqlServerIdentifier(k.ColumnName)} {(k.IsDescending ? "DESC" : "ASC")}"));
+        var sb = new StringBuilder(256)
+            .Append($"CREATE {uniqueClause}{typeClause} INDEX {SqlServerSchemaProvider.QuoteSqlServerIdentifier(indexName)} ON {qualifiedStaging} ({keysSql})");
+        if (includeColumns.Count > 0)
+        {
+            string incSql = string.Join(", ", includeColumns.Select(SqlServerSchemaProvider.QuoteSqlServerIdentifier));
+            sb.Append($" INCLUDE ({incSql})");
+        }
+
+        if (!string.IsNullOrWhiteSpace(filterDefinition))
+        {
+            sb.Append($" WHERE {filterDefinition}");
+        }
+
+        sb.Append(';');
+        return sb.ToString();
     }
 
     private static async Task<(long RowsWritten, int BatchesProcessed, string Strategy)> WriteIncrementalAppendAsync(
@@ -206,7 +383,7 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
         return (totalRows, batchCount, "SqlBulkCopy:Append");
     }
 
-    private static async Task<(long RowsWritten, int BatchesProcessed, string Strategy)> WriteIncrementalUpsertAsync(
+    private async Task<(long RowsWritten, int BatchesProcessed, string Strategy)> WriteIncrementalUpsertAsync(
         SqlConnection conn,
         ResolvedConnectionContext target,
         SyncTableTask task,
@@ -266,7 +443,8 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
                 target.EffectiveCommandTimeoutSeconds,
                 ct).ConfigureAwait(false);
 
-            // SQL Server 同一连接会话同一时刻只允许一张表开启 IDENTITY_INSERT，必须用 try/finally 确保无条件关闭
+            // SQL Server 同一连接会话同一时刻只允许一张表开启 IDENTITY_INSERT，必须用 try/finally 确保关闭；
+            // 若 MERGE 导致事务已中止或连接断开，finally 中必须捕获次生异常，避免掩盖真实的 MERGE 根因异常。
             if (hasIdentityColumnInBatch)
             {
                 await ExecuteSqlAsync(conn, tx, $"SET IDENTITY_INSERT {qualifiedLive} ON;", target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
@@ -276,7 +454,17 @@ public sealed class SqlServerTargetWriter : IDbTargetWriter
                 }
                 finally
                 {
-                    await ExecuteSqlAsync(conn, tx, $"SET IDENTITY_INSERT {qualifiedLive} OFF;", target.EffectiveCommandTimeoutSeconds, CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        if (conn.State == ConnectionState.Open)
+                        {
+                            await ExecuteSqlAsync(conn, tx, $"SET IDENTITY_INSERT {qualifiedLive} OFF;", target.EffectiveCommandTimeoutSeconds, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception offEx)
+                    {
+                        _logger.LogWarning(offEx, "SQL Server MERGE 结束后关闭 {Table} 的 IDENTITY_INSERT 时发生非致命异常（已保留原始异常）。", qualifiedLive);
+                    }
                 }
             }
             else
