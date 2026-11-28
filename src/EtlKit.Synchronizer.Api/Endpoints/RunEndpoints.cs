@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
 using EtlKit.Synchronizer.Api.Security;
@@ -15,7 +16,7 @@ namespace EtlKit.Synchronizer.Api.Endpoints;
 public static class RunEndpoints
 {
     /// <summary>
-    /// 注册运行历史列表、单次运行子表详情与实时取消信号端点。
+    /// 注册运行历史列表、可见活跃运行计数、单次运行子表详情与实时取消信号端点。
     /// </summary>
     /// <param name="app">端点路由构建器。</param>
     /// <returns>运行记录路由组构建器。</returns>
@@ -25,18 +26,23 @@ public static class RunEndpoints
             .WithTags("Runs");
 
         group.MapGet("/", GetRunsAsync)
-            .WithSummary("分页查询同步运行历史记录（支持按作业 ID 与运行状态筛选）")
+            .WithSummary("分页查询当前用户可见作业范围内的同步运行历史记录")
             .Produces<PagedRunsResponse>(StatusCodes.Status200OK);
 
+        group.MapGet("/active-count", GetActiveRunsCountAsync)
+            .WithSummary("统计当前用户可见作业范围内处于排队或运行中的活跃实例数")
+            .Produces<ActiveRunsCountResponse>(StatusCodes.Status200OK);
+
         group.MapGet("/{runId:guid}", GetRunByIdAsync)
-            .WithSummary("查询单次运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情")
+            .WithSummary("查询单次可见运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情")
             .Produces<SyncRunDetailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{runId:guid}/cancel", CancelRunAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("向排队或执行中的同步运行实例发送协作式取消信号")
+            .WithSummary("向排队或执行中的同步运行实例发送协作式取消信号（需管理员、所有者或 Operate 授权）")
             .Produces<CancelRunResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         return group;
@@ -47,7 +53,9 @@ public static class RunEndpoints
         SyncRunStatus? status,
         int? page,
         int? pageSize,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         CancellationToken ct)
     {
         if (status.HasValue && !Enum.IsDefined(status.Value))
@@ -61,7 +69,8 @@ public static class RunEndpoints
         int effectivePage = Math.Max(1, page ?? 1);
         int effectivePageSize = Math.Clamp(pageSize ?? 20, 1, 200);
 
-        IQueryable<SyncRun> query = db.SyncRuns.AsNoTracking();
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        IQueryable<SyncRun> query = accessGuard.ScopeVisibleRuns(db, user).AsNoTracking();
         if (jobId.HasValue && jobId.Value != Guid.Empty)
         {
             query = query.Where(r => r.SyncJobId == jobId.Value);
@@ -93,11 +102,28 @@ public static class RunEndpoints
         });
     }
 
-    private static async Task<IResult> GetRunByIdAsync(
-        Guid runId,
+    private static async Task<IResult> GetActiveRunsCountAsync(
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        int activeCount = await accessGuard.ScopeVisibleRuns(db, user)
+            .AsNoTracking()
+            .CountAsync(r => r.Status == SyncRunStatus.Queued || r.Status == SyncRunStatus.Running, ct);
+
+        return Results.Ok(new ActiveRunsCountResponse { ActiveRuns = activeCount });
+    }
+
+    private static async Task<IResult> GetRunByIdAsync(
+        Guid runId,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        CancellationToken ct)
+    {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         SyncRun? run = await db.SyncRuns
             .AsNoTracking()
             .Include(r => r.TableLogs)
@@ -111,22 +137,55 @@ public static class RunEndpoints
                 detail: $"SyncRun '{runId}' does not exist.");
         }
 
-        return Results.Ok(ApiDtoMapper.ToDetailResponse(run));
-    }
-
-    private static async Task<IResult> CancelRunAsync(
-        Guid runId,
-        SynchronizerDbContext db,
-        ISyncJobOrchestrator orchestrator,
-        CancellationToken ct)
-    {
-        bool exists = await db.SyncRuns.AsNoTracking().AnyAsync(r => r.Id == runId, ct);
-        if (!exists)
+        // 运行记录严格继承父 SyncJob 可见性，越权访问他人运行实例统一返回 404 防枚举。
+        ResourceAccessLevel? access = await accessGuard.GetJobAccessAsync(db, user, run.SyncJobId, ct);
+        if (access is null)
         {
             return Results.Problem(
                 statusCode: StatusCodes.Status404NotFound,
                 title: "SyncRun not found",
                 detail: $"SyncRun '{runId}' does not exist.");
+        }
+
+        return Results.Ok(ApiDtoMapper.ToDetailResponse(run));
+    }
+
+    private static async Task<IResult> CancelRunAsync(
+        Guid runId,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        ISyncJobOrchestrator orchestrator,
+        CancellationToken ct)
+    {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        Guid? syncJobId = await db.SyncRuns
+            .AsNoTracking()
+            .Where(r => r.Id == runId)
+            .Select(r => (Guid?)r.SyncJobId)
+            .FirstOrDefaultAsync(ct);
+
+        if (!syncJobId.HasValue)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "SyncRun not found",
+                detail: $"SyncRun '{runId}' does not exist.");
+        }
+
+        ResourceAccessLevel? access = await accessGuard.GetJobAccessAsync(db, user, syncJobId.Value, ct);
+        if (access is null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "SyncRun not found",
+                detail: $"SyncRun '{runId}' does not exist.");
+        }
+
+        IResult? operateError = accessGuard.EnsureCanOperateJob(access, syncJobId.Value);
+        if (operateError is not null)
+        {
+            return operateError;
         }
 
         bool signaled = await orchestrator.CancelRunAsync(runId, ct);

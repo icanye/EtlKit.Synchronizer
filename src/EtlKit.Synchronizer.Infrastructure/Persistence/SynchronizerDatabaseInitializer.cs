@@ -1,3 +1,5 @@
+using System.Data;
+using System.Data.Common;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
@@ -8,7 +10,8 @@ using Microsoft.Extensions.Logging;
 namespace EtlKit.Synchronizer.Infrastructure.Persistence;
 
 /// <summary>
-/// 元数据库启动初始化器：负责建表、旧版 SQLite 库认证表平滑升级、开启 WAL 模式、清理悬挂运行记录以及初始化默认环境与可选配置管理员。
+/// 元数据库启动初始化器：负责建表、旧版 SQLite 库认证表与行级权限表（8 表 -> 9 表）平滑升级、
+/// 开启 WAL 模式、清理悬挂运行记录、初始化默认环境与可选配置管理员，并将未归属历史资产认领给首个启用管理员。
 /// </summary>
 public sealed class SynchronizerDatabaseInitializer
 {
@@ -63,6 +66,25 @@ public sealed class SynchronizerDatabaseInitializer
             ON "AuthSessions" ("ExpiresAtUtc");
         """;
 
+    // 旧版 8 表 SQLite 数据库平滑升级为 9 表：幂等建表 SyncJobGrants 与按用户反查索引。
+    private const string EnsureSyncJobGrantsTableSqliteSql = """
+        CREATE TABLE IF NOT EXISTS "SyncJobGrants" (
+            "SyncJobId" TEXT NOT NULL,
+            "UserId" TEXT NOT NULL,
+            "Permission" TEXT NOT NULL,
+            "GrantedByUserId" TEXT NULL,
+            "GrantedAtUtc" TEXT NOT NULL,
+            CONSTRAINT "PK_SyncJobGrants" PRIMARY KEY ("SyncJobId", "UserId"),
+            CONSTRAINT "FK_SyncJobGrants_SyncJobs_SyncJobId"
+                FOREIGN KEY ("SyncJobId") REFERENCES "SyncJobs" ("Id") ON DELETE CASCADE,
+            CONSTRAINT "FK_SyncJobGrants_UserAccounts_UserId"
+                FOREIGN KEY ("UserId") REFERENCES "UserAccounts" ("Id") ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS "IX_SyncJobGrants_UserId"
+            ON "SyncJobGrants" ("UserId");
+        """;
+
     private readonly IDbContextFactory<SynchronizerDbContext> _dbContextFactory;
     private readonly ILogger<SynchronizerDatabaseInitializer> _logger;
     private readonly AuthOptions _authOptions;
@@ -105,13 +127,146 @@ public sealed class SynchronizerDatabaseInitializer
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
                 ct);
 
-            // 兼容既有 App_Data/synchronizer.db：EnsureCreatedAsync 在库非空时会跳过新表，必须幂等补齐认证表与索引。
+            // 兼容既有 App_Data/synchronizer.db：EnsureCreatedAsync 在库非空时会跳过新表与新列，必须幂等补齐认证表、所有权列与作业授权表。
             await db.Database.ExecuteSqlRawAsync(EnsureAuthTablesSqliteSql, ct);
+            await EnsureDataScopeSchemaSqliteAsync(db, ct);
         }
 
         await CleanupStaleRunsAsync(db, ct);
         await SeedDefaultEnvironmentsAsync(db, ct);
         await SeedConfiguredAdminAsync(db, ct);
+        await ClaimUnownedAssetsToFirstEnabledAdminAsync(db, ct);
+    }
+
+    /// <summary>
+    /// 将存量未绑定所有者的历史数据源（默认置为 <see cref="DataSourceShareScope.SharedReadWrite"/> 以保障已有作业平滑过渡）
+    /// 与历史同步作业批量认领给指定管理员账号。供启动初始化及 <c>POST /api/auth/setup</c> 首次引导时复用。
+    /// </summary>
+    /// <param name="db">元数据库上下文。</param>
+    /// <param name="adminUserId">认领资产的管理员用户 ID。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>本次认领的数据源数量与同步作业数量。</returns>
+    public static async Task<(int ClaimedDataSources, int ClaimedJobs)> ClaimUnownedAssetsAsync(
+        SynchronizerDbContext db,
+        Guid adminUserId,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+
+        // 老库升级的存量历史数据源默认设为公共读写，确保升级前已创建的作业与协作流程不因权限收紧而意外中断；
+        // 使用集合级 ExecuteUpdateAsync 直接按 OwnerUserId IS NULL 原子认领，免加载全表且避免历史行 Id 大小写差异引发并发计数异常。
+        int claimedDataSources = await db.DataSourceProfiles
+            .Where(d => d.OwnerUserId == null)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(d => d.OwnerUserId, adminUserId)
+                    .SetProperty(d => d.ShareScope, DataSourceShareScope.SharedReadWrite),
+                ct);
+
+        int claimedJobs = await db.SyncJobs
+            .Where(j => j.OwnerUserId == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(j => j.OwnerUserId, adminUserId),
+                ct);
+
+        return (claimedDataSources, claimedJobs);
+    }
+
+    private static async Task EnsureDataScopeSchemaSqliteAsync(SynchronizerDbContext db, CancellationToken ct)
+    {
+        HashSet<string> dataSourceColumns = await GetSqliteTableColumnsAsync(db, "DataSourceProfiles", ct);
+        if (!dataSourceColumns.Contains("OwnerUserId"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "DataSourceProfiles" ADD COLUMN "OwnerUserId" TEXT NULL;""",
+                ct);
+        }
+
+        if (!dataSourceColumns.Contains("ShareScope"))
+        {
+            // 旧库补列时默认填 SharedReadWrite，使历史数据源在认领前后都保持跨运维可见可用。
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "DataSourceProfiles" ADD COLUMN "ShareScope" TEXT NOT NULL DEFAULT 'SharedReadWrite';""",
+                ct);
+        }
+
+        await db.Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_DataSourceProfiles_OwnerUserId_ShareScope" ON "DataSourceProfiles" ("OwnerUserId", "ShareScope");""",
+            ct);
+
+        HashSet<string> jobColumns = await GetSqliteTableColumnsAsync(db, "SyncJobs", ct);
+        if (!jobColumns.Contains("OwnerUserId"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncJobs" ADD COLUMN "OwnerUserId" TEXT NULL;""",
+                ct);
+        }
+
+        await db.Database.ExecuteSqlRawAsync(
+            """CREATE INDEX IF NOT EXISTS "IX_SyncJobs_OwnerUserId" ON "SyncJobs" ("OwnerUserId");""",
+            ct);
+
+        await db.Database.ExecuteSqlRawAsync(EnsureSyncJobGrantsTableSqliteSql, ct);
+    }
+
+    private static async Task<HashSet<string>> GetSqliteTableColumnsAsync(
+        SynchronizerDbContext db,
+        string tableName,
+        CancellationToken ct)
+    {
+        DbConnection connection = db.Database.GetDbConnection();
+        bool shouldClose = connection.State != ConnectionState.Open;
+        if (shouldClose)
+        {
+            await connection.OpenAsync(ct);
+        }
+
+        try
+        {
+            await using DbCommand cmd = connection.CreateCommand();
+            cmd.CommandText = $"""PRAGMA table_info("{tableName}");""";
+            await using DbDataReader reader = await cmd.ExecuteReaderAsync(ct);
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (await reader.ReadAsync(ct))
+            {
+                columns.Add(reader.GetString(1));
+            }
+
+            return columns;
+        }
+        finally
+        {
+            if (shouldClose)
+            {
+                await connection.CloseAsync();
+            }
+        }
+    }
+
+    private async Task ClaimUnownedAssetsToFirstEnabledAdminAsync(SynchronizerDbContext db, CancellationToken ct)
+    {
+        Guid? firstAdminId = await db.UserAccounts
+            .AsNoTracking()
+            .Where(u => u.Role == UserRole.Admin && u.IsEnabled)
+            .OrderBy(u => u.CreatedAtUtc)
+            .ThenBy(u => u.Id)
+            .Select(u => (Guid?)u.Id)
+            .FirstOrDefaultAsync(ct);
+
+        if (!firstAdminId.HasValue)
+        {
+            return;
+        }
+
+        (int claimedDs, int claimedJobs) = await ClaimUnownedAssetsAsync(db, firstAdminId.Value, ct);
+        if (claimedDs > 0 || claimedJobs > 0)
+        {
+            _logger.LogInformation(
+                "Claimed {DataSourceCount} unowned DataSource(s) (as SharedReadWrite) and {JobCount} unowned SyncJob(s) to initial Admin '{AdminUserId}'.",
+                claimedDs,
+                claimedJobs,
+                firstAdminId.Value);
+        }
     }
 
     private async Task CleanupStaleRunsAsync(SynchronizerDbContext db, CancellationToken ct)

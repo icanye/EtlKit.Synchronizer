@@ -41,6 +41,9 @@ public sealed class SyncJob
     /// <summary>隶属于本作业的分阶段表同步任务列表。</summary>
     public List<SyncTableTask> Tasks { get; set; } = [];
 
+    /// <summary>作业所属创建者用户 ID（历史升级未认领前可能为空，初始化或首次引导管理员时自动认领）。</summary>
+    public Guid? OwnerUserId { get; set; }
+
     /// <summary>记录创建时间（UTC）。</summary>
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 

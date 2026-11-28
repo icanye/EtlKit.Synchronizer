@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
 using EtlKit.Synchronizer.Api.Security;
@@ -15,14 +16,16 @@ namespace EtlKit.Synchronizer.Api.Endpoints;
 public static class SchemaEndpoints
 {
     /// <summary>
-    /// 注册表结构差异对比计划（<c>/api/schema/plan</c>）与目标库建表/演进应用（<c>/api/schema/apply</c>）端点。
+    /// 注册表结构差异对比计划（<c>/api/schema/plan</c>）与目标库建表/演进应用（<c>/api/schema/apply</c>）端点（均收紧为 <c>RequireOperator</c>）。
     /// </summary>
     /// <param name="app">端点路由构建器。</param>
     /// <returns>表结构同步路由组构建器。</returns>
     public static RouteGroupBuilder MapSchemaEndpoints(this IEndpointRouteBuilder app)
     {
+        // Schema 探查与应用直接访问数据源拓扑结构，Viewer 角色一律拒绝（403）。
         RouteGroupBuilder group = app.MapGroup("/api/schema")
-            .WithTags("Schema");
+            .WithTags("Schema")
+            .RequireAuthorization(AuthPolicies.RequireOperator);
 
         group.MapPost("/plan", PlanSchemaAsync)
             .WithSummary("预览源表到目标表的同构/异构建表 DDL 及增量差异风险评估")
@@ -31,10 +34,10 @@ public static class SchemaEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/apply", ApplySchemaAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("在目标库执行经校验的建表或增量 ALTER TABLE 计划")
+            .WithSummary("在目标库执行经校验的建表或增量 ALTER TABLE 计划（公共只读目标库返 403）")
             .Produces<SchemaPlanResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
@@ -43,7 +46,9 @@ public static class SchemaEndpoints
 
     private static async Task<IResult> PlanSchemaAsync(
         SchemaPlanRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
@@ -56,15 +61,18 @@ public static class SchemaEndpoints
             return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid schema plan request", detail: validationError);
         }
 
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct, requireTargetWrite: false);
         if (sourceErr is not null || sourceCtx is null)
         {
             return sourceErr!;
         }
 
+        // /plan 仅做只读预演，校验目标数据源可见性即可（他人私有库返 404）。
         (ResolvedConnectionContext? targetCtx, IResult? targetErr) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct, requireTargetWrite: false);
         if (targetErr is not null || targetCtx is null)
         {
             return targetErr!;
@@ -99,7 +107,9 @@ public static class SchemaEndpoints
 
     private static async Task<IResult> ApplySchemaAsync(
         SchemaApplyRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
@@ -112,15 +122,18 @@ public static class SchemaEndpoints
             return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid schema apply request", detail: validationError);
         }
 
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, request.SourceDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct, requireTargetWrite: false);
         if (sourceErr is not null || sourceCtx is null)
         {
             return sourceErr!;
         }
 
+        // /apply 将在目标库执行建表或 ALTER TABLE，必须校验目标端写权限（SharedReadOnly 返 403，他人私有返 404）。
         (ResolvedConnectionContext? targetCtx, IResult? targetErr) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, request.TargetDataSourceId, request.EnvironmentKey, interpolator, protector, connectionGuard, ct, requireTargetWrite: true);
         if (targetErr is not null || targetCtx is null)
         {
             return targetErr!;

@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 namespace EtlKit.Synchronizer.Infrastructure.Persistence;
 
 /// <summary>
-/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务、运行日志以及用户认证会话共 8 张核心表。
+/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务、运行日志、用户认证会话以及作业共享授权共 9 张核心表。
 /// </summary>
 public sealed class SynchronizerDbContext : DbContext
 {
@@ -58,7 +58,12 @@ public sealed class SynchronizerDbContext : DbContext
     public DbSet<AuthSession> AuthSessions => Set<AuthSession>();
 
     /// <summary>
-    /// 配置 8 张核心元数据与认证表的列约束、枚举可读字符串映射、JSON 值转换器与级联索引。
+    /// 同步作业显式共享授权表（控制 Operator 替班操作与 Viewer 定向只读权限）。
+    /// </summary>
+    public DbSet<SyncJobGrant> SyncJobGrants => Set<SyncJobGrant>();
+
+    /// <summary>
+    /// 配置 9 张核心元数据、认证与行级授权表的列约束、枚举可读字符串映射、JSON 值转换器与级联索引。
     /// </summary>
     /// <param name="modelBuilder">EF Core 模型构建器。</param>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -73,6 +78,7 @@ public sealed class SynchronizerDbContext : DbContext
         ConfigureSyncTableRunLogs(modelBuilder);
         ConfigureUserAccounts(modelBuilder);
         ConfigureAuthSessions(modelBuilder);
+        ConfigureSyncJobGrants(modelBuilder);
     }
 
     private static void ConfigureEnvironmentProfiles(ModelBuilder modelBuilder)
@@ -113,6 +119,14 @@ public sealed class SynchronizerDbContext : DbContext
             .HasConversion(
                 SqliteJsonValueConverters.DriverOptionsConverter,
                 SqliteJsonValueConverters.DriverOptionsComparer);
+
+        // 数据源所有权与分层共享约束：用户仍持有数据源时通过 Restrict 阻止误删账号，强制管理员先执行离职资产过户。
+        entity.Property(x => x.ShareScope).HasConversion<string>().IsRequired().HasMaxLength(32);
+        entity.HasIndex(x => new { x.OwnerUserId, x.ShareScope });
+        entity.HasOne<UserAccount>()
+            .WithMany()
+            .HasForeignKey(x => x.OwnerUserId)
+            .OnDelete(DeleteBehavior.Restrict);
     }
 
     private static void ConfigureSyncJobs(ModelBuilder modelBuilder)
@@ -127,6 +141,13 @@ public sealed class SynchronizerDbContext : DbContext
         entity.HasIndex(x => x.EnvironmentKey);
         entity.Property(x => x.CronExpression).HasMaxLength(128);
         entity.Property(x => x.TimeZoneId).IsRequired().HasMaxLength(128);
+
+        // 作业所有权约束：用户仍持有同步作业时通过 Restrict 保护外键，防止离职删号产生孤儿作业。
+        entity.HasIndex(x => x.OwnerUserId);
+        entity.HasOne<UserAccount>()
+            .WithMany()
+            .HasForeignKey(x => x.OwnerUserId)
+            .OnDelete(DeleteBehavior.Restrict);
 
         entity.HasMany(x => x.Tasks)
             .WithOne()
@@ -251,6 +272,27 @@ public sealed class SynchronizerDbContext : DbContext
         entity.HasIndex(x => x.TokenHash).IsUnique();
         entity.HasIndex(x => x.UserId);
         entity.HasIndex(x => x.ExpiresAtUtc);
+
+        entity.HasOne<UserAccount>()
+            .WithMany()
+            .HasForeignKey(x => x.UserId)
+            .OnDelete(DeleteBehavior.Cascade);
+    }
+
+    private static void ConfigureSyncJobGrants(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<SyncJobGrant>();
+        entity.ToTable("SyncJobGrants");
+        entity.HasKey(x => new { x.SyncJobId, x.UserId });
+        entity.HasIndex(x => x.UserId);
+
+        entity.Property(x => x.Permission).HasConversion<string>().IsRequired().HasMaxLength(32);
+
+        // 双级联外键：作业被删除或被授权用户离职删除时自动清理对应共享授权，避免悬空授权记录。
+        entity.HasOne<SyncJob>()
+            .WithMany()
+            .HasForeignKey(x => x.SyncJobId)
+            .OnDelete(DeleteBehavior.Cascade);
 
         entity.HasOne<UserAccount>()
             .WithMany()

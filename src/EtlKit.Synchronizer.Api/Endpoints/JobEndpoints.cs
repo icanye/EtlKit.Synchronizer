@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
 using EtlKit.Synchronizer.Api.Security;
@@ -12,12 +13,12 @@ using Microsoft.EntityFrameworkCore;
 namespace EtlKit.Synchronizer.Api.Endpoints;
 
 /// <summary>
-/// 多表同步作业编排管理与手动触发（<c>/api/jobs</c>）OpenAPI 端点注册器。
+/// 多表同步作业编排管理、共享授权与手动触发（<c>/api/jobs</c>）OpenAPI 端点注册器。
 /// </summary>
 public static class JobEndpoints
 {
     /// <summary>
-    /// 注册同步作业列表、详情、创建、热更新、启停切换、安全删除与即时触发端点。
+    /// 注册同步作业列表、详情、创建、热更新、启停切换、安全删除、即时触发、作业共享授权与所有权移交端点。
     /// </summary>
     /// <param name="app">端点路由构建器。</param>
     /// <returns>作业管理路由组构建器。</returns>
@@ -27,66 +28,88 @@ public static class JobEndpoints
             .WithTags("Jobs");
 
         group.MapGet("/", GetJobsAsync)
-            .WithSummary("获取所有同步作业摘要、下次 Cron 计划触发时间与最近运行状态")
+            .WithSummary("获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态")
             .Produces<IReadOnlyList<SyncJobSummaryResponse>>(StatusCodes.Status200OK);
 
         group.MapGet("/{id:guid}", GetJobByIdAsync)
-            .WithSummary("获取单个同步作业完整配置及所有分阶段子表任务")
+            .WithSummary("获取单个可见同步作业完整配置、内联数据源快照及所有分阶段子表任务")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateJobAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("创建多表同步作业并实时热加载 Cron 调度计划")
+            .WithSummary("创建多表同步作业（绑定当前用户为所有者、校验源/目标库权限）并热加载 Cron 调度计划")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/update", UpdateJobAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("更新同步作业及子表任务配置（默认保留既有增量水位线）并刷新调度器")
+            .WithSummary("更新同步作业及子表任务配置（仅管理员或作业所有者可执行，默认保留既有增量水位线）并刷新调度器")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/enabled", SetJobEnabledAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("快捷开启或暂停同步作业定时调度")
+            .WithSummary("快捷开启或暂停同步作业定时调度（需管理员、所有者或 Operate 授权）")
             .Produces<SyncJobSummaryResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/delete", DeleteJobAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("删除无活跃运行实例的同步作业")
+            .WithSummary("删除无活跃运行实例的同步作业（仅管理员或作业所有者可执行）")
             .Produces(StatusCodes.Status204NoContent)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/trigger", TriggerJobAsync)
             .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("立即手动触发一次同步作业入队执行（支持可选运行环境覆盖）")
+            .WithSummary("立即手动触发一次同步作业入队执行（需管理员、所有者或 Operate 授权）")
             .Produces<SyncRunSummaryResponse>(StatusCodes.Status202Accepted)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapJobGrantEndpoints();
 
         return group;
     }
 
     private static async Task<IResult> GetJobsAsync(
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
-        List<SyncJob> jobs = await db.SyncJobs
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
+        List<SyncJob> jobs = await accessGuard.ScopeVisibleJobs(db, user)
             .AsNoTracking()
             .Include(j => j.Tasks)
             .OrderBy(j => j.Name)
             .ToListAsync(ct);
 
-        Dictionary<Guid, SyncRun> latestRunsByJob = await LoadLatestRunsByJobAsync(
-            db, jobs.Select(j => j.Id).ToList(), ct);
+        List<Guid> jobIds = jobs.Select(j => j.Id).ToList();
+        Dictionary<Guid, SyncRun> latestRunsByJob = await LoadLatestRunsByJobAsync(db, jobIds, ct);
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(
+            db, jobs.Select(j => j.OwnerUserId), ct);
+
+        // 非管理员一次性拉取本人持有的全部 SyncJobGrants，避免逐条计算 EffectiveAccess 产生 N+1 查询。
+        Dictionary<Guid, SyncJobGrantPermission> grantMap = user.IsAdmin || jobIds.Count == 0
+            ? []
+            : await db.SyncJobGrants
+                .AsNoTracking()
+                .Where(g => g.UserId == user.UserId && jobIds.Contains(g.SyncJobId))
+                .ToDictionaryAsync(g => g.SyncJobId, g => g.Permission, ct);
 
         HashSet<Guid> activeRunIds = orchestrator.GetActiveRunIds().ToHashSet();
         DateTime nowUtc = DateTime.UtcNow;
@@ -95,7 +118,11 @@ public static class JobEndpoints
         {
             latestRunsByJob.TryGetValue(job.Id, out SyncRun? latest);
             bool isRunning = IsJobRunning(job.Id, latest, activeRunIds, orchestrator);
-            return ApiDtoMapper.ToSummaryResponse(job, latest, isRunning, nowUtc);
+            OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue
+                ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value)
+                : null;
+            ResourceAccessLevel effectiveAccess = ComputeEffectiveJobAccess(user, job, grantMap, accessGuard);
+            return ApiDtoMapper.ToSummaryResponse(job, latest, isRunning, nowUtc, ownerInfo, effectiveAccess);
         }).ToList();
 
         return Results.Ok(responses);
@@ -103,16 +130,23 @@ public static class JobEndpoints
 
     private static async Task<IResult> GetJobByIdAsync(
         Guid id,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         SyncJob? job = await db.SyncJobs
             .AsNoTracking()
             .Include(j => j.Tasks)
             .FirstOrDefaultAsync(j => j.Id == id, ct);
 
-        if (job is null)
+        ResourceAccessLevel? access = job is null
+            ? null
+            : await accessGuard.GetJobAccessAsync(db, user, job, ct);
+
+        if (job is null || access is null)
         {
             return Results.Problem(
                 statusCode: StatusCodes.Status404NotFound,
@@ -121,17 +155,25 @@ public static class JobEndpoints
         }
 
         SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value) : null;
+        Dictionary<Guid, DataSourceSnapshotInfo> snapshots = await LoadDataSourceSnapshotsAsync(db, job.Tasks, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
-        return Results.Ok(ApiDtoMapper.ToDetailResponse(job, latestRun, isRunning, DateTime.UtcNow));
+        return Results.Ok(ApiDtoMapper.ToDetailResponse(
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access.Value, snapshots));
     }
 
     private static async Task<IResult> CreateJobAsync(
         UpsertSyncJobRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         string? validationError = ApiInputValidator.ValidateSyncJobRequest(request);
         if (validationError is not null)
         {
@@ -146,10 +188,11 @@ public static class JobEndpoints
                 detail: $"A SyncJob named '{trimmedName}' already exists.");
         }
 
-        (EnvironmentProfile? env, string? refError) = await ValidateJobReferencesAsync(db, request, ct);
+        (EnvironmentProfile? env, Dictionary<Guid, DataSourceSnapshotInfo>? snapshots, IResult? refError) =
+            await ValidateJobReferencesAndPermissionsAsync(db, user, accessGuard, request, ct);
         if (refError is not null || env is null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid SyncJob reference", detail: refError);
+            return refError!;
         }
 
         DateTime nowUtc = DateTime.UtcNow;
@@ -168,6 +211,7 @@ public static class JobEndpoints
             MaxParallelTables = maxParallel,
             MaxRetryAttempts = request.MaxRetryAttempts,
             ContinueOnStageFailure = request.ContinueOnStageFailure,
+            OwnerUserId = user.UserId,
             CreatedAtUtc = nowUtc,
             UpdatedAtUtc = nowUtc,
             Tasks = request.Tasks.Select(t => ApiDtoMapper.ToTaskEntity(t, jobId, allowPreserveExistingId: false)).ToList()
@@ -177,32 +221,43 @@ public static class JobEndpoints
         await db.SaveChangesAsync(ct);
         await orchestrator.ReloadSchedulesAsync(ct);
 
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = ownerMap.GetValueOrDefault(user.UserId);
+        ResourceAccessLevel effectiveAccess = user.IsAdmin ? ResourceAccessLevel.Admin : ResourceAccessLevel.Owner;
+
         return Results.Created(
             $"/api/jobs/{job.Id}",
-            ApiDtoMapper.ToDetailResponse(job, latestRun: null, isRunning: false, nowUtc));
+            ApiDtoMapper.ToDetailResponse(job, latestRun: null, isRunning: false, nowUtc, ownerInfo, effectiveAccess, snapshots));
     }
 
     private static async Task<IResult> UpdateJobAsync(
         Guid id,
         UpsertSyncJobRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
-        string? validationError = ApiInputValidator.ValidateSyncJobRequest(request);
-        if (validationError is not null)
-        {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid SyncJob configuration", detail: validationError);
-        }
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
 
         SyncJob? job = await db.SyncJobs
             .Include(j => j.Tasks)
             .FirstOrDefaultAsync(j => j.Id == id, ct);
 
-        if (job is null)
+        ResourceAccessLevel? access = job is null
+            ? null
+            : await accessGuard.GetJobAccessAsync(db, user, job, ct);
+        IResult? manageError = accessGuard.EnsureCanManageJob(access, id);
+        if (manageError is not null || job is null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "SyncJob not found",
-                detail: $"SyncJob '{id}' does not exist.");
+            return manageError!;
+        }
+
+        string? validationError = ApiInputValidator.ValidateSyncJobRequest(request);
+        if (validationError is not null)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid SyncJob configuration", detail: validationError);
         }
 
         // 并发一致性防线：作业处于 Queued 或 Running 时禁止修改任务列表与水位线配置，避免破坏在途运行日志或错写增量水位线。
@@ -225,10 +280,11 @@ public static class JobEndpoints
                 detail: $"Another SyncJob named '{trimmedName}' already exists.");
         }
 
-        (EnvironmentProfile? env, string? refError) = await ValidateJobReferencesAsync(db, request, ct);
+        (EnvironmentProfile? env, Dictionary<Guid, DataSourceSnapshotInfo>? snapshots, IResult? refError) =
+            await ValidateJobReferencesAndPermissionsAsync(db, user, accessGuard, request, ct);
         if (refError is not null || env is null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid SyncJob reference", detail: refError);
+            return refError!;
         }
 
         job.Name = trimmedName;
@@ -248,26 +304,35 @@ public static class JobEndpoints
         await orchestrator.ReloadSchedulesAsync(ct);
 
         SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value) : null;
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
-        return Results.Ok(ApiDtoMapper.ToDetailResponse(job, latestRun, isRunning, DateTime.UtcNow));
+        return Results.Ok(ApiDtoMapper.ToDetailResponse(
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value, snapshots));
     }
 
     private static async Task<IResult> SetJobEnabledAsync(
         Guid id,
         SetJobEnabledRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         SyncJob? job = await db.SyncJobs
             .Include(j => j.Tasks)
             .FirstOrDefaultAsync(j => j.Id == id, ct);
 
-        if (job is null)
+        ResourceAccessLevel? access = job is null
+            ? null
+            : await accessGuard.GetJobAccessAsync(db, user, job, ct);
+        IResult? operateError = accessGuard.EnsureCanOperateJob(access, id);
+        if (operateError is not null || job is null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "SyncJob not found",
-                detail: $"SyncJob '{id}' does not exist.");
+            return operateError!;
         }
 
         job.IsEnabled = request.IsEnabled;
@@ -276,22 +341,32 @@ public static class JobEndpoints
         await orchestrator.ReloadSchedulesAsync(ct);
 
         SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value) : null;
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
-        return Results.Ok(ApiDtoMapper.ToSummaryResponse(job, latestRun, isRunning, DateTime.UtcNow));
+        return Results.Ok(ApiDtoMapper.ToSummaryResponse(
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value));
     }
 
     private static async Task<IResult> DeleteJobAsync(
         Guid id,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         SyncJob? job = await db.SyncJobs.FirstOrDefaultAsync(j => j.Id == id, ct);
-        if (job is null)
+
+        ResourceAccessLevel? access = job is null
+            ? null
+            : await accessGuard.GetJobAccessAsync(db, user, job, ct);
+        IResult? manageError = accessGuard.EnsureCanManageJob(access, id);
+        if (manageError is not null || job is null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "SyncJob not found",
-                detail: $"SyncJob '{id}' does not exist.");
+            return manageError!;
         }
 
         bool hasActiveRun = (orchestrator is NativeSyncJobOrchestrator native && native.IsJobActive(id)) ||
@@ -316,9 +391,20 @@ public static class JobEndpoints
         Guid id,
         string? environmentKey,
         TriggerJobRequest? body,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        ResourceAccessLevel? access = await accessGuard.GetJobAccessAsync(db, user, id, ct);
+        IResult? operateError = accessGuard.EnsureCanOperateJob(access, id);
+        if (operateError is not null)
+        {
+            return operateError;
+        }
+
         string? envOverride = !string.IsNullOrWhiteSpace(environmentKey)
             ? environmentKey
             : body?.EnvironmentKey;
@@ -342,10 +428,13 @@ public static class JobEndpoints
         }
     }
 
-    private static async Task<(EnvironmentProfile? Env, string? Error)> ValidateJobReferencesAsync(
-        SynchronizerDbContext db,
-        UpsertSyncJobRequest request,
-        CancellationToken ct)
+    private static async Task<(EnvironmentProfile? Env, Dictionary<Guid, DataSourceSnapshotInfo>? Snapshots, IResult? Error)>
+        ValidateJobReferencesAndPermissionsAsync(
+            SynchronizerDbContext db,
+            CurrentUserContext user,
+            IResourceAccessGuard accessGuard,
+            UpsertSyncJobRequest request,
+            CancellationToken ct)
     {
         string envKeyLower = request.EnvironmentKey.Trim().ToLowerInvariant();
         EnvironmentProfile? env = await db.EnvironmentProfiles
@@ -353,26 +442,94 @@ public static class JobEndpoints
             .FirstOrDefaultAsync(e => e.Key.ToLower() == envKeyLower, ct);
         if (env is null)
         {
-            return (null, $"Environment '{request.EnvironmentKey}' does not exist.");
+            return (null, null, Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid SyncJob reference",
+                detail: $"Environment '{request.EnvironmentKey}' does not exist."));
         }
 
         HashSet<Guid> requiredDsIds = request.Tasks
             .SelectMany(t => new[] { t.SourceDataSourceId, t.TargetDataSourceId })
             .ToHashSet();
 
-        List<Guid> existingDsIds = await db.DataSourceProfiles
+        Dictionary<Guid, DataSourceProfile> dsById = await db.DataSourceProfiles
             .AsNoTracking()
             .Where(d => requiredDsIds.Contains(d.Id))
-            .Select(d => d.Id)
-            .ToListAsync(ct);
+            .ToDictionaryAsync(d => d.Id, ct);
 
-        if (existingDsIds.Count != requiredDsIds.Count)
+        // 逐个任务核验源端只读可见性与目标端写入权：他人私有库统一返 404 防枚举，SharedReadOnly 作目标返 403。
+        foreach (UpsertSyncTableTaskRequest task in request.Tasks)
         {
-            Guid missing = requiredDsIds.Except(existingDsIds).First();
-            return (null, $"Referenced DataSource '{missing}' does not exist.");
+            dsById.TryGetValue(task.SourceDataSourceId, out DataSourceProfile? srcDs);
+            IResult? srcError = accessGuard.EnsureCanUseAsSource(user, srcDs, task.SourceDataSourceId);
+            if (srcError is not null)
+            {
+                return (null, null, srcError);
+            }
+
+            dsById.TryGetValue(task.TargetDataSourceId, out DataSourceProfile? dstDs);
+            IResult? dstError = accessGuard.EnsureCanUseAsTarget(user, dstDs, task.TargetDataSourceId);
+            if (dstError is not null)
+            {
+                return (null, null, dstError);
+            }
         }
 
-        return (env, null);
+        Dictionary<Guid, DataSourceSnapshotInfo> snapshots = dsById.ToDictionary(
+            kv => kv.Key,
+            kv => new DataSourceSnapshotInfo(kv.Value.Name, kv.Value.Engine));
+
+        return (env, snapshots, null);
+    }
+
+    private static async Task<Dictionary<Guid, DataSourceSnapshotInfo>> LoadDataSourceSnapshotsAsync(
+        SynchronizerDbContext db,
+        IReadOnlyCollection<SyncTableTask> tasks,
+        CancellationToken ct)
+    {
+        HashSet<Guid> dsIds = tasks
+            .SelectMany(t => new[] { t.SourceDataSourceId, t.TargetDataSourceId })
+            .ToHashSet();
+
+        if (dsIds.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await db.DataSourceProfiles
+            .AsNoTracking()
+            .Where(d => dsIds.Contains(d.Id))
+            .Select(d => new { d.Id, d.Name, d.Engine })
+            .ToListAsync(ct);
+
+        return rows.ToDictionary(r => r.Id, r => new DataSourceSnapshotInfo(r.Name, r.Engine));
+    }
+
+    private static ResourceAccessLevel ComputeEffectiveJobAccess(
+        CurrentUserContext user,
+        SyncJob job,
+        IReadOnlyDictionary<Guid, SyncJobGrantPermission> grantMap,
+        IResourceAccessGuard accessGuard)
+    {
+        if (user.IsAdmin)
+        {
+            return ResourceAccessLevel.Admin;
+        }
+
+        if (user.IsOperator && job.OwnerUserId.HasValue && job.OwnerUserId.Value == user.UserId)
+        {
+            return ResourceAccessLevel.Owner;
+        }
+
+        if (grantMap.TryGetValue(job.Id, out SyncJobGrantPermission perm))
+        {
+            SyncJobGrantPermission effective = accessGuard.ComputeEffectiveGrantPermission(user.Role, perm);
+            return effective == SyncJobGrantPermission.Operate
+                ? ResourceAccessLevel.Operate
+                : ResourceAccessLevel.ReadOnly;
+        }
+
+        return ResourceAccessLevel.ReadOnly;
     }
 
     private static void SynchronizeChildTasksInPlace(
@@ -479,7 +636,7 @@ public static class JobEndpoints
         return latest;
     }
 
-    private static async Task<SyncRun?> LoadLatestRunForJobAsync(
+    internal static async Task<SyncRun?> LoadLatestRunForJobAsync(
         SynchronizerDbContext db,
         Guid jobId,
         CancellationToken ct)

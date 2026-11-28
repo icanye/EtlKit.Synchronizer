@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
 using EtlKit.Synchronizer.Api.Security;
@@ -16,75 +17,75 @@ namespace EtlKit.Synchronizer.Api.Endpoints;
 public static class DataSourceEndpoints
 {
     /// <summary>
-    /// 注册数据源 CRUD、保存前/后连通性探测以及表清单与单表 Schema 探查端点。
+    /// 注册数据源 CRUD、保存前/后连通性探测以及表清单与单表 Schema 探查端点（全部收紧为 <c>RequireOperator</c>，<c>Viewer</c> 不可见）。
     /// </summary>
     /// <param name="app">端点路由构建器。</param>
     /// <returns>数据源管理路由组构建器。</returns>
     public static RouteGroupBuilder MapDataSourceEndpoints(this IEndpointRouteBuilder app)
     {
         RouteGroupBuilder group = app.MapGroup("/api/datasources")
-            .WithTags("DataSources");
+            .WithTags("DataSources")
+            .RequireAuthorization(AuthPolicies.RequireOperator);
 
         group.MapGet("/", GetDataSourcesAsync)
-            .WithSummary("获取所有数据源列表（密码已脱敏，支持按数据库引擎筛选）")
+            .WithSummary("获取当前用户可见的数据源列表（管理员全量，运维仅见自有及公共共享，密码已脱敏）")
             .Produces<IReadOnlyList<DataSourceResponse>>(StatusCodes.Status200OK);
 
         group.MapGet("/{id:guid}", GetDataSourceByIdAsync)
-            .WithSummary("按 ID 获取单个数据源及强类型驱动参数详情")
+            .WithSummary("按 ID 获取单个可见数据源及强类型驱动参数详情")
             .Produces<DataSourceResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateDataSourceAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("创建数据源（加密保存密码并预检连接参数白名单）")
+            .WithSummary("创建数据源（绑定当前用户为所有者，仅管理员可设置公共共享范围或 LocalInfile 门控）")
             .Produces<DataSourceResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/update", UpdateDataSourceAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("更新数据源配置（密码留空时保留原有加密凭据不变）")
+            .WithSummary("更新数据源配置（仅管理员或所有者可编辑，密码留空时保留原有加密凭据不变）")
             .Produces<DataSourceResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/delete", DeleteDataSourceAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("删除未被同步作业引用的数据源")
+            .WithSummary("删除未被同步作业引用的数据源（仅管理员或所有者可删除）")
             .Produces(StatusCodes.Status204NoContent)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/test", TestAdHocDataSourceAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("保存前临时测试数据源连接可用性与服务端能力")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/databases", DiscoverDatabasesAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）")
             .Produces<DiscoverDatabasesResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/test", TestSavedDataSourceAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("测试已保存数据源在指定运行环境下的连通性")
+            .WithSummary("测试已保存可见数据源在指定运行环境下的连通性")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapGet("/{id:guid}/tables", ListTablesAsync)
-            .WithSummary("列出指定数据源下的用户表清单")
+            .WithSummary("列出指定可见数据源下的用户表清单")
             .Produces<IReadOnlyList<TableSummary>>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapGet("/{id:guid}/tables/{tableName}/schema", InspectTableSchemaAsync)
-            .WithSummary("探查单表完整字段定义、主键序号、自增属性与当前最大自增值")
+            .WithSummary("探查可见数据源单表完整字段定义、主键序号、自增属性与当前最大自增值")
             .Produces<TableSchemaResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
@@ -94,7 +95,9 @@ public static class DataSourceEndpoints
 
     private static async Task<IResult> GetDataSourcesAsync(
         DbEngine? engine,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ICredentialProtector protector,
         CancellationToken ct)
     {
@@ -106,44 +109,71 @@ public static class DataSourceEndpoints
                 detail: $"Engine value '{engine.Value}' is not a valid DbEngine.");
         }
 
-        IQueryable<DataSourceProfile> query = db.DataSourceProfiles.AsNoTracking();
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        IQueryable<DataSourceProfile> query = accessGuard.ScopeVisibleDataSources(
+            db.DataSourceProfiles.AsNoTracking(), user);
+
         if (engine.HasValue)
         {
             query = query.Where(d => d.Engine == engine.Value);
         }
 
         List<DataSourceProfile> list = await query.OrderBy(d => d.Name).ToListAsync(ct);
-        return Results.Ok(list.Select(d => ApiDtoMapper.ToResponse(d, protector)).ToList());
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(
+            db, list.Select(d => d.OwnerUserId), ct);
+
+        var responses = list.Select(d =>
+        {
+            OwnerDisplayInfo? ownerInfo = d.OwnerUserId.HasValue && ownerMap.TryGetValue(d.OwnerUserId.Value, out OwnerDisplayInfo? info)
+                ? info
+                : null;
+            ResourceAccessLevel effectiveAccess = accessGuard.EvaluateDataSourceAccess(user, d) ?? ResourceAccessLevel.ReadOnly;
+            return ApiDtoMapper.ToResponse(d, protector, ownerInfo, effectiveAccess);
+        }).ToList();
+
+        return Results.Ok(responses);
     }
 
     private static async Task<IResult> GetDataSourceByIdAsync(
         Guid id,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ICredentialProtector protector,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         DataSourceProfile? entity = await db.DataSourceProfiles
             .AsNoTracking()
             .FirstOrDefaultAsync(d => d.Id == id, ct);
 
-        if (entity is null)
+        IResult? accessError = accessGuard.EnsureCanViewDataSource(user, entity, id);
+        if (accessError is not null || entity is null)
         {
-            return Results.Problem(
-                statusCode: StatusCodes.Status404NotFound,
-                title: "DataSource not found",
-                detail: $"DataSource '{id}' does not exist.");
+            return accessError!;
         }
 
-        return Results.Ok(ApiDtoMapper.ToResponse(entity, protector));
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(
+            db, [entity.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = entity.OwnerUserId.HasValue && ownerMap.TryGetValue(entity.OwnerUserId.Value, out OwnerDisplayInfo? info)
+            ? info
+            : null;
+        ResourceAccessLevel effectiveAccess = accessGuard.EvaluateDataSourceAccess(user, entity)!.Value;
+
+        return Results.Ok(ApiDtoMapper.ToResponse(entity, protector, ownerInfo, effectiveAccess));
     }
 
     private static async Task<IResult> CreateDataSourceAsync(
         UpsertDataSourceRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: true);
         if (requestError is not null)
         {
@@ -151,6 +181,15 @@ public static class DataSourceEndpoints
                 statusCode: StatusCodes.Status400BadRequest,
                 title: "Invalid DataSource request",
                 detail: requestError);
+        }
+
+        IResult? privilegeError = accessGuard.EnsureCanSetPrivilegedDataSourceOptions(
+            user,
+            request.ShareScope,
+            request.Options?.TrustedForLocalInfile == true);
+        if (privilegeError is not null)
+        {
+            return privilegeError;
         }
 
         string normalizedName = request.Name.Trim();
@@ -170,7 +209,14 @@ public static class DataSourceEndpoints
             return envError;
         }
 
-        var entity = new DataSourceProfile { CreatedAtUtc = DateTime.UtcNow };
+        var entity = new DataSourceProfile
+        {
+            CreatedAtUtc = DateTime.UtcNow,
+            OwnerUserId = user.UserId,
+            ShareScope = user.IsAdmin
+                ? (request.ShareScope ?? DataSourceShareScope.Private)
+                : DataSourceShareScope.Private
+        };
         ApiDtoMapper.ApplyToEntity(request, entity, protector, isUpdate: false);
         entity.EnvironmentKey = canonicalEnvKey;
 
@@ -185,24 +231,32 @@ public static class DataSourceEndpoints
 
         db.DataSourceProfiles.Add(entity);
         await db.SaveChangesAsync(ct);
-        return Results.Created($"/api/datasources/{entity.Id}", ApiDtoMapper.ToResponse(entity, protector));
+
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [entity.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = ownerMap.GetValueOrDefault(user.UserId);
+        ResourceAccessLevel effectiveAccess = accessGuard.EvaluateDataSourceAccess(user, entity)!.Value;
+        return Results.Created(
+            $"/api/datasources/{entity.Id}",
+            ApiDtoMapper.ToResponse(entity, protector, ownerInfo, effectiveAccess));
     }
 
     private static async Task<IResult> UpdateDataSourceAsync(
         Guid id,
         UpsertDataSourceRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         DataSourceProfile? entity = await db.DataSourceProfiles.FirstOrDefaultAsync(d => d.Id == id, ct);
-        if (entity is null)
+
+        IResult? modifyError = accessGuard.EnsureCanModifyDataSource(user, entity, id);
+        if (modifyError is not null || entity is null)
         {
-            return Results.Problem(
-                statusCode: StatusCodes.Status404NotFound,
-                title: "DataSource not found",
-                detail: $"DataSource '{id}' does not exist.");
+            return modifyError!;
         }
 
         string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: true);
@@ -212,6 +266,15 @@ public static class DataSourceEndpoints
                 statusCode: StatusCodes.Status400BadRequest,
                 title: "Invalid DataSource request",
                 detail: requestError);
+        }
+
+        IResult? privilegeError = accessGuard.EnsureCanSetPrivilegedDataSourceOptions(
+            user,
+            request.ShareScope,
+            request.Options?.TrustedForLocalInfile == true);
+        if (privilegeError is not null)
+        {
+            return privilegeError;
         }
 
         if (entity.Engine != request.Engine)
@@ -246,6 +309,10 @@ public static class DataSourceEndpoints
 
         ApiDtoMapper.ApplyToEntity(request, entity, protector, isUpdate: true);
         entity.EnvironmentKey = canonicalEnvKey;
+        if (request.ShareScope.HasValue)
+        {
+            entity.ShareScope = user.IsAdmin ? request.ShareScope.Value : DataSourceShareScope.Private;
+        }
 
         string? validationError = ApiInputValidator.ValidateDataSourceProfile(entity, connectionGuard);
         if (validationError is not null)
@@ -257,21 +324,27 @@ public static class DataSourceEndpoints
         }
 
         await db.SaveChangesAsync(ct);
-        return Results.Ok(ApiDtoMapper.ToResponse(entity, protector));
+
+        Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [entity.OwnerUserId], ct);
+        OwnerDisplayInfo? ownerInfo = entity.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(entity.OwnerUserId.Value) : null;
+        ResourceAccessLevel effectiveAccess = accessGuard.EvaluateDataSourceAccess(user, entity)!.Value;
+        return Results.Ok(ApiDtoMapper.ToResponse(entity, protector, ownerInfo, effectiveAccess));
     }
 
     private static async Task<IResult> DeleteDataSourceAsync(
         Guid id,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         DataSourceProfile? entity = await db.DataSourceProfiles.FirstOrDefaultAsync(d => d.Id == id, ct);
-        if (entity is null)
+
+        IResult? modifyError = accessGuard.EnsureCanModifyDataSource(user, entity, id);
+        if (modifyError is not null || entity is null)
         {
-            return Results.Problem(
-                statusCode: StatusCodes.Status404NotFound,
-                title: "DataSource not found",
-                detail: $"DataSource '{id}' does not exist.");
+            return modifyError!;
         }
 
         bool usedByTask = await db.SyncTableTasks
@@ -291,13 +364,17 @@ public static class DataSourceEndpoints
 
     private static async Task<IResult> TestAdHocDataSourceAsync(
         TestAdHocDataSourceRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: false);
         if (requestError is not null)
         {
@@ -307,9 +384,18 @@ public static class DataSourceEndpoints
                 detail: requestError);
         }
 
+        IResult? privilegeError = accessGuard.EnsureCanSetPrivilegedDataSourceOptions(
+            user,
+            requestedShareScope: null,
+            request.Options?.TrustedForLocalInfile == true);
+        if (privilegeError is not null)
+        {
+            return privilegeError;
+        }
+
         var tempProfile = new DataSourceProfile();
         IResult? credentialGateError = await EndpointConnectionResolver.ApplyAdHocProfileWithCredentialGateAsync(
-            db, request, request.ExistingDataSourceId, tempProfile, protector, ct);
+            db, user, accessGuard, request, request.ExistingDataSourceId, tempProfile, protector, ct);
         if (credentialGateError is not null)
         {
             return credentialGateError;
@@ -336,13 +422,17 @@ public static class DataSourceEndpoints
 
     private static async Task<IResult> DiscoverDatabasesAsync(
         DiscoverDatabasesRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
         string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: false);
         if (requestError is not null)
         {
@@ -350,6 +440,15 @@ public static class DataSourceEndpoints
                 statusCode: StatusCodes.Status400BadRequest,
                 title: "Invalid database discovery request",
                 detail: requestError);
+        }
+
+        IResult? privilegeError = accessGuard.EnsureCanSetPrivilegedDataSourceOptions(
+            user,
+            requestedShareScope: null,
+            request.Options?.TrustedForLocalInfile == true);
+        if (privilegeError is not null)
+        {
+            return privilegeError;
         }
 
         string? effectiveDatabaseName = string.IsNullOrWhiteSpace(request.DatabaseName)
@@ -366,7 +465,7 @@ public static class DataSourceEndpoints
 
         var tempProfile = new DataSourceProfile();
         IResult? credentialGateError = await EndpointConnectionResolver.ApplyAdHocProfileWithCredentialGateAsync(
-            db, request, request.ExistingDataSourceId, tempProfile, protector, ct);
+            db, user, accessGuard, request, request.ExistingDataSourceId, tempProfile, protector, ct);
         if (credentialGateError is not null)
         {
             return credentialGateError;
@@ -437,19 +536,22 @@ public static class DataSourceEndpoints
         Guid id,
         string? environmentKey,
         TestSavedDataSourceRequest? body,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         string? envOverride = !string.IsNullOrWhiteSpace(environmentKey)
             ? environmentKey
             : body?.EnvironmentKey;
 
         (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, id, envOverride, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, id, envOverride, interpolator, protector, connectionGuard, ct);
         if (error is not null || ctx is null)
         {
             return error!;
@@ -471,15 +573,18 @@ public static class DataSourceEndpoints
         Guid id,
         string? schema,
         string? environmentKey,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, id, environmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, id, environmentKey, interpolator, protector, connectionGuard, ct);
         if (error is not null || ctx is null)
         {
             return error!;
@@ -503,7 +608,9 @@ public static class DataSourceEndpoints
         string tableName,
         string? schema,
         string? environmentKey,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
         IConnectionStringGuard connectionGuard,
@@ -515,8 +622,9 @@ public static class DataSourceEndpoints
             return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "Table name must not be empty.");
         }
 
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
         (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveSavedAsync(
-            db, id, environmentKey, interpolator, protector, connectionGuard, ct);
+            db, user, accessGuard, id, environmentKey, interpolator, protector, connectionGuard, ct);
         if (error is not null || ctx is null)
         {
             return error!;

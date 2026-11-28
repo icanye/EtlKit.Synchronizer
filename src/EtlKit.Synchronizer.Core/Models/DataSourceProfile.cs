@@ -44,6 +44,12 @@ public sealed class DataSourceProfile
     /// <summary>强类型驱动超时参数、TLS 开关、白名单扩展参数与 Doris Stream Load 专属配置。</summary>
     public DriverProfileOptions Options { get; set; } = new();
 
+    /// <summary>数据源所属创建者用户 ID（历史升级未认领前可能为空，初始化或首次引导管理员时自动认领）。</summary>
+    public Guid? OwnerUserId { get; set; }
+
+    /// <summary>数据源共享范围（默认 <see cref="DataSourceShareScope.Private"/>；仅管理员可设置为公共只读或公共读写）。</summary>
+    public DataSourceShareScope ShareScope { get; set; } = DataSourceShareScope.Private;
+
     /// <summary>记录创建时间（UTC）。</summary>
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 
