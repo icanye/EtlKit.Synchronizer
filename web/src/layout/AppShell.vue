@@ -118,15 +118,22 @@ onUnmounted(() => {
         </div>
 
         <div class="app-topbar__controls">
-          <NSelect
-            :value="envStore.currentEnvironmentKey || null"
-            :options="envOptions"
-            :render-label="renderEnvLabel"
-            size="small"
-            placeholder="选择环境"
-            class="app-env-select"
-            @update:value="(v) => envStore.setCurrentEnvironmentKey(String(v ?? ''))"
-          />
+          <NTooltip trigger="hover" placement="bottom">
+            <template #trigger>
+              <div class="app-env-select-wrap">
+                <NSelect
+                  :value="envStore.currentEnvironmentKey || null"
+                  :options="envOptions"
+                  :render-label="renderEnvLabel"
+                  size="small"
+                  placeholder="选择环境"
+                  class="app-env-select"
+                  @update:value="(v) => envStore.setCurrentEnvironmentKey(String(v ?? ''))"
+                />
+              </div>
+            </template>
+            默认操作环境：决定新建数据源/作业的默认环境、&#36;{VAR} 变量预览与共享数据源测试（不过滤列表，也不改变已有作业的执行环境）
+          </NTooltip>
 
           <NTooltip trigger="hover">
             <template #trigger>
