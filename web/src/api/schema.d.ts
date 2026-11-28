@@ -300,7 +300,7 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
-                    engine?: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
+                    engine?: components["schemas"]["NullableOfDbEngine"];
                 };
                 header?: never;
                 path?: never;
@@ -699,7 +699,7 @@ export interface paths {
             };
             requestBody?: {
                 content: {
-                    "application/json": components["schemas"]["EnvironmentOverrideRequest"];
+                    "application/json": components["schemas"]["TestSavedDataSourceRequest"];
                 };
             };
             responses: {
@@ -1337,7 +1337,7 @@ export interface paths {
             };
             requestBody?: {
                 content: {
-                    "application/json": components["schemas"]["EnvironmentOverrideRequest"];
+                    "application/json": components["schemas"]["TriggerJobRequest"];
                 };
             };
             responses: {
@@ -1400,7 +1400,7 @@ export interface paths {
             parameters: {
                 query?: {
                     jobId?: string;
-                    status?: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
+                    status?: components["schemas"]["NullableOfSyncRunStatus2"];
                     page?: number;
                     pageSize?: number;
                 };
@@ -1667,9 +1667,6 @@ export interface components {
             };
             doris?: components["schemas"]["DorisDriverOptionsDto"];
         } | null;
-        EnvironmentOverrideRequest: {
-            environmentKey?: string | null;
-        };
         EnvironmentResponse: {
             /** Format: uuid */
             id?: string;
@@ -1694,8 +1691,12 @@ export interface components {
         HighPrecisionNumericPolicy: "PassThroughAsStringOrRound" | "RoundToDecimal28" | "FailOnOverflow";
         /** @enum {unknown|null} */
         NullableOfCanonicalDataType: "Boolean" | "Int16" | "Int32" | "Int64" | "Int128" | "Float" | "Double" | "Decimal" | "String" | "Bytes" | "DateOnly" | "TimeOnly" | "DateTimeUnspecified" | "DateTimeUtc" | "Guid" | "Json" | null;
+        /** @enum {unknown} */
+        NullableOfDbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
         /** @enum {unknown|null} */
         NullableOfSyncRunStatus: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
+        /** @enum {unknown} */
+        NullableOfSyncRunStatus2: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
         /** @enum {unknown} */
         OracleEmptyStringPolicy: "RelaxColumnNullability" | "ReplaceWithSingleSpace" | "FailOnEmpty";
         PagedRunsResponse: {
@@ -2026,6 +2027,12 @@ export interface components {
             environmentKey?: string | null;
             options?: components["schemas"]["DriverProfileOptionsDto2"];
         };
+        TestSavedDataSourceRequest: {
+            environmentKey?: string | null;
+        } | null;
+        TriggerJobRequest: {
+            environmentKey?: string | null;
+        } | null;
         UpsertDataSourceRequest: {
             name?: string;
             engine?: components["schemas"]["DbEngine"];
