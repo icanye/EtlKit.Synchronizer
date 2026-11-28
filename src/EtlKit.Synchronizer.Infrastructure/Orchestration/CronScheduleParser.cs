@@ -61,14 +61,38 @@ public static class CronScheduleParser
         out string? errorMessage)
     {
         errorMessage = null;
-        if (string.IsNullOrWhiteSpace(timeZoneId) ||
-            string.Equals(timeZoneId.Trim(), "UTC", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(timeZoneId))
         {
             timeZone = TimeZoneInfo.Utc;
             return true;
         }
 
-        if (TimeZoneInfo.TryFindSystemTimeZoneById(timeZoneId.Trim(), out TimeZoneInfo? found) && found is not null)
+        string trimmed = timeZoneId.Trim();
+        if (string.Equals(trimmed, "UTC", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "Etc/UTC", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "GMT", StringComparison.OrdinalIgnoreCase))
+        {
+            timeZone = TimeZoneInfo.Utc;
+            return true;
+        }
+
+        if (TimeZoneInfo.TryFindSystemTimeZoneById(trimmed, out TimeZoneInfo? found) && found is not null)
+        {
+            timeZone = found;
+            return true;
+        }
+
+        // 跨平台双保险：浏览器 Intl.DateTimeFormat().resolvedOptions().timeZone 始终输出标准 IANA 时区名（如 Asia/Shanghai），
+        // 若当前宿主的系统时区表未自动完成映射，显式尝试 IANA <-> Windows 转换后再查一次，确保 Windows/Linux 100% 兼容。
+        if (TimeZoneInfo.TryConvertIanaIdToWindowsId(trimmed, out string? windowsId) &&
+            TimeZoneInfo.TryFindSystemTimeZoneById(windowsId, out found) && found is not null)
+        {
+            timeZone = found;
+            return true;
+        }
+
+        if (TimeZoneInfo.TryConvertWindowsIdToIanaId(trimmed, out string? ianaId) &&
+            TimeZoneInfo.TryFindSystemTimeZoneById(ianaId, out found) && found is not null)
         {
             timeZone = found;
             return true;

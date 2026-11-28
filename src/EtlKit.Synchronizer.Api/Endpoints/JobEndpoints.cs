@@ -102,6 +102,9 @@ public static class JobEndpoints
         Dictionary<Guid, SyncRun> latestRunsByJob = await LoadLatestRunsByJobAsync(db, jobIds, ct);
         Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(
             db, jobs.Select(j => j.OwnerUserId), ct);
+        // 一次性批量投影所有可见作业涉及的源/目标数据源非敏感轻量元数据，彻底避免按作业逐条查库产生 N+1 查询。
+        Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = await LoadDataSourceRefsAsync(
+            db, jobs.SelectMany(j => j.Tasks), ct);
 
         // 非管理员一次性拉取本人持有的全部 SyncJobGrants，避免逐条计算 EffectiveAccess 产生 N+1 查询。
         Dictionary<Guid, SyncJobGrantPermission> grantMap = user.IsAdmin || jobIds.Count == 0
@@ -122,7 +125,7 @@ public static class JobEndpoints
                 ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value)
                 : null;
             ResourceAccessLevel effectiveAccess = ComputeEffectiveJobAccess(user, job, grantMap, accessGuard);
-            return ApiDtoMapper.ToSummaryResponse(job, latest, isRunning, nowUtc, ownerInfo, effectiveAccess);
+            return ApiDtoMapper.ToSummaryResponse(job, latest, isRunning, nowUtc, ownerInfo, effectiveAccess, dataSourceRefs);
         }).ToList();
 
         return Results.Ok(responses);
@@ -157,11 +160,11 @@ public static class JobEndpoints
         SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
         Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
         OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value) : null;
-        Dictionary<Guid, DataSourceSnapshotInfo> snapshots = await LoadDataSourceSnapshotsAsync(db, job.Tasks, ct);
+        Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = await LoadDataSourceRefsAsync(db, job.Tasks, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToDetailResponse(
-            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access.Value, snapshots));
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access.Value, dataSourceRefs));
     }
 
     private static async Task<IResult> CreateJobAsync(
@@ -188,7 +191,7 @@ public static class JobEndpoints
                 detail: $"A SyncJob named '{trimmedName}' already exists.");
         }
 
-        (EnvironmentProfile? env, Dictionary<Guid, DataSourceSnapshotInfo>? snapshots, IResult? refError) =
+        (EnvironmentProfile? env, Dictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs, IResult? refError) =
             await ValidateJobReferencesAndPermissionsAsync(db, user, accessGuard, request, ct);
         if (refError is not null || env is null)
         {
@@ -227,7 +230,7 @@ public static class JobEndpoints
 
         return Results.Created(
             $"/api/jobs/{job.Id}",
-            ApiDtoMapper.ToDetailResponse(job, latestRun: null, isRunning: false, nowUtc, ownerInfo, effectiveAccess, snapshots));
+            ApiDtoMapper.ToDetailResponse(job, latestRun: null, isRunning: false, nowUtc, ownerInfo, effectiveAccess, dataSourceRefs));
     }
 
     private static async Task<IResult> UpdateJobAsync(
@@ -280,7 +283,7 @@ public static class JobEndpoints
                 detail: $"Another SyncJob named '{trimmedName}' already exists.");
         }
 
-        (EnvironmentProfile? env, Dictionary<Guid, DataSourceSnapshotInfo>? snapshots, IResult? refError) =
+        (EnvironmentProfile? env, Dictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs, IResult? refError) =
             await ValidateJobReferencesAndPermissionsAsync(db, user, accessGuard, request, ct);
         if (refError is not null || env is null)
         {
@@ -309,7 +312,7 @@ public static class JobEndpoints
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToDetailResponse(
-            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value, snapshots));
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value, dataSourceRefs));
     }
 
     private static async Task<IResult> SetJobEnabledAsync(
@@ -343,10 +346,11 @@ public static class JobEndpoints
         SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
         Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(db, [job.OwnerUserId], ct);
         OwnerDisplayInfo? ownerInfo = job.OwnerUserId.HasValue ? ownerMap.GetValueOrDefault(job.OwnerUserId.Value) : null;
+        Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = await LoadDataSourceRefsAsync(db, job.Tasks, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToSummaryResponse(
-            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value));
+            job, latestRun, isRunning, DateTime.UtcNow, ownerInfo, access!.Value, dataSourceRefs));
     }
 
     private static async Task<IResult> DeleteJobAsync(
@@ -428,7 +432,7 @@ public static class JobEndpoints
         }
     }
 
-    private static async Task<(EnvironmentProfile? Env, Dictionary<Guid, DataSourceSnapshotInfo>? Snapshots, IResult? Error)>
+    private static async Task<(EnvironmentProfile? Env, Dictionary<Guid, JobDataSourceRefResponse>? DataSourceRefs, IResult? Error)>
         ValidateJobReferencesAndPermissionsAsync(
             SynchronizerDbContext db,
             CurrentUserContext user,
@@ -475,16 +479,26 @@ public static class JobEndpoints
             }
         }
 
-        Dictionary<Guid, DataSourceSnapshotInfo> snapshots = dsById.ToDictionary(
+        Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = dsById.ToDictionary(
             kv => kv.Key,
-            kv => new DataSourceSnapshotInfo(kv.Value.Name, kv.Value.Engine));
+            kv => new JobDataSourceRefResponse
+            {
+                Id = kv.Value.Id,
+                Name = kv.Value.Name,
+                Engine = kv.Value.Engine,
+                OwnerUserId = kv.Value.OwnerUserId,
+                ShareScope = kv.Value.ShareScope
+            });
 
-        return (env, snapshots, null);
+        return (env, dataSourceRefs, null);
     }
 
-    private static async Task<Dictionary<Guid, DataSourceSnapshotInfo>> LoadDataSourceSnapshotsAsync(
+    /// <summary>
+    /// 一次性批量投影任务集合关联的数据源非敏感轻量摘要（仅查 Id/Name/Engine/OwnerUserId/ShareScope，零 N+1 且绝不触碰连接凭据）。
+    /// </summary>
+    internal static async Task<Dictionary<Guid, JobDataSourceRefResponse>> LoadDataSourceRefsAsync(
         SynchronizerDbContext db,
-        IReadOnlyCollection<SyncTableTask> tasks,
+        IEnumerable<SyncTableTask> tasks,
         CancellationToken ct)
     {
         HashSet<Guid> dsIds = tasks
@@ -496,13 +510,20 @@ public static class JobEndpoints
             return [];
         }
 
-        var rows = await db.DataSourceProfiles
+        List<JobDataSourceRefResponse> rows = await db.DataSourceProfiles
             .AsNoTracking()
             .Where(d => dsIds.Contains(d.Id))
-            .Select(d => new { d.Id, d.Name, d.Engine })
+            .Select(d => new JobDataSourceRefResponse
+            {
+                Id = d.Id,
+                Name = d.Name,
+                Engine = d.Engine,
+                OwnerUserId = d.OwnerUserId,
+                ShareScope = d.ShareScope
+            })
             .ToListAsync(ct);
 
-        return rows.ToDictionary(r => r.Id, r => new DataSourceSnapshotInfo(r.Name, r.Engine));
+        return rows.ToDictionary(r => r.Id);
     }
 
     private static ResourceAccessLevel ComputeEffectiveJobAccess(

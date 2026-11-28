@@ -368,6 +368,7 @@ internal static class JobGrantEndpoints
         await db.SaveChangesAsync(ct);
 
         SyncRun? latestRun = await JobEndpoints.LoadLatestRunForJobAsync(db, job.Id, ct);
+        Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = await JobEndpoints.LoadDataSourceRefsAsync(db, job.Tasks, ct);
         bool isRunning = (orchestrator is NativeSyncJobOrchestrator native && native.IsJobActive(job.Id)) ||
             (latestRun is not null && orchestrator.GetActiveRunIds().Contains(latestRun.Id));
         var ownerInfo = new OwnerDisplayInfo(targetUser.Username, targetUser.DisplayName);
@@ -378,6 +379,7 @@ internal static class JobGrantEndpoints
             isRunning,
             DateTime.UtcNow,
             ownerInfo,
-            ResourceAccessLevel.Admin));
+            ResourceAccessLevel.Admin,
+            dataSourceRefs));
     }
 }

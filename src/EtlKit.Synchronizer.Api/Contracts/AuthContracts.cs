@@ -107,6 +107,16 @@ public sealed class AuthUserResponse
     public bool MustChangePassword { get; init; }
 
     /// <summary>
+    /// 账号当前是否正处于连续登录失败触发的防爆破锁定状态（按 <c>LockoutEndUtc &gt; UtcNow</c> 实时计算）。
+    /// </summary>
+    public bool IsLockedOut { get; init; }
+
+    /// <summary>
+    /// 防爆破锁定截止时间（UTC；未处于锁定时返回 <see langword="null"/>）。
+    /// </summary>
+    public DateTime? LockoutEndUtc { get; init; }
+
+    /// <summary>
     /// 账号创建时间（UTC）。
     /// </summary>
     public DateTime CreatedAtUtc { get; init; }
@@ -191,6 +201,17 @@ public sealed class UpdateUserRequest
 
     /// <summary>
     /// 新的启用状态（置为 <see langword="false"/> 时立即吊销该用户全部活跃会话）。
+    /// </summary>
+    public bool IsEnabled { get; init; }
+}
+
+/// <summary>
+/// 系统管理员快捷切换目标用户启用或停用状态（<c>POST /api/users/{id}/status</c>）的请求载荷。
+/// </summary>
+public sealed class SetUserEnabledRequest
+{
+    /// <summary>
+    /// 目标启用状态（<see langword="false"/> 停用时立即删除全部活跃会话；<see langword="true"/> 重新启用时同步清零旧锁定状态）。
     /// </summary>
     public bool IsEnabled { get; init; }
 }
