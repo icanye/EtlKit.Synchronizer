@@ -570,6 +570,128 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/users/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/users/{id:guid}/status · 管理员行内快捷启用或停用目标用户账号（停用时立即强制下线，禁止停用自身或最后管理员）
+         * @description 管理员行内快捷启用或停用目标用户账号（停用时立即强制下线，禁止停用自身或最后管理员）
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SetUserStatusRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuthUserResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/{id}/unlock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/users/{id:guid}/unlock · 管理员立即解除因连续登录失败被锁定的用户账号
+         * @description 管理员立即解除因连续登录失败被锁定的用户账号
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuthUserResponse"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/users/{id}/reset-password": {
         parameters: {
             query?: never;
@@ -2772,6 +2894,9 @@ export interface components {
             role?: components["schemas"]["UserRole"];
             isEnabled?: boolean;
             mustChangePassword?: boolean;
+            isLockedOut?: boolean;
+            /** Format: date-time */
+            lockoutEndUtc?: string | null;
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */
@@ -2953,6 +3078,15 @@ export interface components {
         };
         /** @enum {unknown} */
         HighPrecisionNumericPolicy: "PassThroughAsStringOrRound" | "RoundToDecimal28" | "FailOnOverflow";
+        JobDataSourceRefResponse: {
+            /** Format: uuid */
+            id?: string;
+            name?: string;
+            engine?: components["schemas"]["DbEngine"];
+            /** Format: uuid */
+            ownerUserId?: string | null;
+            shareScope?: components["schemas"]["DataSourceShareScope"];
+        };
         LoginRequest: {
             username?: string;
             password?: string;
@@ -3060,6 +3194,9 @@ export interface components {
         SetJobEnabledRequest: {
             isEnabled?: boolean;
         };
+        SetUserStatusRequest: {
+            isEnabled?: boolean;
+        };
         SetupAdminRequest: {
             username?: string;
             displayName?: string | null;
@@ -3157,6 +3294,8 @@ export interface components {
             ownerUsername?: string | null;
             ownerDisplayName?: string | null;
             effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
+            sourceDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
+            targetDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */

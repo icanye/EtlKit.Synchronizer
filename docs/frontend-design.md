@@ -1,6 +1,6 @@
 # Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
 
-本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 50 入口（48 个 OpenAPI 端点）100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 52 入口（50 个 OpenAPI 端点）100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
 
 > [!NOTE]
 > **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 行级数据权限与作业授权落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E（116/116）及后端 `dotnet test`（152/152）全量回归验证。
@@ -19,7 +19,7 @@
 | **轻量化边界 (D4)** | **纯轻量纯中文 + 原生 Bearer 认证与三角色 RBAC** | 无 ECharts、无重型 Cron 插件、无自由连线画布；内置首次部署管理员引导、Bearer 令牌鉴权与 `Admin` / `Operator` / `Viewer` 权限管控 |
 
 ### 后端强约束（客户端层硬性落地）
-1. **HTTP 动词铁律（仅限 `GET` / `POST`）**：`src/api/client.ts` 中间件断言拒绝非 `GET`/`POST` 方法，更新、删除、启停、取消、重置密码统一调用 `/update`、`/delete`、`/enabled`、`/cancel`、`/reset-password`（与后端 `FrontendCors` 策略 `GET, POST, OPTIONS` 一致）。
+1. **HTTP 动词铁律（仅限 `GET` / `POST`）**：`src/api/client.ts` 中间件断言拒绝非 `GET`/`POST` 方法，更新、删除、启停、解锁、取消、重置密码统一调用 `/update`、`/delete`、`/enabled`、`/status`、`/unlock`、`/cancel`、`/reset-password`（与后端 `FrontendCors` 策略 `GET, POST, OPTIONS` 一致）。
 2. **Bearer 身份认证与 401 去重拦截**：`src/api/client.ts` 的 `authMiddleware` 自动附加 `Authorization: Bearer <token>`（`localStorage` key `etlkit.auth.token`）；遇到非 `/api/auth/login`、`/api/auth/setup`、`/api/auth/change-password`、`/api/auth/logout` 的 `401` 响应时，去重清空本地会话与业务 Store 缓存、停止健康轮询并重定向至 `/login?redirect=<当前路径>`，仅弹出单次过期提示。
 3. **开发代理与端口对齐**：依据 `launchSettings.json`（`https://localhost:54920;http://localhost:54921`），`vite.config.ts` 将 `/api`、`/openapi`、`/scalar`、`/health` 代理至 `process.env.VITE_API_TARGET ?? 'http://localhost:54921'`；`npm run api:gen` 默认指向 `http://localhost:54921/openapi/v1.json`。
 4. **空值省略兼容 (`JsonIgnoreCondition.WhenWritingNull`)**：后端响应 JSON 会省略所有 `null` 属性，前端统一按 `undefined` 安全读取（使用 `?.` 与 `??`）。
@@ -58,7 +58,7 @@ flowchart LR
 | `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit`（仅 `Operate`/`Owner`/`Admin` 展示取消运行按钮） |
 | `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源`（`requiresOperator`，`Viewer` 拦截回 `/jobs`） | 作用域筛选胶囊（`全部`/`我的`/`公共`）、`DataSourceFormDrawer`（按 `effectiveAccess` 控制编辑/删除，仅 `Admin` 配置 `shareScope` 与 MySQL `trustedForLocalInfile`） |
 | `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置`（`requiresOperator`，`Viewer` 拦截回 `/jobs`） | 左主右从内联编辑（仅 `Admin` 可写，`Operator` 只读查看并复制 `${VAR}`） |
-| `/users` | `UsersView.vue` | 侧边栏 `用户管理`（`requiresAdmin`，仅 `Admin` 可见与访问） | 新建/编辑/重置密码、`UserGrantsModal`（非 Admin 批量授权作业）、`TransferAssetsModal`（Admin/Operator 离职资产一键过户）与删除确认 |
+| `/users` | `UsersView.vue` | 侧边栏 `用户管理`（`requiresAdmin`，仅 `Admin` 可见与访问） | 角色/状态筛选、行内启停开关（停用二次确认）与登录锁定一键解锁、新建/编辑/重置密码、`UserGrantsModal`（`960px` 多维筛选表格批量授权作业）、`TransferAssetsModal`（Admin/Operator 离职资产一键过户）与删除确认 |
 
 ---
 
@@ -105,9 +105,9 @@ flowchart LR
 
 ---
 
-## 4. 后端 50 入口（48 OpenAPI 端点）1:1 覆盖矩阵 (Zero Orphan Endpoints)
+## 4. 后端 52 入口（50 OpenAPI 端点）1:1 覆盖矩阵 (Zero Orphan Endpoints)
 
-全站 50 个后端入口（含 48 个 OpenAPI 端点、`/openapi/v1.json` 与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+全站 52 个后端入口（含 50 个 OpenAPI 端点、`/openapi/v1.json` 与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
 
 | 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -131,7 +131,7 @@ flowchart LR
 | | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | `?schema=&environmentKey=` | `TaskConfigDrawer` 探查列、主键、自增列、`isIdentityAlways` 与 `currentMaxAutoIncrementValue` |
 | 表结构 (2) | `POST` | `/api/schema/plan` | `SchemaPlanRequest` | `SchemaPlanModal` 预览同构/异构 DDL、`safeActions`、`blockingDiffs`、`effectiveTargetSchema` 与 `warnings` |
 | | `POST` | `/api/schema/apply` | `SchemaApplyRequest` | `SchemaPlanModal` 仅当 `canProceed === true` 且用户勾选确认后执行（`!canProceed` 后端返回 `409`） |
-| 作业 (11) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表（含 `effectiveAccess`、`owner*`、`isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
+| 作业 (11) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表与 `UserGrantsModal` 授权作业表（含 `effectiveAccess`、`owner*`、`sourceDataSources`、`targetDataSources`、`isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
 | | `GET` | `/api/jobs/{id}` | path `id` | `JobEditorView` 加载作业全局设置、`effectiveAccess` 与内联数据源快照的 `tasks` |
 | | `POST` | `/api/jobs` | `UpsertSyncJobRequest` | `JobEditorView` 新建作业（至少 1 个任务，校验 Cron 与水位线） |
 | | `POST` | `/api/jobs/{id}/update` | `UpsertSyncJobRequest` | `JobEditorView` 更新作业（强回传已有 `task.id` 保留水位线） |
@@ -153,9 +153,11 @@ flowchart LR
 | | `GET` | `/api/auth/me` | — | `useAuthStore.ensureSessionChecked()` 校验既有 Token 并恢复当前用户信息与角色 |
 | | `POST` | `/api/auth/change-password` | `ChangePasswordRequest` | `ChangePasswordModal` 主动或强制修改密码并轮换 Bearer 令牌 |
 | | `GET` | `/api/auth/shareable-users` | — | `JobShareModal` 获取可供共享选择的已启用成员精简名单（无需 `/api/users` 权限） |
-| 用户 (8) | `GET` | `/api/users` | — | `UsersView`（仅 `Admin`）加载系统用户列表 |
+| 用户 (10) | `GET` | `/api/users` | — | `UsersView`（仅 `Admin`）加载系统用户列表（含 `isLockedOut`、`lockoutEndUtc`） |
 | | `POST` | `/api/users` | `CreateUserRequest` | `UsersView` 新建系统用户并指定 `UserRole` 与 `mustChangePassword`（`201`） |
 | | `POST` | `/api/users/{id}/update` | `UpdateUserRequest` | `UsersView` 更新显示名称、角色与启用状态（前端禁改当前自身角色/启用状态） |
+| | `POST` | `/api/users/{id}/status` | `SetUserStatusRequest` | `UsersView` 状态列行内 `NSwitch` 快捷启用/停用（停用经 `NPopconfirm` 二次确认并强制下线，禁停用自身） |
+| | `POST` | `/api/users/{id}/unlock` | — | `UsersView` 状态列行内一键解除登录频控锁定账号 |
 | | `POST` | `/api/users/{id}/reset-password` | `ResetUserPasswordRequest` | `UsersView` 重置目标用户密码并强制吊销旧会话（`204`） |
 | | `POST` | `/api/users/{id}/delete` | — | `UsersView` 删除用户（禁删自身，遇 `409` 引导先执行资产过户，`204`） |
 | | `GET` | `/api/users/{id}/grants` | path `id` | `UserGrantsModal`（仅 `Admin`）加载目标用户已获授权的同步作业清单 |
@@ -205,7 +207,7 @@ flowchart LR
   - `历史`（跳转 `/runs?jobId=:id`）、`编辑`（`/jobs/:id/edit`）、`删除`（`isRunning === true` 时禁用，提示先取消活跃运行）。
 
 #### B. 作业编辑器 (`/jobs/new` & `/jobs/:id/edit`)
-- **全局表单**：`name`、`description`、`environmentKey`、`cronExpression`（5/6 字段 + 3 枚常用快捷芯片：`*/5 * * * *` / `0 * * * *` / `0 2 * * *`）、`timeZoneId`（默认 `UTC`，常用时区可选 `Asia/Shanghai`）、`maxParallelTables`（默认继承环境，`>= 1`）、`maxRetryAttempts`（强约束 `0..10`，默认 `2`）、`isEnabled`、`continueOnStageFailure`（默认 `false`）。
+- **全局表单**：`name`、`description`、`environmentKey`、`cronExpression`（5/6 字段 + 3 枚常用快捷芯片：`*/5 * * * *` / `0 * * * *` / `0 2 * * *`）、`timeZoneId`（新建态默认通过 `getClientDefaultTimeZone()` 读取当前 Web Client 浏览器 IANA 时区，失败安全回退 `UTC`；下拉通过 `buildTimeZoneOptions(form.timeZoneId)` 自动置顶并标注「当前浏览器时区」，支持 `filterable` 检索与编辑态非常用时区动态补入回显）、`maxParallelTables`（默认继承环境，`>= 1`）、`maxRetryAttempts`（强约束 `0..10`，默认 `2`）、`isEnabled`、`continueOnStageFailure`（默认 `false`）。
 - **路由切换重置、保存触发衔接与 404 兜底**：
   - 监听 `jobId` 变化（带递增 `loadSeq` 防竞态），切换作业或返回 `/jobs/new` 前完整重置表单、表任务、阶段与浮层状态；
   - 新建态点击“保存并触发”在 `POST /api/jobs` 成功水合后、调用 `trigger` 前立即 `router.replace('/jobs/:id/edit')`，触发失败时明确提示“作业已保存，但触发失败”，避免再次保存撞 `409` 重名；
@@ -260,7 +262,7 @@ flowchart LR
   - **同步作业 (`/jobs` & `/jobs/:id/edit`)**：工具栏新增 `全部 | 我创建的 | 共享给我` 胶囊（`Viewer` 不展示，0 授权呈现明确空态引导）；非自建共享作业名称旁展示 `共享·只读` / `共享·运维` 标签；操作按钮严格按 `effectiveAccess` 分级（`Admin`/`Owner` 编辑/删/共享/DDL 预览、`Operate` 只读配置 + 启停/触发/取消、`ReadOnly` 纯只读查看）；只读查看详情时直接消费 `SyncTableTaskResponse` 内联快照字段渲染引擎与名称，不发 `/api/datasources` 请求且隐藏 `DDL 预览`。
   - **双向授权与离职过户闭环**：
     - 作业侧：`JobShareModal.vue`（`480px`）由 `Admin`/`Owner` 从 `GET /api/auth/shareable-users` 选人授权（选 `Viewer` 自动锁定 `只读查看`），`Admin` 可就地过户作业负责人（`POST /api/jobs/{id}/transfer-owner`）；
-    - 用户侧：`UsersView.vue`（仅 `Admin`）为非 `Admin` 行新增 `授权作业`（`UserGrantsModal.vue`，调用 `POST /api/users/{id}/grants/sync`），为 `Admin`/`Operator` 行新增 `过户资产`（`TransferAssetsModal.vue`，调用 `POST /api/users/{id}/transfer-assets`），配合删除 `409` 提示形成离职交接闭环。
+    - 用户侧：`UsersView.vue`（仅 `Admin`）工具栏提供角色与状态（`全部状态`/`已启用`/`已停用`/`已锁定`）双筛选；状态列内置行内 `NSwitch` 启停开关（自身账号禁用并提示，停用经 `NPopconfirm` 确认调用 `POST /api/users/{id}/status` 强制下线；启用直接生效），锁定账号展示 `已锁定`（悬浮展示 `lockoutEndUtc`）及行内 `解锁` 按钮（`POST /api/users/{id}/unlock`）并保留 `待改密` 标签；为非 `Admin` 行提供 `授权作业`（`UserGrantsModal.vue` `960px` 宽屏专业版：两行 6 维组合过滤栏含关键词、负责人、按自有/公共/他人分组的源/目标数据源、数据源归属快捷胶囊、环境与授权状态胶囊 + 一键重置，批量操作条与固定表头 `NDataTable` 呈现 `EngineBadge` 源→目标流向，提交 `POST /api/users/{id}/grants/sync`），为 `Admin`/`Operator` 行提供 `过户资产`（`TransferAssetsModal.vue`，调用 `POST /api/users/{id}/transfer-assets`），配合删除 `409` 提示形成离职交接闭环。
 
 ---
 
@@ -369,7 +371,8 @@ web/
         │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志抽屉
         └── users/
             ├── TransferAssetsModal.vue      # 460px Admin 离职资产一键过户弹窗
-            └── UserGrantsModal.vue          # 520px Admin 用户侧批量授权作业弹窗
+            ├── UserGrantsModal.vue          # 960px 宽屏多维筛选 + NDataTable 批量授权作业弹窗
+            └── userGrantsHelpers.ts         # 授权弹窗数据源三级分组、归属过滤与环境/负责人选项构造器
 ```
 
 ---
