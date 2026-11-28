@@ -15,10 +15,11 @@
   - 所有枚举类型统一使用 **`JsonStringEnumConverter`** 序列化为可读字符串（如 `"SqlServer"`、`"FullOverwrite"`、`"AutoSyncSafeAdditive"`），方便前端表单直连与调试阅读；
   - 启用 **`JsonIgnoreCondition.WhenWritingNull`**：响应体中值为 `null` 的属性会被直接省略，前端必须按可选/`undefined` 安全读取可空字段；
   - 时间字段统一采用 **UTC ISO-8601** 格式（如 `"2026-11-25T03:30:00Z"`）。
-- **标准错误响应（RFC 9457 `ProblemDetails`）**：
-  - `400 Bad Request`：DTO 参数校验失败、非法连接选项、无主键表未指定 `logicalKeyColumns` 却配置了增量模式、缺失 `${VAR}` 环境变量等；
+- **标准错误响应（RFC 9457 `ProblemDetails`）**：全站启用 `RouteHandlerOptions.ThrowOnBadRequest = true` 与 `UseStatusCodePages()`，确保所有校验失败、非法查询枚举、畸形 JSON 与异常均输出标准 `application/problem+json`：
+  - `400 Bad Request`：DTO 参数校验失败、非法枚举值/查询参数、畸形 JSON、非法连接选项、超长扩展键（`> 128` 字符）、编辑态复用凭据但篡改寻址/认证参数或降级 SSL、同阶段重复目标表、非法过滤 SQL（含 `#`/`UNION`/`SELECT`/`CALL`/文件 IO/不配平括号）、无主键表未指定 `logicalKeyColumns` 却配置增量模式、缺失 `${VAR}` 环境变量等；
   - `404 Not Found`：指定环境、数据源、作业或运行记录不存在；
-  - `409 Conflict`：名称/Key 唯一键冲突、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
+  - `409 Conflict`：名称/Key 唯一键或数据库约束冲突（含并发 `DbUpdateException`）、修改已被任务引用的数据源 `engine`、修改存在活跃运行（`Queued`/`Running`）的同步作业、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
+  - `422 Unprocessable Entity`：DataProtection 密钥环缺失或变更导致已保存数据源凭据无法解密（返回恢复 `App_Data/keys` 或重设密码的可诊断指引）；
   - `502 Bad Gateway` / `504 Gateway Timeout`：目标/源数据库连接测试失败或 DDL 执行异常（在 `detail` 中返回已脱敏的数据库错误与诊断信息）。
 
 ---
@@ -34,6 +35,7 @@
 - **严禁裸连接串**：所有请求 DTO 均不包含 `connectionString` 字段，连接串完全在服务端内存由 `IConnectionStringGuard` 按白名单安全生成。
 - **创建数据源 (`POST /api/datasources`)**：传入明文 `password`，后端立即使用 `IDataProtectionProvider` 加密存储为 `EncryptedPassword`。
 - **更新数据源 (`POST /api/datasources/{id}/update`)**：`password` 为可选可空字段；若前端传 `null` 或空字符串（表示用户未修改密码框），后端保留原有 `EncryptedPassword` 不变；若传入非空新值则重新加密覆盖。
+- **编辑态凭据复用安全门控 (`POST /api/datasources/test` & `POST /api/datasources/databases`)**：两接口均支持可选字段 `existingDataSourceId`（分别定义于 `TestAdHocDataSourceRequest` 与 `DiscoverDatabasesRequest`，不污染新建/更新 DTO）。当 `password` 留空且传入 `existingDataSourceId` 时，**仅当** `engine`、`host`（Trim 忽略大小写）、有效 `port`、`username`（Trim）、`environmentKey` 均与数据库已保存记录一致且未将 `options.useSsl` 从 `true` 降级为 `false` 时，才允许复用既有 `EncryptedPassword`；一旦修改任一寻址/认证参数或关闭 SSL，后端立即拒绝并返回 `400 Bad Request`（要求重新输入密码），杜绝凭据向恶意端点外泄。
 - **查询数据源 (`GET /api/datasources*`)**：响应体**永不返回 `password` 或 `encryptedPassword`**，仅返回 `"hasPassword": true` 与 `"maskedPassword": "******"`。
 
 ---
@@ -74,11 +76,11 @@
 | `GET` | `/api/datasources` | 获取所有数据源列表（密码已脱敏，支持 `?engine=Doris` 过滤） |
 | `GET` | `/api/datasources/{id}` | 获取单个数据源及强类型驱动参数详情 |
 | `POST` | `/api/datasources` | 创建数据源（密码加密入库，校验安全参数白名单） |
-| `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码） |
+| `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码；已被任务引用时禁止变更 `engine`，返回 `409 Conflict`） |
 | `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源 |
-| `POST` | `/api/datasources/test` | 保存前临时测试未落盘的数据源连接可用性与服务端版本（常规数据库连接失败返回 `200` 及 `{ isSuccess: false, errorMessage }`） |
-| `POST` | `/api/datasources/databases` | 按当前主机与账号凭据探查服务端可见数据库名列表（供前端“查找”下拉选择，未填库名时使用各引擎只读引导库 `master`/`postgres`/`information_schema`；支持 `existingDataSourceId` 在编辑态留空密码时复用既有加密凭据） |
-| `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 或 JSON `{ "environmentKey": "Prod" }` 下的连通性（返回 `ConnectionTestResult`，含引擎专属 `capabilities`：Doris 返回 `alive_be_count`、`recommended_replication_num`、`fe_http_port`、`be_http_port`；MySQL 返回 `local_infile`、`max_allowed_packet`、`trusted_for_local_infile`） |
+| `POST` | `/api/datasources/test` | 保存前临时测试数据源连接可用性与服务端版本（请求模型 `TestAdHocDataSourceRequest`，支持 `existingDataSourceId` 在寻址/认证参数未变更且未降级 SSL 时复用既有加密凭据；常规数据库连接失败返回 `200` 及 `{ isSuccess: false, errorMessage }`） |
+| `POST` | `/api/datasources/databases` | 按当前主机与账号凭据探查服务端可见数据库名列表（请求模型 `DiscoverDatabasesRequest`，未填库名时使用各引擎只读引导库 `master`/`postgres`/`information_schema`；支持 `existingDataSourceId` 受同源安全门控复用既有加密凭据） |
+| `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 或可选 JSON 请求体 `TestSavedDataSourceRequest`（`{ "environmentKey": "Prod" }`，完整兼容 Chunked/HTTP2 与空请求体）下的连通性（返回 `ConnectionTestResult`，含引擎专属 `capabilities`） |
 
 **创建数据源请求示例 (`POST /api/datasources`)**：
 ```json
@@ -172,13 +174,13 @@
 
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/jobs` | 获取所有同步作业摘要、Cron 表达式、下次计划执行时间与最近一次运行状态 |
+| `GET` | `/api/jobs` | 获取所有同步作业摘要、Cron 表达式、下次计划执行时间与最近一次运行状态（SQL 侧按作业分组投影最新标量摘要） |
 | `GET` | `/api/jobs/{id}` | 获取作业完整配置及包含的所有 `SyncTableTask` 与列映射明细 |
-| `POST` | `/api/jobs` | 创建同步作业（自动校验 Cron 合法性、无主键表模式限制，并刷新调度器） |
-| `POST` | `/api/jobs/{id}/update` | 更新同步作业及子表任务列表，实时热重载 Cron 调度计划 |
+| `POST` | `/api/jobs` | 创建同步作业（强制新生成子任务 ID、校验枚举/Cron/同阶段目标唯一性/过滤 SQL 防注入，并刷新调度器） |
+| `POST` | `/api/jobs/{id}/update` | 更新同步作业及子表任务列表（作业处于 `Queued`/`Running` 活跃态时返回 `409 Conflict`；仅复用本作业内匹配任务 ID 并按含 Schema 规则安全继承水位线），实时热重载 Cron 调度计划 |
 | `POST` | `/api/jobs/{id}/enabled` | 快捷启停作业定时调度（`{ "isEnabled": true }`） |
 | `POST` | `/api/jobs/{id}/delete` | 删除同步作业（若有活跃运行先拒绝或提示取消） |
-| `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持 `?environmentKey=Test` 或可选 JSON `{ "environmentKey": "Test" }`），返回 `202 Accepted` 及完整 `SyncRunSummaryResponse` |
+| `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持 `?environmentKey=Test` 或可选 JSON 请求体 `TriggerJobRequest` `{ "environmentKey": "Test" }`，兼容 Chunked/HTTP2 与空请求体），返回 `202 Accepted` 及完整 `SyncRunSummaryResponse` |
 
 **创建/更新同步作业请求示例 (`POST /api/jobs` / `POST /api/jobs/{id}/update`)**：
 ```json

@@ -75,14 +75,14 @@ public static class ApiDtoMapper
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(protector);
 
-        target.Name = request.Name.Trim();
+        target.Name = (request.Name ?? string.Empty).Trim();
         target.Engine = request.Engine;
-        target.Host = request.Host.Trim();
+        target.Host = (request.Host ?? string.Empty).Trim();
         target.Port = request.Port;
-        target.DatabaseName = request.DatabaseName.Trim();
-        target.DefaultSchema = string.IsNullOrWhiteSpace(request.DefaultSchema) ? null : request.DefaultSchema.Trim();
-        target.Username = request.Username.Trim();
-        target.EnvironmentKey = string.IsNullOrWhiteSpace(request.EnvironmentKey) ? null : request.EnvironmentKey.Trim();
+        target.DatabaseName = (request.DatabaseName ?? string.Empty).Trim();
+        target.DefaultSchema = TrimOrNull(request.DefaultSchema);
+        target.Username = (request.Username ?? string.Empty).Trim();
+        target.EnvironmentKey = TrimOrNull(request.EnvironmentKey);
         target.Options = ToModel(request.Options);
         target.UpdatedAtUtc = DateTime.UtcNow;
 
@@ -228,52 +228,81 @@ public static class ApiDtoMapper
         UpsertSyncTableTaskRequest req,
         Guid jobId,
         IReadOnlyDictionary<Guid, SyncTableTask>? existingById = null,
-        IReadOnlyList<SyncTableTask>? existingTasks = null)
+        IReadOnlyList<SyncTableTask>? existingTasks = null,
+        bool allowPreserveExistingId = true)
     {
         ArgumentNullException.ThrowIfNull(req);
 
+        string sourceTable = (req.SourceTable ?? string.Empty).Trim();
+        string targetTable = (req.TargetTable ?? string.Empty).Trim();
+        string? sourceSchema = TrimOrNull(req.SourceSchema);
+        string? targetSchema = TrimOrNull(req.TargetSchema);
+        string? watermarkColumn = TrimOrNull(req.WatermarkColumn);
+
         SyncTableTask? matchedExisting = null;
-        if (req.Id is { } explicitId && explicitId != Guid.Empty && existingById is not null)
+        if (allowPreserveExistingId && req.Id is { } explicitId && explicitId != Guid.Empty && existingById is not null)
         {
             existingById.TryGetValue(explicitId, out matchedExisting);
         }
 
-        matchedExisting ??= existingTasks?.FirstOrDefault(t =>
-            t.SourceDataSourceId == req.SourceDataSourceId &&
-            t.TargetDataSourceId == req.TargetDataSourceId &&
-            string.Equals(t.SourceTable, req.SourceTable.Trim(), StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(t.TargetTable, req.TargetTable.Trim(), StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(t.WatermarkColumn, req.WatermarkColumn?.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (allowPreserveExistingId && matchedExisting is null && existingTasks is not null)
+        {
+            // 兜底匹配必须同时核对 SourceSchema 与 TargetSchema，避免同表名跨 Schema 串用其他任务的历史水位线。
+            matchedExisting = existingTasks.FirstOrDefault(t =>
+                t.SourceDataSourceId == req.SourceDataSourceId &&
+                t.TargetDataSourceId == req.TargetDataSourceId &&
+                string.Equals(TrimOrNull(t.SourceSchema), sourceSchema, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(t.SourceTable, sourceTable, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(TrimOrNull(t.TargetSchema), targetSchema, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(t.TargetTable, targetTable, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(TrimOrNull(t.WatermarkColumn), watermarkColumn, StringComparison.OrdinalIgnoreCase));
+        }
 
         // 保留既有增量水位线原因：前端更新作业 Cron 或批次大小时通常不会携带实时变化的 LastWatermarkValue；
-        // 除非用户显式传入 ResetWatermark = true 或新起始值，否则继承数据库当前最新水位线防止增量数据重复回灌。
+        // 仅当未请求重置且 WatermarkColumn 未变更时继承既有水位线，防止修改水位线列后继承旧列值导致类型或窗口错乱。
+        bool sameWatermarkColumn = matchedExisting is not null &&
+            string.Equals(TrimOrNull(matchedExisting.WatermarkColumn), watermarkColumn, StringComparison.OrdinalIgnoreCase);
+
         string? effectiveWatermark = req.ResetWatermark
             ? null
             : !string.IsNullOrWhiteSpace(req.LastWatermarkValue)
                 ? req.LastWatermarkValue.Trim()
-                : matchedExisting?.LastWatermarkValue;
+                : sameWatermarkColumn
+                    ? matchedExisting!.LastWatermarkValue
+                    : null;
+
+        // 安全主键生成原因：新建作业强制忽略客户端传入 Task.Id，更新作业仅复用属于本作业的已匹配 Task.Id，
+        // 杜绝重复 Task.Id 或跨作业 Task.Id 触发 EF Core 追踪异常或主键冲突。
+        Guid effectiveId = allowPreserveExistingId && matchedExisting is not null
+            ? matchedExisting.Id
+            : Guid.NewGuid();
 
         return new SyncTableTask
         {
-            Id = matchedExisting?.Id ?? (req.Id is { } id && id != Guid.Empty ? id : Guid.NewGuid()),
+            Id = effectiveId,
             SyncJobId = jobId,
             ExecutionStage = req.ExecutionStage,
             IsEnabled = req.IsEnabled,
             SourceDataSourceId = req.SourceDataSourceId,
-            SourceSchema = TrimOrNull(req.SourceSchema),
-            SourceTable = req.SourceTable.Trim(),
+            SourceSchema = sourceSchema,
+            SourceTable = sourceTable,
             ParameterizedFilterSql = TrimOrNull(req.ParameterizedFilterSql),
             TargetDataSourceId = req.TargetDataSourceId,
-            TargetSchema = TrimOrNull(req.TargetSchema),
-            TargetTable = req.TargetTable.Trim(),
+            TargetSchema = targetSchema,
+            TargetTable = targetTable,
             SyncMode = req.SyncMode,
             SchemaSyncPolicy = req.SchemaSyncPolicy,
             BatchSize = req.BatchSize,
             MaxBatchBytes = req.MaxBatchBytes,
-            WatermarkColumn = TrimOrNull(req.WatermarkColumn),
+            WatermarkColumn = watermarkColumn,
             LastWatermarkValue = effectiveWatermark,
-            LogicalKeyColumns = req.LogicalKeyColumns?.Select(c => c.Trim()).Where(c => c.Length > 0).ToList() ?? [],
-            ColumnMappings = req.ColumnMappings ?? [],
+            LogicalKeyColumns = req.LogicalKeyColumns?
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim())
+                .ToList() ?? [],
+            ColumnMappings = req.ColumnMappings?
+                .Where(m => m is not null)
+                .ToList() ?? [],
             OracleEmptyStringPolicy = req.OracleEmptyStringPolicy,
             HighPrecisionNumericPolicy = req.HighPrecisionNumericPolicy
         };

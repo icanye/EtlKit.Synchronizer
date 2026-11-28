@@ -15,6 +15,11 @@ namespace EtlKit.Synchronizer.Infrastructure.Security;
 public sealed class ConnectionStringGuard : IConnectionStringGuard
 {
     /// <summary>
+    /// 扩展连接参数键名最大允许字符数：防止恶意超长键名触发无界栈分配（StackOverflowException DoS）。
+    /// </summary>
+    public const int MaxExtraParameterKeyLength = 128;
+
+    /// <summary>
     /// 跨数据库高危连接参数黑名单（归一化去空格/下划线后比对）：
     /// 拦截宿主进程身份冒用（Integrated Security）、本地文件挂载/读取（AttachDBFilename / Passfile / SslKey / AllowLoadLocalInfile）与外部配置劫持（TNS_ADMIN / Wallet_Location）。
     /// </summary>
@@ -307,6 +312,12 @@ public sealed class ConnectionStringGuard : IConnectionStringGuard
                 throw new ArgumentException("ExtraSafeParameters must not contain blank keys.");
             }
 
+            if (rawKey.Length > MaxExtraParameterKeyLength)
+            {
+                throw new ArgumentException(
+                    $"Connection option key length ({rawKey.Length}) exceeds the maximum allowed limit of {MaxExtraParameterKeyLength} characters.");
+            }
+
             string normalized = NormalizeKey(rawKey);
             if (BlockedNormalizedKeys.Contains(normalized))
             {
@@ -344,7 +355,10 @@ public sealed class ConnectionStringGuard : IConnectionStringGuard
 
     private static string NormalizeKey(string key)
     {
-        Span<char> buffer = stackalloc char[key.Length];
+        // 安全防线原因：仅对不超过 128 字符的短键使用 stackalloc，超长输入自动回退堆分配，杜绝不可捕获的 StackOverflowException。
+        Span<char> buffer = key.Length <= MaxExtraParameterKeyLength
+            ? stackalloc char[key.Length]
+            : new char[key.Length];
         int pos = 0;
         foreach (char c in key)
         {

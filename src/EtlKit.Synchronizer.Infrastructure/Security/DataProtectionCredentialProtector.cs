@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using EtlKit.Synchronizer.Core.Abstractions;
 using Microsoft.AspNetCore.DataProtection;
 
@@ -59,7 +60,15 @@ public sealed class DataProtectionCredentialProtector : ICredentialProtector
             return string.Empty;
         }
 
-        return _protector.Unprotect(cipherText);
+        try
+        {
+            return _protector.Unprotect(cipherText);
+        }
+        catch (CryptographicException ex)
+        {
+            // 将底层晦涩的密钥未找到/验签失败异常转换为带恢复指引的语义化异常，防止 API 层仅返回模糊 500。
+            throw new CredentialDecryptionException(ex);
+        }
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using EtlKit.Synchronizer.Api.Endpoints;
@@ -8,6 +9,8 @@ using EtlKit.Synchronizer.Infrastructure.DependencyInjection;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -20,6 +23,12 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 
 builder.Services.AddProblemDetails();
+
+// 开启 Minimal API 参数绑定异常抛出，使非法查询枚举、格式错误的 JSON 等统一由全局异常处理中间件输出 RFC 9457 ProblemDetails。
+builder.Services.Configure<RouteHandlerOptions>(options =>
+{
+    options.ThrowOnBadRequest = true;
+});
 
 string[] configuredOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
     ?? ["http://localhost:5173", "http://127.0.0.1:5173"];
@@ -89,10 +98,15 @@ app.UseExceptionHandler(exceptionApp =>
     exceptionApp.Run(async context =>
     {
         Exception? exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+        bool isConstraintConflict = exception is DbUpdateException dbUpdateEx &&
+            dbUpdateEx.InnerException is SqliteException { SqliteErrorCode: 19 };
+
         int statusCode = exception switch
         {
-            BadHttpRequestException or ArgumentException or FormatException => StatusCodes.Status400BadRequest,
+            BadHttpRequestException or JsonException or ArgumentException or FormatException or OverflowException => StatusCodes.Status400BadRequest,
             KeyNotFoundException => StatusCodes.Status404NotFound,
+            _ when isConstraintConflict => StatusCodes.Status409Conflict,
+            CredentialDecryptionException or CryptographicException => StatusCodes.Status422UnprocessableEntity,
             TimeoutException => StatusCodes.Status504GatewayTimeout,
             DbException or HttpRequestException => StatusCodes.Status502BadGateway,
             _ => StatusCodes.Status500InternalServerError
@@ -102,14 +116,20 @@ app.UseExceptionHandler(exceptionApp =>
         {
             StatusCodes.Status400BadRequest => "Bad Request",
             StatusCodes.Status404NotFound => "Resource Not Found",
+            StatusCodes.Status409Conflict => "Database Constraint Conflict",
+            StatusCodes.Status422UnprocessableEntity => "Credential Decryption Failed",
             StatusCodes.Status502BadGateway => "Upstream Database Error",
             StatusCodes.Status504GatewayTimeout => "Upstream Database Timeout",
             _ => "Internal Server Error"
         };
 
-        string? safeDetail = statusCode == StatusCodes.Status500InternalServerError
-            ? "An unexpected internal error occurred."
-            : SecretRedactor.Redact(exception?.Message, 1024);
+        string? safeDetail = statusCode switch
+        {
+            StatusCodes.Status500InternalServerError => "An unexpected internal error occurred.",
+            StatusCodes.Status409Conflict => "The requested operation conflicts with an existing unique or foreign key constraint.",
+            StatusCodes.Status422UnprocessableEntity => CredentialDecryptionException.DefaultGuidanceMessage,
+            _ => SecretRedactor.Redact(exception?.Message, 1024)
+        };
 
         await Results.Problem(
             statusCode: statusCode,
@@ -117,6 +137,9 @@ app.UseExceptionHandler(exceptionApp =>
             detail: safeDetail).ExecuteAsync(context);
     });
 });
+
+// 启用状态码页中间件，使框架产生的空体 400/404/405/415 响应自动转换为标准 application/problem+json。
+app.UseStatusCodePages();
 
 app.UseCors("FrontendCors");
 

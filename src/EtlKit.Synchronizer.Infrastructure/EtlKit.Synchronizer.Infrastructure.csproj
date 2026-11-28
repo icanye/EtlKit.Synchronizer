@@ -13,4 +13,8 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="9.*" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="EtlKit.Synchronizer.Tests" />
+  </ItemGroup>
+
 </Project>

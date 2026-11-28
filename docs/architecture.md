@@ -76,9 +76,9 @@ flowchart TD
   - 实现无状态 `RowNormalizer`：处理列映射重排、PostgreSQL `\0` 字节剥离与 `DateTimeKind` 校准、Oracle 空字符串策略（`OracleEmptyStringPolicy`）、高精度数值（`DECIMAL(38)` / Doris `LARGEINT`）策略（`HighPrecisionNumericPolicy`）。
   - 实现 `SchemaSynchronizer`（`ISchemaSynchronizer`）、`DorisStreamLoadClient` 与 5 个数据库的 `IDbDialectSchemaProvider`、`IDbSourceReader`、`IDbTargetWriter`（含影子临时表切换与序列校准）。
 - **`EtlKit.Synchronizer.Infrastructure`**：
-  - 实现 `SynchronizerDbContext`（SQLite WAL 6 表映射及 JSON 值转换器）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、WAL 配置、悬挂任务自愈与 `Dev`/`Test`/`Prod` 种子数据）。
-  - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`）、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`）与 `SecretRedactor`。
-  - 实现 `NativeSyncJobOrchestrator`（`ISyncJobOrchestrator`）、`SyncSchedulerHostedService`、`SyncRunExecutor`、`SyncRunStateStore` 与 `CronScheduleParser`：负责 Cron 定时触发、手动触发入队、运行中 `CancellationTokenSource` 注册与取消、阶段并发编排与心跳刷新。
+  - 实现 `SynchronizerDbContext`（SQLite WAL 6 表映射及 JSON 值转换器，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据）。
+  - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`，解密失败抛出带恢复指引的 `CredentialDecryptionException`）、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`，限制扩展键长 `<= 128` 防止栈溢出 DoS）、`FilterSqlGuard`（API 与运行期共享的只读谓词防注入卫士）与 `SecretRedactor`（含连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除）。
+  - 实现 `NativeSyncJobOrchestrator`（`ISyncJobOrchestrator`）、`SyncSchedulerHostedService`、`SyncRunExecutor`、`SyncRunStateStore` 与 `CronScheduleParser`：负责 Cron 定时触发、手动触发入队与失败补偿、单所有权 `ActiveRunControl` 取消管理、阶段并发编排与无锁心跳收尾。
 - **`EtlKit.Synchronizer.Api`**：
   - 按资源域划分端点组（`/api/environments`、`/api/datasources`、`/api/schema`、`/api/jobs`、`/api/runs`），统一输出 RFC 9457 `ProblemDetails` 错误结构，挂载 `/openapi/v1.json` 与 `/scalar/v1`。
 
@@ -136,10 +136,12 @@ flowchart LR
 ```
 
 ### 编排关键工程保障
-1. **同作业防重入锁**：同一 `SyncJobId` 在同一时刻仅允许一个活跃 `SyncRun` 执行；若定时触发时上一轮尚未结束，记录跳过日志而不并发叠加执行，防止临时表冲突与水位线竞争。
-2. **细粒度取消传播 (`CancellationTokenSource` Registry)**：编排器在 `ConcurrentDictionary<Guid, CancellationTokenSource>` 中维护活跃 `RunId` 的链接取消令牌（关联 `IHostApplicationLifetime.ApplicationStopping`）。调用 `POST /api/runs/{id}/cancel` 或服务优雅停机时，取消信号直达底层 `DbDataReader`、`SqlBulkCopy`、`NpgsqlBinaryImporter` 与 Doris `HttpClient`。
-3. **瞬态故障重试 (`Polly.Core`)**：连接抖动、死锁牺牲品、Doris Stream Load 网络超时使用指数退避重试（配合 Doris 确定性 `label` 保证重试幂等）；若某阶段存在任务最终失败，后续依赖阶段中止执行，并将作业标记为 `Failed` 或 `PartiallyFailed`。
-4. **启动崩溃自愈（Startup Orphan Cleanup）**：宿主启动时扫描 SQLite 中状态仍为 `Queued` 或 `Running` 的遗留 `SyncRun` / `SyncTableRunLog`，统一订正为 `Failed`（注明 `"Host restarted before run completion"`），避免前端看到永久卡死的“运行中”幽灵记录。
+1. **同作业防重入锁与原子键值移除**：同一 `SyncJobId` 在同一时刻仅允许一个活跃 `SyncRun` 执行；释放锁时统一使用 `TryRemove(new KeyValuePair<Guid, Guid>(syncJobId, runId))` 原子比对移除，彻底杜绝取消旧排队任务时误删同作业后续新运行锁。
+2. **单所有权取消令牌与工作协程隔离 (`ActiveRunControl`)**：编排器为每个 `RunId` 维护含原子阶段状态机（`Queued` / `Started` / `CancelledBeforeStart`）的 `ActiveRunControl`，由 `ProcessQueuedRunAsync` 的 `finally` 单一路径负责释放 `CancellationTokenSource`（`CancelRunAsync` 仅发送 `CancelAsync()`），并在 `SyncSchedulerHostedService.ConsumeRunQueueAsync` 消费循环内部隔离单次运行异常，防止未捕获异常拖垮宿主。
+3. **入队失败/取消数据库补偿**：当有界通道已满导致 `TriggerJobAsync` 写入取消或失败时，立即通过 `CancellationToken.None` 将已落库的 `SyncRun` 及 `SyncTableRunLog` 补偿终态化（`Cancelled`/`Failed`），防止遗留永久 `Queued` 僵尸记录；同时对 Cron 定时触发施加 2 秒入队超时，防止队满阻塞定时循环。
+4. **无锁心跳协调与水位线列一致性护栏 (`TableHeartbeatCoordinator`)**：单表批次进度心跳通过原子占用位与在途 `Task` 跟踪替代 `SemaphoreSlim` 释放，并在持久化最终成功/失败状态前等待在途心跳收尾；水位线提交前强制校验库中最新 `WatermarkColumn` 未变更，且运行期在 SQL 拼接前通过 `FilterSqlGuard` 二次校验 `ParameterizedFilterSql`。
+5. **瞬态故障重试 (`Polly.Core`)**：连接抖动、死锁牺牲品、Doris Stream Load 网络超时使用指数退避重试（配合 Doris 确定性 `label` 保证重试幂等）；若某阶段存在任务最终失败，后续依赖阶段中止执行，并将作业标记为 `Failed` 或 `PartiallyFailed`。
+6. **启动崩溃自愈与计数重算（Startup Orphan Cleanup）**：宿主启动时扫描 SQLite 中状态仍为 `Queued` 或 `Running` 的遗留 `SyncRun` / `SyncTableRunLog`，统一订正为 `Failed`（注明 `"Interrupted by host restart"`）并加载完整子表日志重算父级 `SucceededTables`、`FailedTables`、`RowsRead`、`RowsWritten` 与 `BatchesProcessed` 汇总统计，避免前端看到永久卡死的“运行中”幽灵记录或失真计数。
 
 ---
 

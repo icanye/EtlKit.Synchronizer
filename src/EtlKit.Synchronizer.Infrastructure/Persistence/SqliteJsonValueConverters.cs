@@ -58,7 +58,7 @@ internal static class SqliteJsonValueConverters
     /// </summary>
     public static ValueConverter<List<string>, string> StringListConverter { get; } =
         new(
-            v => Serialize(v),
+            v => SerializeList(v),
             v => DeserializeList<string>(v));
 
     /// <summary>
@@ -66,16 +66,16 @@ internal static class SqliteJsonValueConverters
     /// </summary>
     public static ValueComparer<List<string>> StringListComparer { get; } =
         new(
-            (left, right) => JsonEquals(left, right),
-            v => JsonHashCode(v),
-            v => DeserializeList<string>(Serialize(v)));
+            (left, right) => JsonListEquals(left, right),
+            v => JsonListHashCode(v),
+            v => DeserializeList<string>(SerializeList(v)));
 
     /// <summary>
     /// 字段映射列表 JSON 转换器。
     /// </summary>
     public static ValueConverter<List<ColumnMapping>, string> ColumnMappingsConverter { get; } =
         new(
-            v => Serialize(v),
+            v => SerializeList(v),
             v => DeserializeList<ColumnMapping>(v));
 
     /// <summary>
@@ -83,12 +83,16 @@ internal static class SqliteJsonValueConverters
     /// </summary>
     public static ValueComparer<List<ColumnMapping>> ColumnMappingsComparer { get; } =
         new(
-            (left, right) => JsonEquals(left, right),
-            v => JsonHashCode(v),
-            v => DeserializeList<ColumnMapping>(Serialize(v)));
+            (left, right) => JsonListEquals(left, right),
+            v => JsonListHashCode(v),
+            v => DeserializeList<ColumnMapping>(SerializeList(v)));
 
     private static string Serialize<T>(T? value) =>
         value is null ? "{}" : JsonSerializer.Serialize(value, JsonOptions);
+
+    // 列表序列化必须以 "[]" 兜底而非 "{}"，否则 EF Core 快照比较器在属性为 null 时反序列化 List<T> 会抛出 JsonException。
+    private static string SerializeList<T>(List<T>? value) =>
+        value is null ? "[]" : JsonSerializer.Serialize(value, JsonOptions);
 
     private static Dictionary<string, string> ToCaseInsensitiveDictionary(string? json)
     {
@@ -127,7 +131,7 @@ internal static class SqliteJsonValueConverters
 
     private static List<T> DeserializeList<T>(string? json)
     {
-        if (string.IsNullOrWhiteSpace(json))
+        if (string.IsNullOrWhiteSpace(json) || string.Equals(json.Trim(), "{}", StringComparison.Ordinal))
         {
             return [];
         }
@@ -140,4 +144,10 @@ internal static class SqliteJsonValueConverters
 
     private static int JsonHashCode<T>(T? value) =>
         StringComparer.Ordinal.GetHashCode(Serialize(value));
+
+    private static bool JsonListEquals<T>(List<T>? left, List<T>? right) =>
+        string.Equals(SerializeList(left), SerializeList(right), StringComparison.Ordinal);
+
+    private static int JsonListHashCode<T>(List<T>? value) =>
+        StringComparer.Ordinal.GetHashCode(SerializeList(value));
 }

@@ -4,26 +4,28 @@ using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Infrastructure.Orchestration;
+using EtlKit.Synchronizer.Infrastructure.Security;
 
 namespace EtlKit.Synchronizer.Api.Validation;
 
 /// <summary>
-/// API 边界显式请求校验器：执行环境变量命名、连接串白名单预检、Cron 表达式及过滤 SQL 安全检查。
+/// API 边界显式请求校验器：执行环境变量命名、枚举合法性、驱动选项区间、连接串白名单预检、Cron 表达式及过滤 SQL 安全检查。
 /// </summary>
 public static partial class ApiInputValidator
 {
+    private const int MaxParallelTablesLimit = 64;
+
     [GeneratedRegex(@"^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant)]
     private static partial Regex EnvironmentKeyRegex();
+
+    [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex EnvironmentVariableKeyRegex();
 
     [GeneratedRegex(@"\$\{[A-Za-z_][A-Za-z0-9_]*\}", RegexOptions.CultureInvariant)]
     private static partial Regex ValidPlaceholderTokenRegex();
 
-    [GeneratedRegex(@"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|CREATE|EXEC|EXECUTE|MERGE|GRANT|REVOKE)\b",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex ForbiddenFilterSqlKeywordsRegex();
-
     /// <summary>
-    /// 校验运行环境配置请求参数合法性。
+    /// 校验运行环境配置请求参数合法性（含变量键名规范、非空值及忽略大小写去重检查）。
     /// </summary>
     /// <param name="key">环境唯一标识 Key。</param>
     /// <param name="request">环境更新请求对象。</param>
@@ -47,14 +49,73 @@ public static partial class ApiInputValidator
             return "DefaultBatchSize must be greater than zero.";
         }
 
-        if (request.MaxParallelTables <= 0)
+        if (request.MaxParallelTables is <= 0 or > MaxParallelTablesLimit)
         {
-            return "MaxParallelTables must be greater than zero.";
+            return $"MaxParallelTables must be between 1 and {MaxParallelTablesLimit}.";
         }
 
-        if (request.DefaultCommandTimeoutSeconds <= 0)
+        if (request.DefaultCommandTimeoutSeconds is <= 0 or > 86400)
         {
-            return "DefaultCommandTimeoutSeconds must be greater than zero.";
+            return "DefaultCommandTimeoutSeconds must be between 1 and 86400.";
+        }
+
+        if (request.Variables is not null)
+        {
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (varKey, varValue) in request.Variables)
+            {
+                if (string.IsNullOrWhiteSpace(varKey) || !EnvironmentVariableKeyRegex().IsMatch(varKey))
+                {
+                    return $"Environment variable key '{varKey}' is invalid and must match ^[A-Za-z_][A-Za-z0-9_]*$.";
+                }
+
+                if (!seenKeys.Add(varKey))
+                {
+                    return $"Environment variables contain case-insensitive duplicate key '{varKey}'.";
+                }
+
+                if (varValue is null)
+                {
+                    return $"Environment variable '{varKey}' value must not be null.";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 在映射为领域实体前预检数据源请求 DTO 的枚举值、端口与驱动子选项数值区间，防止静默默认值掩盖非法参数。
+    /// </summary>
+    /// <param name="request">数据源创建、更新或临时探查请求。</param>
+    /// <param name="requireName">是否要求数据源名称非空（持久化 CRUD 为 <see langword="true"/>，临时探测可为 <see langword="false"/>）。</param>
+    /// <returns>校验失败描述；合法时返回 <see langword="null"/>。</returns>
+    public static string? ValidateDataSourceRequest(UpsertDataSourceRequest request, bool requireName = true)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (requireName && string.IsNullOrWhiteSpace(request.Name))
+        {
+            return "DataSource name must not be empty.";
+        }
+
+        if (!Enum.IsDefined(request.Engine))
+        {
+            return $"Invalid database engine value '{request.Engine}'.";
+        }
+
+        if (request.Port is < 0 or > 65535)
+        {
+            return "Port must be 0 (engine default) or between 1 and 65535.";
+        }
+
+        if (request.Options is not null)
+        {
+            string? optionsError = ValidateDriverOptionsDto(request.Options);
+            if (optionsError is not null)
+            {
+                return optionsError;
+            }
         }
 
         return null;
@@ -65,15 +126,24 @@ public static partial class ApiInputValidator
     /// </summary>
     /// <param name="profile">待持久化的领域数据源对象。</param>
     /// <param name="connectionGuard">连接串安全卫士。</param>
+    /// <param name="requireName">是否要求数据源名称非空。</param>
     /// <returns>校验失败错误描述；通过校验时返回 <see langword="null"/>。</returns>
-    public static string? ValidateDataSourceProfile(DataSourceProfile profile, IConnectionStringGuard connectionGuard)
+    public static string? ValidateDataSourceProfile(
+        DataSourceProfile profile,
+        IConnectionStringGuard connectionGuard,
+        bool requireName = true)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(connectionGuard);
 
-        if (string.IsNullOrWhiteSpace(profile.Name))
+        if (requireName && string.IsNullOrWhiteSpace(profile.Name))
         {
             return "DataSource name must not be empty.";
+        }
+
+        if (!Enum.IsDefined(profile.Engine))
+        {
+            return $"Invalid database engine value '{profile.Engine}'.";
         }
 
         if (profile.Port < 0 || profile.Port > 65535)
@@ -119,14 +189,14 @@ public static partial class ApiInputValidator
             _ = connectionGuard.BuildSafeConnectionString(previewContext);
             return null;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException or OverflowException)
         {
             return ex.Message;
         }
     }
 
     /// <summary>
-    /// 校验同步作业及子表任务的 Cron 语法、阶段编号、批次边界与 <c>ParameterizedFilterSql</c> 注入防线。
+    /// 校验同步作业及子表任务的枚举合法性、Cron 语法、并发度、阶段目标冲突、批次边界与 <c>ParameterizedFilterSql</c> 注入防线。
     /// </summary>
     /// <param name="request">同步作业创建/更新请求。</param>
     /// <returns>校验失败错误描述；合法时返回 <see langword="null"/>。</returns>
@@ -155,6 +225,16 @@ public static partial class ApiInputValidator
             return tzError;
         }
 
+        if (request.MaxParallelTables.HasValue && request.MaxParallelTables.Value is <= 0 or > MaxParallelTablesLimit)
+        {
+            return $"MaxParallelTables must be between 1 and {MaxParallelTablesLimit}.";
+        }
+
+        if (request.MaxParallelTablesOverride.HasValue && request.MaxParallelTablesOverride.Value is <= 0 or > MaxParallelTablesLimit)
+        {
+            return $"MaxParallelTablesOverride must be between 1 and {MaxParallelTablesLimit}.";
+        }
+
         if (request.MaxRetryAttempts is < 0 or > 10)
         {
             return "MaxRetryAttempts must be between 0 and 10.";
@@ -165,12 +245,35 @@ public static partial class ApiInputValidator
             return "At least one SyncTableTask is required in a SyncJob.";
         }
 
-        foreach (UpsertSyncTableTaskRequest task in request.Tasks)
+        var seenTaskIds = new HashSet<Guid>();
+        var stageTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (UpsertSyncTableTaskRequest? task in request.Tasks)
         {
+            if (task is null)
+            {
+                return "Tasks list must not contain null entries.";
+            }
+
+            if (task.Id is { } taskId && taskId != Guid.Empty && !seenTaskIds.Add(taskId))
+            {
+                return $"Duplicate SyncTableTask Id '{taskId}' is not allowed within the same SyncJob.";
+            }
+
             string? taskError = ValidateTableTask(task);
             if (taskError is not null)
             {
                 return taskError;
+            }
+
+            // 同阶段并发写入同一目标表会引发影子表互踩与锁争用，前置拦截。
+            if (task.IsEnabled)
+            {
+                string targetKey = $"{task.ExecutionStage}|{task.TargetDataSourceId:N}|{task.TargetSchema?.Trim() ?? string.Empty}|{task.TargetTable.Trim()}";
+                if (!stageTargets.Add(targetKey))
+                {
+                    return $"Duplicate target table '{task.TargetTable.Trim()}' found in ExecutionStage {task.ExecutionStage}.";
+                }
             }
         }
 
@@ -178,29 +281,154 @@ public static partial class ApiInputValidator
     }
 
     /// <summary>
-    /// 校验可选的 <c>ParameterizedFilterSql</c> 过滤条件，严禁包含分号多语句、SQL 注释截断符及任何 DDL/DML 关键字。
+    /// 校验表结构对比或应用请求的枚举、表名及列映射合法性。
+    /// </summary>
+    /// <param name="request">表结构计划或应用请求。</param>
+    /// <returns>校验失败描述；合法时返回 <see langword="null"/>。</returns>
+    public static string? ValidateSchemaPlanRequest(SchemaPlanRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (request.SourceDataSourceId == Guid.Empty || request.TargetDataSourceId == Guid.Empty)
+        {
+            return "Both SourceDataSourceId and TargetDataSourceId must be specified.";
+        }
+
+        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        {
+            return "SourceTable and TargetTable are required.";
+        }
+
+        string? enumError = ValidateSyncTaskEnums(
+            request.SyncMode,
+            request.SchemaSyncPolicy,
+            request.OracleEmptyStringPolicy,
+            request.HighPrecisionNumericPolicy);
+        if (enumError is not null)
+        {
+            return enumError;
+        }
+
+        string? logicalKeyError = ValidateLogicalKeyColumns(request.LogicalKeyColumns, request.SourceTable);
+        if (logicalKeyError is not null)
+        {
+            return logicalKeyError;
+        }
+
+        return ValidateColumnMappings(request.ColumnMappings, request.SourceTable);
+    }
+
+    /// <summary>
+    /// 校验可选的 <c>ParameterizedFilterSql</c> 过滤条件，委托给与运行期共享的 <see cref="FilterSqlGuard"/>。
     /// </summary>
     /// <param name="filterSql">用户配置的过滤 SQL 片段。</param>
     /// <returns>违规原因描述；安全时返回 <see langword="null"/>。</returns>
-    public static string? ValidateFilterSql(string? filterSql)
+    public static string? ValidateFilterSql(string? filterSql) =>
+        FilterSqlGuard.Validate(filterSql);
+
+    private static string? ValidateDriverOptionsDto(DriverProfileOptionsDto options)
     {
-        if (string.IsNullOrWhiteSpace(filterSql))
+        if (options.CommandTimeoutSeconds.HasValue && options.CommandTimeoutSeconds.Value is <= 0 or > 86400)
         {
-            return null;
+            return "CommandTimeoutSeconds must be between 1 and 86400.";
         }
 
-        if (filterSql.Contains(';', StringComparison.Ordinal) ||
-            filterSql.Contains("--", StringComparison.Ordinal) ||
-            filterSql.Contains("/*", StringComparison.Ordinal) ||
-            filterSql.Contains("*/", StringComparison.Ordinal) ||
-            filterSql.Contains('\0', StringComparison.Ordinal))
+        if (options.ConnectTimeoutSeconds is <= 0 or > 3600)
         {
-            return "ParameterizedFilterSql must not contain semicolons, SQL comment sequences (-- or /* */), or null characters.";
+            return "ConnectTimeoutSeconds must be between 1 and 3600.";
         }
 
-        if (ForbiddenFilterSqlKeywordsRegex().IsMatch(filterSql))
+        if (options.BatchSizeOverride.HasValue && options.BatchSizeOverride.Value is <= 0 or > 1_000_000)
         {
-            return "ParameterizedFilterSql must be a pure read-only predicate and cannot contain DDL/DML/EXEC keywords.";
+            return "BatchSizeOverride must be between 1 and 1000000.";
+        }
+
+        if (options.ExtraSafeParameters is not null)
+        {
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in options.ExtraSafeParameters)
+            {
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    return "ExtraSafeParameters must not contain blank keys.";
+                }
+
+                if (key.Length > ConnectionStringGuard.MaxExtraParameterKeyLength)
+                {
+                    return $"ExtraSafeParameters key length ({key.Length}) exceeds the maximum allowed limit of {ConnectionStringGuard.MaxExtraParameterKeyLength} characters.";
+                }
+
+                if (!seenKeys.Add(key.Trim()))
+                {
+                    return $"ExtraSafeParameters contains case-insensitive duplicate key '{key}'.";
+                }
+
+                if (value is null)
+                {
+                    return $"ExtraSafeParameters value for '{key}' must not be null.";
+                }
+            }
+        }
+
+        if (options.Doris is not null)
+        {
+            DorisDriverOptionsDto doris = options.Doris;
+            if (doris.FeHttpPort is <= 0 or > 65535)
+            {
+                return "Doris FeHttpPort must be between 1 and 65535.";
+            }
+
+            if (doris.BeHttpPort is <= 0 or > 65535)
+            {
+                return "Doris BeHttpPort must be between 1 and 65535.";
+            }
+
+            if (doris.StreamLoadTimeoutSeconds is <= 0 or > 86400)
+            {
+                return "Doris StreamLoadTimeoutSeconds must be between 1 and 86400.";
+            }
+
+            if (double.IsNaN(doris.MaxFilterRatio) || double.IsInfinity(doris.MaxFilterRatio) ||
+                doris.MaxFilterRatio is < 0.0 or > 1.0)
+            {
+                return "Doris MaxFilterRatio must be between 0.0 and 1.0.";
+            }
+
+            if (doris.ProbeConnectTimeoutMilliseconds is < 100 or > 60000)
+            {
+                return "Doris ProbeConnectTimeoutMilliseconds must be between 100 and 60000.";
+            }
+
+            if (doris.BeHostMap is not null)
+            {
+                var seenHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (beKey, beTarget) in doris.BeHostMap)
+                {
+                    if (string.IsNullOrWhiteSpace(beKey) || string.IsNullOrWhiteSpace(beTarget))
+                    {
+                        return "Doris BeHostMap must not contain blank keys or values.";
+                    }
+
+                    if (!seenHosts.Add(beKey.Trim()))
+                    {
+                        return $"Doris BeHostMap contains case-insensitive duplicate key '{beKey}'.";
+                    }
+
+                    try
+                    {
+                        string resolvedKey = ReplacePlaceholdersForStaticCheck(beKey) ?? string.Empty;
+                        string resolvedTarget = ReplacePlaceholdersForStaticCheck(beTarget) ?? string.Empty;
+                        if (ContainsUnsafeHostMapCharacters(resolvedKey) || ContainsUnsafeHostMapCharacters(resolvedTarget))
+                        {
+                            return $"Doris BeHostMap entry '{beKey}' -> '{beTarget}' contains disallowed whitespace, semicolon, or control characters.";
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        return ex.Message;
+                    }
+                }
+            }
         }
 
         return null;
@@ -223,6 +451,16 @@ public static partial class ApiInputValidator
             return "Both SourceTable and TargetTable must not be empty.";
         }
 
+        string? enumError = ValidateSyncTaskEnums(
+            task.SyncMode,
+            task.SchemaSyncPolicy,
+            task.OracleEmptyStringPolicy,
+            task.HighPrecisionNumericPolicy);
+        if (enumError is not null)
+        {
+            return enumError;
+        }
+
         if (task.BatchSize <= 0)
         {
             return $"BatchSize must be positive for table '{task.SourceTable}'.";
@@ -238,8 +476,120 @@ public static partial class ApiInputValidator
             return $"Table '{task.SourceTable}' uses IncrementalAppend mode and must specify a WatermarkColumn.";
         }
 
+        string? logicalKeyError = ValidateLogicalKeyColumns(task.LogicalKeyColumns, task.SourceTable);
+        if (logicalKeyError is not null)
+        {
+            return logicalKeyError;
+        }
+
+        string? mappingError = ValidateColumnMappings(task.ColumnMappings, task.SourceTable);
+        if (mappingError is not null)
+        {
+            return mappingError;
+        }
+
         return ValidateFilterSql(task.ParameterizedFilterSql);
     }
+
+    private static string? ValidateSyncTaskEnums(
+        SyncMode syncMode,
+        SchemaSyncPolicy schemaSyncPolicy,
+        OracleEmptyStringPolicy oracleEmptyStringPolicy,
+        HighPrecisionNumericPolicy highPrecisionNumericPolicy)
+    {
+        if (!Enum.IsDefined(syncMode))
+        {
+            return $"Invalid SyncMode value '{syncMode}'.";
+        }
+
+        if (!Enum.IsDefined(schemaSyncPolicy))
+        {
+            return $"Invalid SchemaSyncPolicy value '{schemaSyncPolicy}'.";
+        }
+
+        if (!Enum.IsDefined(oracleEmptyStringPolicy))
+        {
+            return $"Invalid OracleEmptyStringPolicy value '{oracleEmptyStringPolicy}'.";
+        }
+
+        if (!Enum.IsDefined(highPrecisionNumericPolicy))
+        {
+            return $"Invalid HighPrecisionNumericPolicy value '{highPrecisionNumericPolicy}'.";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateLogicalKeyColumns(IReadOnlyList<string>? logicalKeyColumns, string sourceTable)
+    {
+        if (logicalKeyColumns is null)
+        {
+            return null;
+        }
+
+        foreach (string? col in logicalKeyColumns)
+        {
+            if (string.IsNullOrWhiteSpace(col))
+            {
+                return $"LogicalKeyColumns for table '{sourceTable}' must not contain null or blank column names.";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateColumnMappings(IReadOnlyList<ColumnMapping>? mappings, string sourceTable)
+    {
+        if (mappings is null || mappings.Count == 0)
+        {
+            return null;
+        }
+
+        int includedCount = 0;
+        var targetColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ColumnMapping? mapping in mappings)
+        {
+            if (mapping is null)
+            {
+                return $"ColumnMappings for table '{sourceTable}' must not contain null entries.";
+            }
+
+            if (string.IsNullOrWhiteSpace(mapping.SourceColumn))
+            {
+                return $"ColumnMappings for table '{sourceTable}' contains an entry with empty SourceColumn.";
+            }
+
+            if (mapping.TargetTypeOverride.HasValue && !Enum.IsDefined(mapping.TargetTypeOverride.Value))
+            {
+                return $"Invalid TargetTypeOverride value '{mapping.TargetTypeOverride.Value}' on column '{mapping.SourceColumn}'.";
+            }
+
+            if (mapping.IsIncluded)
+            {
+                includedCount++;
+                if (string.IsNullOrWhiteSpace(mapping.TargetColumn))
+                {
+                    return $"Included column mapping '{mapping.SourceColumn}' for table '{sourceTable}' must specify a non-empty TargetColumn.";
+                }
+
+                if (!targetColumns.Add(mapping.TargetColumn.Trim()))
+                {
+                    return $"Duplicate TargetColumn '{mapping.TargetColumn.Trim()}' in ColumnMappings for table '{sourceTable}'.";
+                }
+            }
+        }
+
+        if (includedCount == 0)
+        {
+            return $"ColumnMappings for table '{sourceTable}' must include at least one column.";
+        }
+
+        return null;
+    }
+
+    private static bool ContainsUnsafeHostMapCharacters(string value) =>
+        value.Any(c => char.IsWhiteSpace(c) || c is ';' or '\0' or '\r' or '\n');
 
     private static string? ReplacePlaceholdersForStaticCheck(string? input)
     {

@@ -105,7 +105,20 @@ public sealed class SyncSchedulerHostedService : BackgroundService
         {
             await foreach (Guid runId in _orchestrator.RunQueueReader.ReadAllAsync(stoppingToken))
             {
-                await _orchestrator.ProcessQueuedRunAsync(runId, stoppingToken);
+                try
+                {
+                    await _orchestrator.ProcessQueuedRunAsync(runId, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    // 单任务异常隔离原因：BackgroundService 未捕获异常默认按 StopHost 策略关闭整个 API 进程，
+                    // 因此必须在工作协程循环内捕获并记录单次运行的意外异常，保障宿主与其他作业持续可用。
+                    _logger.LogError(ex, "Unhandled exception while processing queued SyncRun {RunId}; worker loop will continue.", runId);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

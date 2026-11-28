@@ -60,12 +60,23 @@ public class UpsertDataSourceRequest
 }
 
 /// <summary>
+/// 保存前临时测试数据源连接可用性的请求载荷（支持编辑态在寻址/认证参数未变更时复用既有加密凭据）。
+/// </summary>
+public sealed class TestAdHocDataSourceRequest : UpsertDataSourceRequest
+{
+    /// <summary>
+    /// 编辑已有数据源时传入的数据源 ID：当 <see cref="UpsertDataSourceRequest.Password"/> 留空且未修改引擎、主机、端口、用户名、环境或降级 SSL 时，允许复用库中已加密密码。
+    /// </summary>
+    public Guid? ExistingDataSourceId { get; init; }
+}
+
+/// <summary>
 /// 探查数据库服务器上可见数据库名清单的请求（支持未落盘配置与编辑态复用既有加密密码）。
 /// </summary>
 public sealed class DiscoverDatabasesRequest : UpsertDataSourceRequest
 {
     /// <summary>
-    /// 编辑已有数据源时传入的数据源 ID：当 <see cref="UpsertDataSourceRequest.Password"/> 留空时自动复用库中已加密密码。
+    /// 编辑已有数据源时传入的数据源 ID：当 <see cref="UpsertDataSourceRequest.Password"/> 留空且未修改引擎、主机、端口、用户名、环境或降级 SSL 时，允许复用库中已加密密码。
     /// </summary>
     public Guid? ExistingDataSourceId { get; init; }
 }
