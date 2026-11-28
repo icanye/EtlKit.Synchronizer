@@ -54,7 +54,7 @@ web/
     ├── constants/
     │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、安全参数白名单与黑名单
-    │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、Oracle/高精度策略与过滤 SQL 预检
+    │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、浏览器默认时区构造、Oracle/高精度策略与过滤 SQL 预检
     ├── utils/
     │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
     ├── composables/
@@ -115,7 +115,8 @@ web/
         │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志查看与导出抽屉
         └── users/
             ├── TransferAssetsModal.vue      # 460px 离职资产一键过户弹窗（/api/users/{id}/transfer-assets）
-            └── UserGrantsModal.vue          # 520px 用户侧批量授权作业弹窗（/api/users/{id}/grants/sync）
+            ├── UserGrantsModal.vue          # 960px 宽屏多维组合筛选 + NDataTable 批量授权作业弹窗（/api/users/{id}/grants/sync）
+            └── userGrantsHelpers.ts         # 授权弹窗源/目标数据源三级分组与归属/负责人/环境筛选助手
 ```
 
 ---
@@ -135,7 +136,7 @@ web/
    - 全站按钮统一消费后端 DTO 下发的 `effectiveAccess`（`Admin` / `Owner` / `Operate` / `ReadOnly`）与 `constants/auth.ts` 助手（`canEditResource` / `canOperateResource` / `canShareResource`），严禁硬猜角色；
    - `EnvironmentsView` 仅 `Admin` 可写，`Operator` 只读查看并引用 `${VAR}`；`DataSourcesView` 提供 `全部 | 我的 | 公共` 筛选胶囊、公共数据源标签与归属人展示，仅 `Admin` 可在抽屉配置 `shareScope` 与 MySQL `trustedForLocalInfile`；`TaskConfigDrawer` 源库按公共/我的分组、目标库自动过滤 `SharedReadOnly`；
    - `JobsListView` 与 `JobEditorView` 提供 `全部 | 我创建的 | 共享给我` 胶囊、共享标签（`共享·只读`/`共享·运维`）、`JobShareModal.vue`（作业侧选人共享 + `Admin` 负责人过户），只读态直接渲染 `SyncTableTaskResponse` 内联数据源快照并隐藏 `DDL 预览`；
-   - `/users`（`meta.requiresAdmin: true`）为非 `Admin` 行新增 `授权作业`（`UserGrantsModal.vue`），为 `Admin`/`Operator` 行新增 `过户资产`（`TransferAssetsModal.vue`），与删除 `409` 提示组成离职交接闭环。
+   - `/users`（`meta.requiresAdmin: true`）支持角色与状态（`全部状态`/`已启用`/`已停用`/`已锁定`）筛选，状态列提供行内 `NSwitch` 启停开关（停用走 `NPopconfirm` 二次确认调用 `POST /api/users/{id}/status`，启用直接生效，自身账号禁用并 Tooltip 提示）及锁定账号 `已锁定` 标签 + 一键 `解锁` 按钮（`POST /api/users/{id}/unlock`）；非 `Admin` 行配备 `960px` 宽屏 `UserGrantsModal.vue`（6 维组合筛选 + 按自有/公共/他人分组源/目标库下拉 + 批量操作条 + 固定表头 `NDataTable` 展示 `EngineBadge` 数据流向），`Admin`/`Operator` 行配备 `TransferAssetsModal.vue`，与删除 `409` 提示组成离职交接闭环。
 
 ### Step 2: 环境与数据源配置体验 (`EnvironmentsView` & `DataSourcesView`)
 1. **`${VAR}` 变量联动提示**：在数据源的 `host`、`databaseName`、`defaultSchema`、`username` 及 `KeyValueTable` 安全扩展参数/映射值中统一复用 `VarInsertInput.vue`，提供当前 `EnvironmentProfile.variables` 快捷插入，严禁提供原始连接字符串输入框。
@@ -160,8 +161,8 @@ web/
 ### Step 3: 表结构预览与同步作业编排 (`JobsListView` & `JobEditorView`)
 1. **级联元数据加载、竞态防护与水位线防回退保真**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`。切换源数据源或源表时必须清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步清空 `sourceSchema`），并为源/目标表列表与 Schema 探查维护独立递增序号防止慢响应覆盖；目标 Schema 同样配备刷新按钮，确认保存任务时校验至少保留 1 个有效映射列且已纳入列的目标列名非空。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。
 2. **无主键源表防呆护栏**：当探查发现 `!sourceSchema.hasPrimaryKey` 且未配置 `logicalKeyColumns` 时，前端自动锁定 `syncMode = FullOverwrite`，禁用 `IncrementalUpsert` **与** `IncrementalAppend`（对齐后端 `SyncTableTask.ValidateAgainstSourceSchema`）；当选择 `IncrementalAppend` 时标记 `watermarkColumn` 必填。
-3. **路由切换重置、保存并触发与 404 兜底 (`JobEditorView.vue` & `JobsListView.vue`)**：
-   - `JobEditorView` 必须 `watch(jobId, ..., { immediate: true })`（配合递增 `loadSeq`）在切换作业或返回 `/jobs/new` 前完整重置表单/任务/阶段状态；
+3. **路由切换重置、浏览器默认时区、保存并触发与 404 兜底 (`JobEditorView.vue` & `JobsListView.vue` & `syncPolicies.ts`)**：
+   - `JobEditorView` 必须 `watch(jobId, ..., { immediate: true })`（配合递增 `loadSeq`）在切换作业或返回 `/jobs/new` 前完整重置表单/任务/阶段状态；初始 `form.timeZoneId` 与 `resetEditorState()` 统一调用 `getClientDefaultTimeZone()` 读取 Web Client 浏览器 IANA 时区（失败回退 `'UTC'`），时区下拉绑定 `computed(() => buildTimeZoneOptions(form.timeZoneId))` 并开启 `filterable`（自动置顶标注「当前浏览器时区」并动态补入编辑态非常用已保存时区，忠实回显服务端 `detail.timeZoneId`）；
    - 新建态“保存并触发”在 `POST /api/jobs` 成功并水合后、调用 `trigger` 前立即 `router.replace('/jobs/:id/edit')`，若触发失败明确提示“作业已保存，但触发失败”，防止再次保存触发 `409` 重名冲突；
    - 编辑态加载 `404`/异常时记录 `loadError`，展示 `<NEmpty>` 兜底与重试/返回按钮并禁用顶部保存与触发按钮；
    - `JobsListView` 的环境覆盖触发浮层使用受控 `openTriggerPopoverId`，点击任意触发项后立即关闭。

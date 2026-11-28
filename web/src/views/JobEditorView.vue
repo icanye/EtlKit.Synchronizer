@@ -13,7 +13,13 @@ import {
   canOperateResource,
   canShareResource,
 } from '@/constants/auth';
-import { CRON_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES, TIMEZONE_OPTIONS } from '@/constants/syncPolicies';
+import {
+  CRON_PRESETS,
+  DEFAULT_BATCH_SIZE,
+  DEFAULT_MAX_BATCH_BYTES,
+  buildTimeZoneOptions,
+  getClientDefaultTimeZone,
+} from '@/constants/syncPolicies';
 import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import { useEnvironmentStore } from '@/stores/environments';
@@ -40,7 +46,6 @@ const dsStore = useDataSourceStore();
 const healthStore = useHealthStore();
 const uiStore = useUiStore();
 
-const timezoneOptions = [...TIMEZONE_OPTIONS];
 const jobId = computed(() => (typeof route.params.id === 'string' ? route.params.id : null));
 const isEditMode = computed(() => Boolean(jobId.value));
 const jobDetail = ref<SyncJobDetailResponse | null>(null);
@@ -86,8 +91,11 @@ let skipNextLoadForJobId: string | null = null;
 
 const form = reactive({
   name: '', description: '' as string | null, environmentKey: '', cronExpression: '' as string | null,
-  timeZoneId: 'UTC', maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
+  timeZoneId: getClientDefaultTimeZone(), maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
 });
+
+/** 动态调度时区下拉：自动置顶并标注当前浏览器时区，编辑态兼容非常用 IANA 时区回显 */
+const timezoneOptions = computed(() => buildTimeZoneOptions(form.timeZoneId));
 
 let keySeq = 0;
 const nextClientKey = () => `task-${Date.now()}-${++keySeq}`;
@@ -151,7 +159,7 @@ function resetEditorState() {
   jobDetail.value = null;
   Object.assign(form, {
     name: '', description: null, environmentKey: '', cronExpression: null,
-    timeZoneId: 'UTC', maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
+    timeZoneId: getClientDefaultTimeZone(), maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
   });
   tasks.value = [];
   extraStages.value = [1];
@@ -366,7 +374,7 @@ function buildPayload(): UpsertSyncJobRequest | null {
   if (tasks.value.length === 0) { message.warning('请至少添加一个表同步任务'); return null; }
   return {
     name: form.name.trim(), description: form.description?.trim() || null, environmentKey: form.environmentKey,
-    cronExpression: form.cronExpression?.trim() || null, timeZoneId: form.timeZoneId || 'UTC',
+    cronExpression: form.cronExpression?.trim() || null, timeZoneId: form.timeZoneId?.trim() || getClientDefaultTimeZone(),
     isEnabled: form.isEnabled, maxParallelTables: Math.max(1, form.maxParallelTables),
     maxRetryAttempts: Math.min(10, Math.max(0, form.maxRetryAttempts)), continueOnStageFailure: form.continueOnStageFailure,
     // 严禁丢失既有任务 id，且提交时必须置 lastWatermarkValue=null：

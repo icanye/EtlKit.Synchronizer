@@ -168,6 +168,63 @@ export const TIMEZONE_OPTIONS: ReadonlyArray<{ label: string; value: string }> =
 ];
 
 /**
+ * 获取当前 Web Client 浏览器默认 IANA 时区（如 Asia/Shanghai）：
+ * 若浏览器运行时环境不支持 Intl 时区解析或返回空串，安全回退为 'UTC'。
+ */
+export function getClientDefaultTimeZone(): string {
+  try {
+    const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof resolved === 'string' && resolved.trim().length > 0) {
+      return resolved.trim();
+    }
+  } catch {
+    // 某些受限运行时可能无法访问 Intl 时区数据库，回退 UTC。
+  }
+  return 'UTC';
+}
+
+/**
+ * 基于常用时区列表构造动态调度时区下拉选项：
+ * 1. 自动识别浏览器当前时区并标注「当前浏览器时区」置顶展示（若不在预设清单中则动态补入）；
+ * 2. 若编辑态已有已保存时区不在清单内，同样动态补入以保证完整回显不丢失。
+ */
+export function buildTimeZoneOptions(
+  currentTimeZone?: string | null,
+): Array<{ label: string; value: string }> {
+  const clientTz = getClientDefaultTimeZone();
+  const seen = new Set<string>();
+  const result: Array<{ label: string; value: string }> = [];
+
+  // 1. 置顶当前浏览器时区
+  const clientPreset = TIMEZONE_OPTIONS.find((item) => item.value === clientTz);
+  result.push({
+    label: clientPreset ? `${clientPreset.label} · 当前浏览器时区` : `${clientTz} (当前浏览器时区)`,
+    value: clientTz,
+  });
+  seen.add(clientTz);
+
+  // 2. 若编辑态已保存时区既非浏览器时区也不在预设清单，紧随补入确保回显可见
+  const savedTz = currentTimeZone?.trim();
+  if (savedTz && !seen.has(savedTz) && !TIMEZONE_OPTIONS.some((item) => item.value === savedTz)) {
+    result.push({
+      label: `${savedTz} (已保存时区)`,
+      value: savedTz,
+    });
+    seen.add(savedTz);
+  }
+
+  // 3. 追加剩余预设时区
+  for (const item of TIMEZONE_OPTIONS) {
+    if (!seen.has(item.value)) {
+      result.push({ label: item.label, value: item.value });
+      seen.add(item.value);
+    }
+  }
+
+  return result;
+}
+
+/**
  * 过滤条件 SQL 危险关键字黑名单（AGENTS.md §3.4）：
  * 与后端 FilterSql 守卫一致，拦截多语句分号、注释截断及任意 DDL/DML 关键字。
  */

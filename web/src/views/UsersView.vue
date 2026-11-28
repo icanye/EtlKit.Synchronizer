@@ -7,6 +7,7 @@ import {
   NEmpty,
   NInput,
   NModal,
+  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -16,7 +17,7 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui';
-import { ArrowRightLeft, KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { ArrowRightLeft, KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, Unlock } from 'lucide-vue-next';
 import { ApiProblemError, apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { AuthUserResponse, UserRole } from '@/api/types';
 import { formatDateTime } from '@/composables/useFormatters';
@@ -27,20 +28,34 @@ import TransferAssetsModal from '@/components/users/TransferAssetsModal.vue';
 
 /**
  * 系统用户与三角色权限管理页（/users，仅 Admin 可访问）：
- * 对接 /api/users 全量 5 个 GET/POST 端点，支持用户检索、新建、角色/启用状态编辑、
- * 强制改密重置密码与安全删除（前端同步禁用对当前登录自身账号的删除、禁用与降级操作）。
+ * 对接 /api/users 全量 GET/POST 端点，支持用户按角色/状态检索、行内启停开关（停用二次确认）、
+ * 登录锁定即时解锁、新建/编辑、强制改密重置密码、作业授权与离职资产过户（禁对当前登录自身账号执行禁用/降级/删除）。
  */
 const message = useMessage();
 const dialog = useDialog();
 const authStore = useAuthStore();
 
+type UserStatusFilter = 'ALL' | 'ENABLED' | 'DISABLED' | 'LOCKED';
+
 const users = ref<AuthUserResponse[]>([]);
 const loading = ref(false);
 const keyword = ref('');
 const roleFilter = ref<'ALL' | UserRole>('ALL');
+const statusFilter = ref<UserStatusFilter>('ALL');
+
+/** 行内启停与解锁的逐行加载态及停用 Popconfirm 受控锚点 */
+const statusLoadingIds = ref<Record<string, boolean>>({});
+const unlockLoadingIds = ref<Record<string, boolean>>({});
+const disablePopconfirmUserId = ref<string | null>(null);
 
 const roleOptions = [...USER_ROLE_OPTIONS];
 const roleFilterOptions = [{ label: '全部角色', value: 'ALL' }, ...USER_ROLE_OPTIONS];
+const statusFilterOptions: Array<{ label: string; value: UserStatusFilter }> = [
+  { label: '全部状态', value: 'ALL' },
+  { label: '已启用', value: 'ENABLED' },
+  { label: '已停用', value: 'DISABLED' },
+  { label: '已锁定', value: 'LOCKED' },
+];
 
 // 新建用户弹窗状态
 const createShow = ref(false);
@@ -126,6 +141,9 @@ const filteredUsers = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
   return users.value.filter((u) => {
     if (roleFilter.value !== 'ALL' && u.role !== roleFilter.value) return false;
+    if (statusFilter.value === 'ENABLED' && u.isEnabled === false) return false;
+    if (statusFilter.value === 'DISABLED' && u.isEnabled !== false) return false;
+    if (statusFilter.value === 'LOCKED' && u.isLockedOut !== true) return false;
     if (!kw) return true;
     return (
       (u.username ?? '').toLowerCase().includes(kw) ||
@@ -133,6 +151,69 @@ const filteredUsers = computed(() => {
     );
   });
 });
+
+/** 原地合并单行更新后的用户状态，避免行内启停/解锁触发整表重载闪烁 */
+function patchUserRow(updated: AuthUserResponse) {
+  if (!updated.id) return;
+  const idx = users.value.findIndex((u) => u.id === updated.id);
+  if (idx >= 0) {
+    users.value[idx] = updated;
+  }
+  if (isSelf(updated) && authStore.user) {
+    authStore.user = updated;
+  }
+}
+
+/** 行内调用 POST /api/users/{id}/status 切换账号启用/停用状态 */
+async function submitUserStatus(row: AuthUserResponse, isEnabled: boolean) {
+  const userId = row.id;
+  if (!userId || isSelf(row)) return;
+  disablePopconfirmUserId.value = null;
+  statusLoadingIds.value = { ...statusLoadingIds.value, [userId]: true };
+  try {
+    const updated = unwrapApiResponse(
+      await apiClient.POST('/api/users/{id}/status', {
+        params: { path: { id: userId } },
+        body: { isEnabled },
+      }),
+    );
+    patchUserRow(updated);
+    const label = row.username || row.displayName || '';
+    message.success(
+      isEnabled
+        ? `已启用账号「${label}」`
+        : `已停用账号「${label}」，其活跃会话已强制下线`,
+    );
+  } catch (err) {
+    message.error(extractErrorMessage(err, isEnabled ? '启用账号失败' : '停用账号失败'));
+  } finally {
+    const next = { ...statusLoadingIds.value };
+    delete next[userId];
+    statusLoadingIds.value = next;
+  }
+}
+
+/** 行内调用 POST /api/users/{id}/unlock 立即解除登录频控锁定 */
+async function handleUnlockUser(row: AuthUserResponse) {
+  const userId = row.id;
+  if (!userId) return;
+  unlockLoadingIds.value = { ...unlockLoadingIds.value, [userId]: true };
+  try {
+    const updated = unwrapApiResponse(
+      await apiClient.POST('/api/users/{id}/unlock', {
+        params: { path: { id: userId } },
+      }),
+    );
+    patchUserRow(updated);
+    message.success(`已解锁账号「${row.username || row.displayName || ''}」`);
+  } catch (err) {
+    message.error(extractErrorMessage(err, '解锁账号失败'));
+  } finally {
+    const next = { ...unlockLoadingIds.value };
+    delete next[userId];
+    unlockLoadingIds.value = next;
+  }
+}
 
 async function loadUsers() {
   loading.value = true;
@@ -350,18 +431,106 @@ const columns = computed<DataTableColumns<AuthUserResponse>>(() => [
   {
     title: '状态',
     key: 'isEnabled',
-    width: 148,
-    render: (row) =>
-      h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
-        h(
-          NTag,
-          { size: 'small', type: row.isEnabled !== false ? 'success' : 'error', bordered: false },
-          () => (row.isEnabled !== false ? '已启用' : '已禁用'),
-        ),
+    width: 248,
+    render: (row) => {
+      const self = isSelf(row);
+      const userId = row.id ?? '';
+      const enabled = row.isEnabled !== false;
+      const statusBusy = Boolean(userId && statusLoadingIds.value[userId]);
+      const unlockBusy = Boolean(userId && unlockLoadingIds.value[userId]);
+
+      const switchNode = h(
+        NSwitch,
+        {
+          size: 'small',
+          value: enabled,
+          loading: statusBusy,
+          disabled: self,
+          onUpdateValue: (nextVal: boolean) => {
+            if (!userId || self || statusBusy) return;
+            if (!nextVal) {
+              // 停用操作需经 NPopconfirm 二次确认，避免误点踢出在线运维成员。
+              disablePopconfirmUserId.value = userId;
+            } else {
+              void submitUserStatus(row, true);
+            }
+          },
+        },
+        {
+          checked: () => '启用',
+          unchecked: () => '停用',
+        },
+      );
+
+      // 自身账号附带禁用提示 Tooltip；可停用的已启用账号包裹受控 NPopconfirm
+      const statusControl = self
+        ? h(
+            NTooltip,
+            { placement: 'top' },
+            {
+              trigger: () => switchNode,
+              default: () => '禁止停用当前登录账号',
+            },
+          )
+        : enabled
+          ? h(
+              NPopconfirm,
+              {
+                show: disablePopconfirmUserId.value === userId,
+                positiveText: '确认停用',
+                negativeText: '取消',
+                positiveButtonProps: { type: 'error', size: 'tiny' },
+                negativeButtonProps: { size: 'tiny' },
+                onPositiveClick: () => submitUserStatus(row, false),
+                onNegativeClick: () => {
+                  if (disablePopconfirmUserId.value === userId) disablePopconfirmUserId.value = null;
+                },
+                onClickoutside: () => {
+                  if (disablePopconfirmUserId.value === userId) disablePopconfirmUserId.value = null;
+                },
+              },
+              {
+                trigger: () => switchNode,
+                default: () => '停用后将立即强制该账号下线并禁止登录（不影响其名下定时作业），确认停用吗？',
+              },
+            )
+          : switchNode;
+
+      const lockoutTooltip = row.lockoutEndUtc
+        ? `锁定至 ${formatDateTime(row.lockoutEndUtc)}（连续登录失败触发）`
+        : '账号因连续登录失败被临时锁定';
+
+      return h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
+        statusControl,
+        row.isLockedOut === true
+          ? h(
+              NTooltip,
+              { placement: 'top' },
+              {
+                trigger: () =>
+                  h(NTag, { size: 'tiny', type: 'error', bordered: false }, () => '已锁定'),
+                default: () => lockoutTooltip,
+              },
+            )
+          : null,
+        row.isLockedOut === true
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                secondary: true,
+                type: 'warning',
+                loading: unlockBusy,
+                onClick: () => void handleUnlockUser(row),
+              },
+              { icon: () => h(Unlock, { size: 12 }), default: () => '解锁' },
+            )
+          : null,
         row.mustChangePassword
           ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => '待改密')
           : null,
-      ]),
+      ]);
+    },
   },
   {
     title: '上次登录时间',
@@ -457,6 +626,12 @@ onMounted(() => void loadUsers());
           :options="roleFilterOptions"
           style="width: 150px"
         />
+        <NSelect
+          v-model:value="statusFilter"
+          size="small"
+          :options="statusFilterOptions"
+          style="width: 132px"
+        />
         <NButton size="small" secondary :loading="loading" @click="loadUsers">
           <template #icon><RefreshCw :size="14" /></template>
           刷新
@@ -478,7 +653,7 @@ onMounted(() => void loadUsers());
         :loading="loading"
         :row-key="(row: AuthUserResponse) => row.id ?? row.username ?? ''"
         :bordered="false"
-        :scroll-x="1240"
+        :scroll-x="1340"
         size="small"
       >
         <template #empty>

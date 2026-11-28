@@ -37,6 +37,8 @@ export type CreateUserRequest =
   paths['/api/users']['post']['requestBody']['content']['application/json'];
 export type UpdateUserRequest =
   paths['/api/users/{id}/update']['post']['requestBody']['content']['application/json'];
+export type SetUserStatusRequest =
+  paths['/api/users/{id}/status']['post']['requestBody']['content']['application/json'];
 export type ResetUserPasswordRequest =
   paths['/api/users/{id}/reset-password']['post']['requestBody']['content']['application/json'];
 export type SyncUserGrantsRequest =
@@ -76,6 +78,7 @@ export type SchemaPlanResponse = Schemas['SchemaPlanResponse'];
 
 /* ===================== 同步作业与表任务 DTO ===================== */
 export type SyncJobSummaryResponse = Schemas['SyncJobSummaryResponse'];
+export type JobDataSourceRefResponse = NonNullable<SyncJobSummaryResponse['sourceDataSources']>[number];
 export type SyncJobDetailResponse = Schemas['SyncJobDetailResponse'];
 /** 从 SyncJobDetailResponse.tasks 派生单表任务响应类型，兼容后端 DTO 命名演进并包含源/目标只读快照字段 */
 export type SyncTableTaskResponse = NonNullable<SyncJobDetailResponse['tasks']>[number];
