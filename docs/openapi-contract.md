@@ -20,7 +20,7 @@
   - `401 Unauthorized`：缺失或格式错误的 `Authorization: Bearer <token>` 请求头、会话无效/已过期/已被吊销、账号被禁用或登录凭据错误（附 `WWW-Authenticate: Bearer realm="EtlKit.Synchronizer"`）；
   - `403 Forbidden`：已认证但角色权限不足（如 `Viewer` 尝试写操作或 `Operator` 访问 `/api/users*`），或被禁用账号尝试登录；
   - `404 Not Found`：指定环境、数据源、作业、运行记录或用户不存在；
-  - `409 Conflict`：名称/Key/用户名（大小写不敏感）唯一键或数据库约束冲突（含并发 `DbUpdateException`）、重复调用首次初始化 `/api/auth/setup`、尝试删除自己或禁用/降级/删除最后一个启用管理员、修改已被任务引用的数据源 `engine`、修改存在活跃运行（`Queued`/`Running`）的同步作业、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
+  - `409 Conflict`：名称/Key/用户名（大小写不敏感）唯一键或数据库约束冲突（含并发 `DbUpdateException`）、重复调用首次初始化 `/api/auth/setup`、尝试停用/降级/删除当前登录管理员自己或禁用/降级/删除最后一个启用管理员、修改已被任务引用的数据源 `engine`、修改存在活跃运行（`Queued`/`Running`）的同步作业、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
   - `422 Unprocessable Entity`：DataProtection 密钥环缺失或变更导致已保存数据源凭据无法解密（返回恢复 `App_Data/keys` 或重设密码的可诊断指引）；
   - `429 Too Many Requests`：同一账号连续登录失败 5 次触发 15 分钟防爆破锁定（附 `Retry-After` 响应头与中文提示）；
   - `502 Bad Gateway` / `504 Gateway Timeout`：目标/源数据库连接测试失败或 DDL 执行异常（在 `detail` 中返回已脱敏的数据库错误与诊断信息）。
@@ -195,7 +195,7 @@
 
 ### 3.4 同步作业、共享授权与多表编排 (`/api/jobs`)
 
-> `SyncJobSummaryResponse` / `SyncJobDetailResponse` 新增 `ownerUserId`、`ownerUsername`、`ownerDisplayName`、`effectiveAccess`；`SyncJobDetailResponse.tasks` 升级为 `SyncTableTaskResponse[]`，内联只读快照 `sourceDataSourceName`、`sourceEngine`、`targetDataSourceName`、`targetEngine`，确保 `Viewer` 无需调 `/api/datasources` 即可完整展示作业详情。
+> `SyncJobSummaryResponse` / `SyncJobDetailResponse` 包含 `ownerUserId`、`ownerUsername`、`ownerDisplayName`、`effectiveAccess`，以及按作业去重排序的轻量源/目标数据源引用列表 `sourceDataSources` 与 `targetDataSources`（`JobDataSourceRefResponse[]`，仅含非敏感元数据 `id`、`name`、`engine`、`ownerUserId`、`shareScope`，绝不含 `host`/`port`/`username`/`password`，单次批量投影零 N+1，支撑列表页多维数据源筛选）；`SyncJobDetailResponse.tasks` 为 `SyncTableTaskResponse[]`，内联只读快照 `sourceDataSourceName`、`sourceEngine`、`targetDataSourceName`、`targetEngine`，确保 `Viewer` 无需调 `/api/datasources` 即可完整展示作业详情。Cron `timeZoneId` 跨平台兼容 `UTC`/`Etc/UTC`、Windows 时区名与浏览器标准 IANA 时区名（如 `Asia/Shanghai`、`America/New_York`、`Europe/London`、`Asia/Tokyo`）。
 
 | 方法 | 路由 | 权限要求 | 功能说明 |
 | :--- | :--- | :--- | :--- |
@@ -285,13 +285,15 @@
 
 ### 3.7 用户账号、授权分配与资产过户 (`/api/users`)
 
-> 本分组下全部端点均要求 **`RequireAdmin`** 策略（仅 `Admin` 角色可访问；`Operator` / `Viewer` 访问返回 `403 Forbidden` ProblemDetails）。
+> 本分组下全部端点均要求 **`RequireAdmin`** 策略（仅 `Admin` 角色可访问；`Operator` / `Viewer` 访问返回 `403 Forbidden` ProblemDetails）。`AuthUserResponse` 实时计算并返回防爆破锁定态 `isLockedOut`（`bool`）与 `lockoutEndUtc`（锁定有效期内为 UTC 时间，未锁定时省略），绝不包含 `passwordHash` 或失败计数。
 
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/users` | 获取全部系统用户列表（返回 `AuthUserResponse[]`，绝不包含 `passwordHash`） |
+| `GET` | `/api/users` | 获取全部系统用户列表（返回 `AuthUserResponse[]`，含实时 `isLockedOut`/`lockoutEndUtc`，绝不包含 `passwordHash`） |
 | `POST` | `/api/users` | 创建新用户（`CreateUserRequest`），用户名大小写不敏感唯一，返回 `201 AuthUserResponse` |
-| `POST` | `/api/users/{id}/update` | 更新用户展示名、角色与启用状态；禁止禁用或降级最后一个启用 `Admin`（`409`）；禁用时吊销全部会话；将 `Operator` 降级为 `Viewer` 后其旧 `Operate` 授权实时按 `min(Role, Permission)` 封顶为只读 |
+| `POST` | `/api/users/{id}/update` | 更新用户展示名、角色与启用状态；禁止管理员停用或降级自己，亦禁止禁用或降级最后一个启用 `Admin`（均返 `409`）；禁用时立即清除全部会话，重新启用时同步清理旧锁定态；将 `Operator` 降级为 `Viewer` 后其旧 `Operate` 授权实时按 `min(Role, Permission)` 封顶为只读 |
+| `POST` | `/api/users/{id}/status` | 管理员快捷切换目标用户启用/停用状态（`SetUserEnabledRequest { isEnabled }` -> `200 AuthUserResponse`）；禁止自停与停用末管理员（`409`）；停用时立即删除 `AuthSessions` 中该用户全部活跃会话（在线即踢、登录返 `403`）；重新启用时同步清零 `FailedLoginAttempts` 与 `LockoutEndUtc` |
+| `POST` | `/api/users/{id}/unlock` | 管理员一键解除连续登录失败触发的防爆破锁定（清零 `FailedLoginAttempts` 与 `LockoutEndUtc`），返回 `200 AuthUserResponse` |
 | `POST` | `/api/users/{id}/reset-password` | 重置目标用户密码并立即吊销其全部会话，返回 `204 No Content` |
 | `POST` | `/api/users/{id}/delete` | 删除目标用户并级联清理其会话与被授权的 `SyncJobGrants`（若名下仍持有数据源或同步作业返回 `409 Conflict` 提示先执行资产过户；禁止自删或删末管理员） |
 | `GET` | `/api/users/{id}/grants` | 查询指定用户被授予的全部同步作业共享清单 `SyncJobGrantResponse[]` |

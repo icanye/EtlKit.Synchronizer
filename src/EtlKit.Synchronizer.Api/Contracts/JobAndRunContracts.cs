@@ -198,6 +198,37 @@ public sealed class TriggerJobRequest
 }
 
 /// <summary>
+/// 同步作业摘要中关联数据源的轻量只读引用视图（仅含非敏感元数据，供前端多维数据源筛选与引擎标签展示，绝不含连接地址与凭据）。
+/// </summary>
+public sealed class JobDataSourceRefResponse
+{
+    /// <summary>
+    /// 数据源唯一标识 ID。
+    /// </summary>
+    public Guid Id { get; init; }
+
+    /// <summary>
+    /// 数据源展示名称。
+    /// </summary>
+    public string Name { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 数据库引擎类型。
+    /// </summary>
+    public DbEngine Engine { get; init; }
+
+    /// <summary>
+    /// 数据源所有者用户 ID（未归属时为 <see langword="null"/>）。
+    /// </summary>
+    public Guid? OwnerUserId { get; init; }
+
+    /// <summary>
+    /// 数据源共享范围（<c>Private</c> / <c>SharedReadOnly</c> / <c>SharedReadWrite</c>）。
+    /// </summary>
+    public DataSourceShareScope ShareScope { get; init; }
+}
+
+/// <summary>
 /// 同步作业列表摘要响应视图。
 /// </summary>
 public class SyncJobSummaryResponse
@@ -306,6 +337,16 @@ public class SyncJobSummaryResponse
     /// 当前登录用户对该作业实际生效的有效访问级别（<c>ReadOnly</c> / <c>Operate</c> / <c>Owner</c> / <c>Admin</c>）。
     /// </summary>
     public ResourceAccessLevel EffectiveAccess { get; init; }
+
+    /// <summary>
+    /// 该作业全部子表任务引用的去重源数据源轻量摘要列表（按名称升序排列，仅含非敏感元数据）。
+    /// </summary>
+    public List<JobDataSourceRefResponse> SourceDataSources { get; init; } = [];
+
+    /// <summary>
+    /// 该作业全部子表任务引用的去重目标数据源轻量摘要列表（按名称升序排列，仅含非敏感元数据）。
+    /// </summary>
+    public List<JobDataSourceRefResponse> TargetDataSources { get; init; } = [];
 
     /// <summary>
     /// 创建时间（UTC）。

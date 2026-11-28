@@ -8,13 +8,6 @@ using EtlKit.Synchronizer.Infrastructure.Orchestration;
 namespace EtlKit.Synchronizer.Api.Mapping;
 
 /// <summary>
-/// 数据源名称与引擎类型的只读快照，用于向作业详情中的 <see cref="SyncTableTaskResponse"/> 内联数据源摘要。
-/// </summary>
-/// <param name="Name">数据源展示名称。</param>
-/// <param name="Engine">数据源数据库引擎类型。</param>
-public sealed record DataSourceSnapshotInfo(string Name, DbEngine Engine);
-
-/// <summary>
 /// 显式无反射的领域模型与 OpenAPI DTO 转换器，集中落实施加密码脱敏、保留既有密文、行级权限摘要回显与水位线保护逻辑。
 /// </summary>
 public static class ApiDtoMapper
@@ -326,7 +319,7 @@ public static class ApiDtoMapper
     }
 
     /// <summary>
-    /// 将 <see cref="SyncJob"/> 转换为列表摘要响应。
+    /// 将 <see cref="SyncJob"/> 转换为列表摘要响应（附带去重排序后的源/目标数据源轻量引用）。
     /// </summary>
     public static SyncJobSummaryResponse ToSummaryResponse(
         SyncJob job,
@@ -334,7 +327,8 @@ public static class ApiDtoMapper
         bool isRunning,
         DateTime nowUtc,
         OwnerDisplayInfo? ownerInfo = null,
-        ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin)
+        ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin,
+        IReadOnlyDictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs = null)
     {
         ArgumentNullException.ThrowIfNull(job);
         return new SyncJobSummaryResponse
@@ -361,6 +355,8 @@ public static class ApiDtoMapper
             OwnerUsername = ownerInfo?.Username,
             OwnerDisplayName = ownerInfo?.DisplayName,
             EffectiveAccess = effectiveAccess,
+            SourceDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.SourceDataSourceId), dataSourceRefs),
+            TargetDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.TargetDataSourceId), dataSourceRefs),
             CreatedAtUtc = job.CreatedAtUtc,
             UpdatedAtUtc = job.UpdatedAtUtc
         };
@@ -376,7 +372,7 @@ public static class ApiDtoMapper
         DateTime nowUtc,
         OwnerDisplayInfo? ownerInfo = null,
         ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin,
-        IReadOnlyDictionary<Guid, DataSourceSnapshotInfo>? dataSourceSnapshots = null)
+        IReadOnlyDictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs = null)
     {
         ArgumentNullException.ThrowIfNull(job);
         return new SyncJobDetailResponse
@@ -403,12 +399,14 @@ public static class ApiDtoMapper
             OwnerUsername = ownerInfo?.Username,
             OwnerDisplayName = ownerInfo?.DisplayName,
             EffectiveAccess = effectiveAccess,
+            SourceDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.SourceDataSourceId), dataSourceRefs),
+            TargetDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.TargetDataSourceId), dataSourceRefs),
             CreatedAtUtc = job.CreatedAtUtc,
             UpdatedAtUtc = job.UpdatedAtUtc,
             Tasks = job.Tasks
                 .OrderBy(t => t.ExecutionStage)
                 .ThenBy(t => t.SourceTable, StringComparer.OrdinalIgnoreCase)
-                .Select(t => ToTaskResponse(t, dataSourceSnapshots))
+                .Select(t => ToTaskResponse(t, dataSourceRefs))
                 .ToList()
         };
     }
@@ -418,13 +416,13 @@ public static class ApiDtoMapper
     /// </summary>
     public static SyncTableTaskResponse ToTaskResponse(
         SyncTableTask task,
-        IReadOnlyDictionary<Guid, DataSourceSnapshotInfo>? dataSourceSnapshots = null)
+        IReadOnlyDictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs = null)
     {
         ArgumentNullException.ThrowIfNull(task);
-        DataSourceSnapshotInfo? src = null;
-        DataSourceSnapshotInfo? dst = null;
-        dataSourceSnapshots?.TryGetValue(task.SourceDataSourceId, out src);
-        dataSourceSnapshots?.TryGetValue(task.TargetDataSourceId, out dst);
+        JobDataSourceRefResponse? src = null;
+        JobDataSourceRefResponse? dst = null;
+        dataSourceRefs?.TryGetValue(task.SourceDataSourceId, out src);
+        dataSourceRefs?.TryGetValue(task.TargetDataSourceId, out dst);
 
         return new SyncTableTaskResponse
         {
@@ -518,11 +516,14 @@ public static class ApiDtoMapper
     }
 
     /// <summary>
-    /// 将 <see cref="UserAccount"/> 转换为严格脱敏的用户响应 DTO（绝不暴露密码哈希或锁定计数）。
+    /// 将 <see cref="UserAccount"/> 转换为严格脱敏的用户响应 DTO（按当前 UTC 实时计算锁定态，绝不暴露密码哈希或失败计数）。
     /// </summary>
     public static AuthUserResponse ToResponse(UserAccount entity)
     {
         ArgumentNullException.ThrowIfNull(entity);
+        DateTime nowUtc = DateTime.UtcNow;
+        bool isLockedOut = entity.LockoutEndUtc is { } lockoutEnd && lockoutEnd > nowUtc;
+
         return new AuthUserResponse
         {
             Id = entity.Id,
@@ -531,9 +532,38 @@ public static class ApiDtoMapper
             Role = entity.Role,
             IsEnabled = entity.IsEnabled,
             MustChangePassword = entity.MustChangePassword,
+            IsLockedOut = isLockedOut,
+            LockoutEndUtc = isLockedOut ? entity.LockoutEndUtc : null,
             CreatedAtUtc = entity.CreatedAtUtc,
             LastLoginAtUtc = entity.LastLoginAtUtc
         };
+    }
+
+    private static List<JobDataSourceRefResponse> BuildDistinctDataSourceRefs(
+        IEnumerable<Guid> dataSourceIds,
+        IReadOnlyDictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs)
+    {
+        if (dataSourceRefs is null || dataSourceRefs.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new List<JobDataSourceRefResponse>();
+        var seen = new HashSet<Guid>();
+        foreach (Guid dsId in dataSourceIds)
+        {
+            if (seen.Add(dsId) && dataSourceRefs.TryGetValue(dsId, out JobDataSourceRefResponse? dsRef))
+            {
+                result.Add(dsRef);
+            }
+        }
+
+        result.Sort(static (left, right) =>
+        {
+            int byName = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
+            return byName != 0 ? byName : left.Id.CompareTo(right.Id);
+        });
+        return result;
     }
 
     private static string? TrimOrNull(string? value) =>

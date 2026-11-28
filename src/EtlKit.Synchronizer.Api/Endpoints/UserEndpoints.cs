@@ -38,11 +38,22 @@ public static class UserEndpoints
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/update", UpdateUserAsync)
-            .WithSummary("更新用户展示名、RBAC 角色或启用状态（禁用时立即吊销全部会话）")
+            .WithSummary("更新用户展示名、RBAC 角色或启用状态（禁止自停/自降级与停用末管理员；禁用时立即清除全部会话）")
             .Produces<AuthUserResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/{id:guid}/status", SetUserEnabledAsync)
+            .WithSummary("快捷切换用户启用或停用状态（禁止自停与停用末管理员；停用立即删除全部活跃会话，启用同步清理锁定态）")
+            .Produces<AuthUserResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/{id:guid}/unlock", UnlockUserAsync)
+            .WithSummary("管理员一键解除目标用户因连续登录失败触发的防爆破锁定并清零失败计数")
+            .Produces<AuthUserResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/reset-password", ResetUserPasswordAsync)
             .WithSummary("管理员重置目标用户密码并立即吊销其全部活跃会话")
@@ -167,6 +178,7 @@ public static class UserEndpoints
     private static async Task<IResult> UpdateUserAsync(
         Guid id,
         UpdateUserRequest request,
+        ClaimsPrincipal principal,
         SynchronizerDbContext db,
         CancellationToken ct)
     {
@@ -204,6 +216,26 @@ public static class UserEndpoints
                 detail: $"未找到 ID 为 '{id}' 的用户账号。");
         }
 
+        // 防自停/自降级保护：即使系统中存在多名管理员，也禁止当前登录管理员停用自己或将自身角色降级，避免误操作瞬间失去管理会话。
+        if (AuthEndpoints.TryGetUserId(principal, out Guid currentUserId) && currentUserId == id)
+        {
+            if (!request.IsEnabled)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "禁止停用当前账号",
+                    detail: "无法停用当前正在登录的管理员账号。");
+            }
+
+            if (request.Role != UserRole.Admin)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "禁止降级当前账号角色",
+                    detail: "无法将当前正在登录的管理员账号降级为非管理员角色。");
+            }
+        }
+
         // 末管理员熔断保护：禁止禁用或降级系统中最后一个处于启用状态的 Admin，防止系统永久失去管理入口。
         bool losingActiveAdmin = entity.Role == UserRole.Admin && entity.IsEnabled &&
             (request.Role != UserRole.Admin || !request.IsEnabled);
@@ -221,19 +253,112 @@ public static class UserEndpoints
             }
         }
 
+        bool wasEnabled = entity.IsEnabled;
         DateTime nowUtc = DateTime.UtcNow;
         entity.DisplayName = trimmedDisplayName;
         entity.Role = request.Role;
         entity.IsEnabled = request.IsEnabled;
         entity.UpdatedAtUtc = nowUtc;
 
-        // 禁用用户时必须立即吊销该用户所有活跃会话，防止既有 Token 在重新启用前或窗口期内继续有效。
+        // 禁用用户时必须立即删除该用户全部活跃会话实现在线即踢；从停用恢复启用时同步清理旧锁定计数避免误拦。
         if (!request.IsEnabled)
         {
             await db.AuthSessions
-                .Where(s => s.UserId == id && s.RevokedAtUtc == null)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.RevokedAtUtc, nowUtc), ct);
+                .Where(s => s.UserId == id)
+                .ExecuteDeleteAsync(ct);
         }
+        else if (!wasEnabled)
+        {
+            entity.FailedLoginAttempts = 0;
+            entity.LockoutEndUtc = null;
+        }
+
+        await db.SaveChangesAsync(ct);
+        return Results.Ok(ApiDtoMapper.ToResponse(entity));
+    }
+
+    private static async Task<IResult> SetUserEnabledAsync(
+        Guid id,
+        SetUserEnabledRequest request,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        CancellationToken ct)
+    {
+        UserAccount? entity = await db.UserAccounts.FirstOrDefaultAsync(u => u.Id == id, ct);
+        if (entity is null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "用户不存在",
+                detail: $"未找到 ID 为 '{id}' 的用户账号。");
+        }
+
+        if (!request.IsEnabled)
+        {
+            // 防自停保护：禁止管理员停用当前正在操作的自身账号。
+            if (AuthEndpoints.TryGetUserId(principal, out Guid currentUserId) && currentUserId == id)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "禁止停用当前账号",
+                    detail: "无法停用当前正在登录的管理员账号。");
+            }
+
+            // 末管理员熔断保护：禁止停用系统中最后一个启用状态的管理员。
+            if (entity.Role == UserRole.Admin && entity.IsEnabled)
+            {
+                int otherEnabledAdmins = await db.UserAccounts
+                    .AsNoTracking()
+                    .CountAsync(u => u.Id != id && u.Role == UserRole.Admin && u.IsEnabled, ct);
+                if (otherEnabledAdmins == 0)
+                {
+                    return Results.Problem(
+                        statusCode: StatusCodes.Status409Conflict,
+                        title: "禁止停用最后一个管理员",
+                        detail: "系统至少需要保留一个启用的管理员账号，无法停用最后一个管理员。");
+                }
+            }
+        }
+
+        DateTime nowUtc = DateTime.UtcNow;
+        entity.IsEnabled = request.IsEnabled;
+        entity.UpdatedAtUtc = nowUtc;
+
+        if (!request.IsEnabled)
+        {
+            // 停用账号时直接清除 AuthSessions 中该用户全部活跃会话，确保既有 Bearer Token 立即返回 401。
+            await db.AuthSessions
+                .Where(s => s.UserId == id)
+                .ExecuteDeleteAsync(ct);
+        }
+        else
+        {
+            // 重新启用时同步清零历史登录失败计数与锁定截止时间，确保恢复后可立即正常登录。
+            entity.FailedLoginAttempts = 0;
+            entity.LockoutEndUtc = null;
+        }
+
+        await db.SaveChangesAsync(ct);
+        return Results.Ok(ApiDtoMapper.ToResponse(entity));
+    }
+
+    private static async Task<IResult> UnlockUserAsync(
+        Guid id,
+        SynchronizerDbContext db,
+        CancellationToken ct)
+    {
+        UserAccount? entity = await db.UserAccounts.FirstOrDefaultAsync(u => u.Id == id, ct);
+        if (entity is null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "用户不存在",
+                detail: $"未找到 ID 为 '{id}' 的用户账号。");
+        }
+
+        entity.FailedLoginAttempts = 0;
+        entity.LockoutEndUtc = null;
+        entity.UpdatedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
         return Results.Ok(ApiDtoMapper.ToResponse(entity));
