@@ -317,6 +317,95 @@ public sealed class DorisAndPipelineTests
     }
 
     /// <summary>
+    /// 测试 Doris Stream Load：UniqueKey Upsert 模式必须发送合法的 merge_type: APPEND（严禁发送 Doris 拒绝的 UPSERT）。
+    /// </summary>
+    [Fact]
+    public async Task DorisStreamLoadClient_ShouldSendMergeTypeAppend_WhenUniqueKeyMergeEnabled()
+    {
+        string? observedMergeType = null;
+        var testHandler = new DelegatingTestHandler((req, ct) =>
+        {
+            if (req.Headers.TryGetValues("merge_type", out var values))
+            {
+                observedMergeType = values.Single();
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { Status = "Success", NumberLoadedRows = 1, NumberFilteredRows = 0 }),
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        });
+
+        using var httpClient = new HttpClient(testHandler);
+        var client = new DorisStreamLoadClient(httpClient, NullLogger<DorisStreamLoadClient>.Instance);
+        var target = new ResolvedConnectionContext
+        {
+            Engine = DbEngine.Doris,
+            Host = "127.0.0.1",
+            Port = 9030,
+            Username = "root",
+            DecryptedPassword = "pwd"
+        };
+
+        var batch = new RowBatch([IdCol], [[1L]], 1, 32);
+        var result = await client.SendBatchAsync(target, "db", "tbl", batch, "lbl_append", isUniqueKeyMerge: true);
+
+        Assert.Equal("Success", result.Status);
+        Assert.Equal("APPEND", observedMergeType);
+    }
+
+    /// <summary>
+    /// 测试 Doris Stream Load：远端 FE 重定向至 127.0.0.1:8040 时不访问客户端本机回环而改写探测 feHost:8040；
+    /// 若 feHost:8040 同样不可达则抛出 DorisBeUnreachableException 供上层切换 FE SQL 批量回退。
+    /// </summary>
+    [Fact]
+    public async Task DorisStreamLoadClient_ShouldRewriteRemoteLoopback_AndThrowBeUnreachable_WhenFePortBlocked()
+    {
+        var requestedHosts = new List<string>();
+        var testHandler = new DelegatingTestHandler((req, ct) =>
+        {
+            requestedHosts.Add(req.RequestUri!.Authority);
+            if (req.RequestUri.Port == 8030)
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect);
+                redirect.Headers.Location = new Uri("http://127.0.0.1:8040/api/target/Data/_stream_load");
+                return Task.FromResult(redirect);
+            }
+
+            // 模拟远端防火墙隔离 :8040
+            throw new SocketException((int)SocketError.TimedOut);
+        });
+
+        using var httpClient = new HttpClient(testHandler);
+        var client = new DorisStreamLoadClient(httpClient, NullLogger<DorisStreamLoadClient>.Instance);
+        var target = new ResolvedConnectionContext
+        {
+            DataSourceId = Guid.NewGuid(),
+            Engine = DbEngine.Doris,
+            Host = "125.77.172.94",
+            Port = 9030,
+            Username = "dorisuser",
+            DecryptedPassword = "pwd",
+            Options = new DriverProfileOptions
+            {
+                Doris = new DorisDriverOptions { FeHttpPort = 8030, BeHttpPort = 8040, ProbeConnectTimeoutMilliseconds = 500 }
+            }
+        };
+
+        var batch = new RowBatch([IdCol], [[1L]], 1, 32);
+        await Assert.ThrowsAsync<DorisBeUnreachableException>(() =>
+            client.SendBatchAsync(target, "target", "Data", batch, "lbl_be_blocked", isUniqueKeyMerge: true));
+
+        // 严禁把请求发往客户端本机 127.0.0.1:8040，必须改写为远端 feHost:8040
+        Assert.DoesNotContain("127.0.0.1:8040", requestedHosts);
+        Assert.Contains("125.77.172.94:8030", requestedHosts);
+        Assert.Contains("125.77.172.94:8040", requestedHosts);
+    }
+
+    /// <summary>
     /// 测试 RowNormalizer：Postgres 空字节剥离与 DateTimeKind.Utc 对齐，Oracle 空字符串策略。
     /// </summary>
     [Fact]
@@ -579,6 +668,8 @@ public sealed class DorisAndPipelineTests
         public string FormatTableName(string? schemaName, string tableName) => tableName;
         public Task<ConnectionTestResult> TestConnectionAsync(ResolvedConnectionContext ctx, CancellationToken ct = default) =>
             Task.FromResult(new ConnectionTestResult { IsSuccess = true });
+        public Task<IReadOnlyList<string>> GetDatabasesAsync(ResolvedConnectionContext ctx, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>(["master"]);
         public Task<IReadOnlyList<TableSummary>> GetTablesAsync(ResolvedConnectionContext ctx, string? schemaName = null, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<TableSummary>>([]);
         public Task<TableSchema?> InspectTableSchemaAsync(ResolvedConnectionContext ctx, string? schemaName, string tableName, CancellationToken ct = default) =>

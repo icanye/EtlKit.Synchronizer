@@ -191,7 +191,7 @@ public sealed class DorisStreamLoadClient
     /// <param name="tableName">目标表名（或影子表名）。</param>
     /// <param name="batch">待写入行批次。</param>
     /// <param name="label">确定性幂等标签。</param>
-    /// <param name="isUniqueKeyMerge">是否附带 <c>merge_type: UPSERT</c> 请求头。</param>
+    /// <param name="isUniqueKeyMerge">是否为 <c>UNIQUE KEY</c> 增量合并模式（附带 <c>merge_type: APPEND</c> 请求头实现按主键幂等覆盖）。</param>
     /// <param name="ct">取消令牌。</param>
     /// <returns>Stream Load 解析结果摘要。</returns>
     public async Task<DorisStreamLoadResult> SendBatchAsync(
@@ -279,35 +279,90 @@ public sealed class DorisStreamLoadClient
         if (dorisOpts.BeHostMap.ContainsKey(redirectLocation.Host))
         {
             Uri mappedUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: false);
-            using var mappedReq = CreateStreamLoadPutRequest(mappedUri, target, payload, label, isUniqueKeyMerge);
-            var mappedResp = await client.SendAsync(mappedReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
-            return (mappedResp, "DorisStreamLoad:BeHostMap", false);
+            try
+            {
+                using var mappedReq = CreateStreamLoadPutRequest(mappedUri, target, payload, label, isUniqueKeyMerge);
+                var mappedResp = await client.SendAsync(mappedReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
+                return (mappedResp, "DorisStreamLoad:BeHostMap", false);
+            }
+            catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
+            {
+                throw new DorisBeUnreachableException(
+                    $"Doris BeHostMap 目标 {mappedUri.Authority} 不可达，无法执行 HTTP Stream Load。",
+                    label,
+                    ex);
+            }
         }
 
         DateTime now = DateTime.UtcNow;
+        int probeMs = dorisOpts.ProbeConnectTimeoutMilliseconds > 0 ? dorisOpts.ProbeConnectTimeoutMilliseconds : 1500;
+
         if (_routeCache.TryGetValue(target.DataSourceId, out var cached) && cached.ExpiresAtUtc > now && cached.RewriteToFeHost)
         {
             // 命中 10 分钟自适应回退缓存：直接改写为 feHost:bePort，零探测延迟
             Uri rewrittenUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
-            using var rewrittenReq = CreateStreamLoadPutRequest(rewrittenUri, target, payload, label, isUniqueKeyMerge);
-            var rewrittenResp = await client.SendAsync(rewrittenReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
-            return (rewrittenResp, "DorisStreamLoad:FeHostRewrite", true);
+            try
+            {
+                using var rewrittenReq = CreateStreamLoadPutRequest(rewrittenUri, target, payload, label, isUniqueKeyMerge);
+                var rewrittenResp = await client.SendAsync(rewrittenReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
+                return (rewrittenResp, "DorisStreamLoad:FeHostRewrite", true);
+            }
+            catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
+            {
+                throw new DorisBeUnreachableException(
+                    $"已缓存的 Doris FE 回退地址 {rewrittenUri.Authority} 不可达，无法执行 HTTP Stream Load。",
+                    label,
+                    ex);
+            }
+        }
+
+        // 远端单机 Doris（如 priority_networks=127.0.0.1）常在 307 中通告 127.0.0.1:8040；
+        // 安全护栏绝不允许向客户端本机回环地址发送 Basic Auth，此处直接安全改写为 feHost:bePort 并快速探测。
+        if (IsLoopbackHost(redirectLocation.Host) && !IsLoopbackHost(target.Host))
+        {
+            Uri loopbackFallbackUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
+            return await ProbeFeHostFallbackAsync(
+                client,
+                redirectLocation.Authority,
+                loopbackFallbackUri,
+                target,
+                payload,
+                label,
+                isUniqueKeyMerge,
+                Math.Max(probeMs, 3000),
+                outerToken);
         }
 
         Uri directBeUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: false);
+        bool hasCachedDirect = cached is not null && cached.ExpiresAtUtc > now && !cached.RewriteToFeHost;
 
-        // 若重定向返回的主机已经等于 feHost，无需探测回退，直接发送
+        // 若重定向返回的主机已经等于 feHost，无需跨主机回退，但未缓存时仍使用快速探测超时避免黑洞防火墙长时间卡死
         if (string.Equals(directBeUri.Host, target.Host, StringComparison.OrdinalIgnoreCase))
         {
-            using var sameHostReq = CreateStreamLoadPutRequest(directBeUri, target, payload, label, isUniqueKeyMerge);
-            var sameHostResp = await client.SendAsync(sameHostReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
-            return (sameHostResp, "DorisStreamLoad:DirectBe", false);
+            using var sameHostProbeCts = hasCachedDirect
+                ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+            sameHostProbeCts?.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(probeMs, 3000)));
+            try
+            {
+                using var sameHostReq = CreateStreamLoadPutRequest(directBeUri, target, payload, label, isUniqueKeyMerge);
+                var sameHostResp = await client.SendAsync(
+                    sameHostReq,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    sameHostProbeCts?.Token ?? outerToken);
+                CacheRouteDecision(target.DataSourceId, rewriteToFeHost: false);
+                return (sameHostResp, "DorisStreamLoad:DirectBe", false);
+            }
+            catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
+            {
+                throw new DorisBeUnreachableException(
+                    $"Doris BE HTTP 端点 {directBeUri.Authority} 不可达（可能被防火墙隔离未暴露 BE HTTP 端口）。",
+                    label,
+                    ex);
+            }
         }
 
         // 优先级 2：对未缓存或直连模式的外部 BE 执行快速超时探测（默认 1500ms）
-        bool hasCachedDirect = cached is not null && cached.ExpiresAtUtc > now && !cached.RewriteToFeHost;
-        int probeMs = dorisOpts.ProbeConnectTimeoutMilliseconds > 0 ? dorisOpts.ProbeConnectTimeoutMilliseconds : 1500;
-
         using var probeCts = hasCachedDirect
             ? null
             : CancellationTokenSource.CreateLinkedTokenSource(outerToken);
@@ -327,20 +382,54 @@ public sealed class DorisStreamLoadClient
         catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
         {
             // 优先级 3：容器内网 IP（如 Docker 172.17.0.x）不可达或连接超时，
-            // 自动改写主机为 feHost:bePort，复用完全相同的确定性 label 安全重发，并缓存策略 10 分钟！
-            CacheRouteDecision(target.DataSourceId, rewriteToFeHost: true);
+            // 自动改写主机为 feHost:bePort，复用完全相同的确定性 label 安全探测并重发！
             Uri fallbackUri = ValidateAndResolveRedirectUri(redirectLocation, target, forceRewriteToFeHost: true);
-
-            _logger.LogWarning(
-                "Doris BE 地址 {AdvertisedBe} 在 {ProbeMs}ms 内不可达，已自动回退改写为 {FallbackBe}（复用幂等 label: {Label}，策略缓存 10 分钟）。",
+            return await ProbeFeHostFallbackAsync(
+                client,
                 directBeUri.Authority,
-                probeMs,
-                fallbackUri.Authority,
-                label);
+                fallbackUri,
+                target,
+                payload,
+                label,
+                isUniqueKeyMerge,
+                Math.Max(probeMs, 3000),
+                outerToken);
+        }
+    }
 
+    private async Task<(HttpResponseMessage Response, string StrategyName, bool UsedFeRewrite)> ProbeFeHostFallbackAsync(
+        HttpClient client,
+        string advertisedAuthority,
+        Uri fallbackUri,
+        ResolvedConnectionContext target,
+        ReadOnlyMemory<byte> payload,
+        string label,
+        bool isUniqueKeyMerge,
+        int fallbackProbeMs,
+        CancellationToken outerToken)
+    {
+        _logger.LogWarning(
+            "Doris BE 地址 {AdvertisedBe} 不可直连，正在自动回退探测 {FallbackBe}（复用幂等 label: {Label}）。",
+            advertisedAuthority,
+            fallbackUri.Authority,
+            label);
+
+        using var fallbackProbeCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+        fallbackProbeCts.CancelAfter(TimeSpan.FromMilliseconds(fallbackProbeMs));
+
+        try
+        {
             using var fallbackReq = CreateStreamLoadPutRequest(fallbackUri, target, payload, label, isUniqueKeyMerge);
-            var fallbackResp = await client.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, outerToken);
+            var fallbackResp = await client.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, fallbackProbeCts.Token);
+            CacheRouteDecision(target.DataSourceId, rewriteToFeHost: true);
             return (fallbackResp, "DorisStreamLoad:FeHostRewrite", true);
+        }
+        catch (Exception ex) when (IsBeConnectFailure(ex, outerToken))
+        {
+            throw new DorisBeUnreachableException(
+                $"Doris BE 地址 {advertisedAuthority} 与回退地址 {fallbackUri.Authority} 均不可达（{fallbackProbeMs}ms 探测超时或拒绝连接），将交由上层写入器切换 FE SQL 批量回退通道。",
+                label,
+                ex);
         }
     }
 
@@ -561,7 +650,9 @@ public sealed class DorisStreamLoadClient
 
         if (isUniqueKeyMerge)
         {
-            req.Headers.TryAddWithoutValidation("merge_type", "UPSERT");
+            // Apache Doris Stream Load 协议仅接受 APPEND / DELETE / MERGE（发送 UPSERT 会被服务端报错拒绝）；
+            // 对于 UNIQUE KEY 模型，merge_type: APPEND 即原生按主键幂等覆盖更新（Upsert）。
+            req.Headers.TryAddWithoutValidation("merge_type", "APPEND");
         }
 
         if (target.Options.Doris.TwoPhaseCommit)
@@ -859,7 +950,7 @@ public sealed class DorisStreamLoadResult
 /// <summary>
 /// 表示 Doris Stream Load 协议级失败或脏数据超限的结构化脱敏异常。
 /// </summary>
-public sealed class DorisStreamLoadException : InvalidOperationException
+public class DorisStreamLoadException : InvalidOperationException
 {
     /// <summary>
     /// 初始化 <see cref="DorisStreamLoadException"/> 实例。
@@ -896,4 +987,22 @@ public sealed class DorisStreamLoadException : InvalidOperationException
 
     /// <summary>已脱敏的错误日志前 <c>8 KB</c> 摘要（供写入运行日志诊断字段）。</summary>
     public string? DiagnosticExcerpt { get; }
+}
+
+/// <summary>
+/// 表示 Doris BE HTTP 端点（<c>:8040</c>）及其 <c>feHost</c> 回退地址均因防火墙或网络隔离不可达的专用异常，
+/// 触发 <see cref="DorisTargetWriter"/> 自动切换至 FE MySQL 协议（<c>:9030</c>）大批量多行 <c>INSERT</c> 回退写入通道。
+/// </summary>
+public sealed class DorisBeUnreachableException : DorisStreamLoadException
+{
+    /// <summary>
+    /// 初始化 <see cref="DorisBeUnreachableException"/> 实例。
+    /// </summary>
+    /// <param name="message">错误诊断信息。</param>
+    /// <param name="label">当前批次的确定性幂等标签。</param>
+    /// <param name="innerException">底层网络或超时异常。</param>
+    public DorisBeUnreachableException(string message, string label, Exception? innerException = null)
+        : base(message, status: "BeUnreachable", label: label, errorUrl: null, diagnosticExcerpt: message, innerException: innerException)
+    {
+    }
 }

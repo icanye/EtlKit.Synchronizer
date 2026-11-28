@@ -22,6 +22,8 @@ export type UpsertEnvironmentRequest = Schemas['UpsertEnvironmentRequest'];
 /* ===================== 数据源与驱动参数 DTO ===================== */
 export type DataSourceResponse = Schemas['DataSourceResponse'];
 export type UpsertDataSourceRequest = Schemas['UpsertDataSourceRequest'];
+export type DiscoverDatabasesRequest = Schemas['DiscoverDatabasesRequest'];
+export type DiscoverDatabasesResponse = Schemas['DiscoverDatabasesResponse'];
 export type DriverProfileOptionsDto = Schemas['DriverProfileOptionsDto'];
 export type DorisDriverOptionsDto = Schemas['DorisDriverOptionsDto'];
 export type DorisDriverOptions = NonNullable<DorisDriverOptionsDto>;

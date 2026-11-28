@@ -63,6 +63,41 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
             : $"{QuoteIdentifier(schemaName)}.{QuoteIdentifier(tableName)}";
     }
 
+    /// <summary>列出当前 MySQL 实例中当前账号可见的用户数据库清单（过滤系统元数据库）。</summary>
+    public async Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        await using var conn = new MySqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new MySqlCommand("SHOW DATABASES;", conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        };
+
+        var databases = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(0)) continue;
+            string name = reader.GetString(0);
+            if (name.Equals("information_schema", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("performance_schema", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("sys", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("mysql", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            databases.Add(name);
+        }
+
+        databases.Sort(StringComparer.OrdinalIgnoreCase);
+        return databases;
+    }
+
     /// <summary>
     /// 测试 MySQL 连接可达性，并探测服务端版本、<c>local_infile</c> 与 <c>max_allowed_packet</c> 参数。
     /// </summary>

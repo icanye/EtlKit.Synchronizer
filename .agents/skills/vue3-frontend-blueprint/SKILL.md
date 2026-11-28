@@ -83,9 +83,18 @@ web/
         │   ├── SyncModeBadge.vue            # 统一中文 SyncMode 徽章（全量覆盖/增量追加/增量合并）
         │   └── VarInsertInput.vue           # 带 ${VAR} 快捷插入与非法字符提示的输入框
         ├── datasources/
+        │   ├── BaseConnectionFields.vue     # 通用结构化基础连接字段区块（绑定当前引擎独立 ViewModel）
+        │   ├── CommonDriverCollapse.vue     # 通用超时/批次/SSL 与引擎白名单扩展参数折叠面板
         │   ├── ConnectionTestResultBar.vue  # 连接测通结果与 Doris/MySQL capabilities 回显条
-        │   ├── DataSourceFormDrawer.vue     # 结构化数据源表单抽屉（零裸连接串 + 只写密码）
-        │   └── DriverOptionsForm.vue        # 按 DbEngine 动态裁剪的安全驱动参数表单
+        │   ├── DataSourceFormDrawer.vue     # 结构化数据源抽屉（可检索引擎下拉，编辑态锁定类型，禁用遮罩误关）
+        │   ├── engineFormModel.ts           # 五库独立强类型 ViewModel 工厂、水合器、校验器与序列化器
+        │   └── engines/                     # 按 DbEngine 解耦的 5 个专属表单视图与注册表（零共享实例）
+        │       ├── registry.ts
+        │       ├── SqlServerFormView.vue
+        │       ├── MySqlFormView.vue
+        │       ├── DorisFormView.vue
+        │       ├── OracleFormView.vue
+        │       └── PostgresFormView.vue
         ├── jobs/
         │   ├── ColumnMappingTable.vue       # 源列 -> 目标列映射、PK/自增/ALWAYS 标记与类型覆盖表
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 破坏性变更阻断弹窗
@@ -109,11 +118,16 @@ web/
    - 新建数据源时推荐填写 `password`（支持无密码本地开发库留空）；
    - 编辑已有数据源且 `hasPassword === true` 时，密码框保持空白并显示 placeholder `"已加密，留空不修改"`，未改动时提交 `POST /api/datasources/{id}/update` 传 `password: null`，绝不回填 `"******"`。
    - **HTTP 动词铁律**：前端所有接口调用均只使用 `GET` 与 `POST`（更新、删除、启停、取消分别调用 `/update`、`/delete`、`/enabled`、`/cancel`）。
-3. **按引擎动态裁剪驱动选项 (`DriverOptionsForm.vue`)**：
-   - `Doris`：展示 `feHttpPort` (`8030`)、`beHttpPort` (`8040`)、`streamLoadTimeoutSeconds` (`600`)、`maxFilterRatio` (`0.0`)、`probeConnectTimeoutMilliseconds` (`1500`)、`twoPhaseCommit` (`false`) 及折叠项 `beHostMap`（默认支持 `1.5s` 自动回退 `feHost`）；隐藏 `trustedForLocalInfile`；
-   - `MySql`：默认折叠并关闭 `trustedForLocalInfile`（开启时弹出 1 句安全提示说明仅对可信内网自建 MySQL 启用，云 RDS 保持关闭自动走安全多行 `INSERT`）；
-   - `SqlServer` / `Postgres` / `Oracle`：按需展示通用 SSL、超时、`batchSizeOverride` 与白名单 `extraSafeParameters`（`constants/engines.ts` + `KeyValueTable.vue` 即时拦截高危黑名单键与保留连接键）。
-4. **测通结果解析 (`ConnectionTestResultBar.vue`)**：`POST /api/datasources/test` 与 `POST /api/datasources/{id}/test` 在常规数据库连接失败时返回 `200 OK` + `{ isSuccess: false, errorMessage }`，成功时展示 `serverVersion`、`latencyMs` 与引擎 `capabilities`（Doris `alive_be_count` 等、MySQL `local_infile` 等）。
+3. **按引擎独立视图与视图模型 (`engineFormModel.ts` & `engines/*FormView.vue`)**：
+   - 数据库类型采用支持 AutoComplete 过滤检索的 `NSelect`（匹配引擎名与别名如 `mssql`/`pg`/`doris`），**编辑模式严格锁定不可修改数据库类型**；
+   - 切换数据库类型或重新打开抽屉时，均通过 `createEngineFormModel` / `hydrateEngineFormModel` 创建全新独立的 ViewModel 实例并按 `ENGINE_FORM_VIEWS` 销毁重建对应引擎视图，严禁跨引擎共享同一表单实例；
+   - `DorisFormView.vue`：展示 `feHttpPort` (`8030`)、`beHttpPort` (`8040`)、`streamLoadTimeoutSeconds` (`600`)、`maxFilterRatio` (`0.0`)、`probeConnectTimeoutMilliseconds` (`1500`)、`twoPhaseCommit` (`false`) 及折叠项 `beHostMap`（默认支持 `1.5s` 自动回退 `feHost`）；彻底不渲染 `trustedForLocalInfile`；
+   - `MySqlFormView.vue`：默认折叠并关闭 `trustedForLocalInfile`（开启时弹出安全提示说明仅对可信内网自建 MySQL 启用，云 RDS 保持关闭自动走安全多行 `INSERT`）；
+   - `SqlServerFormView.vue` / `PostgresFormView.vue` / `OracleFormView.vue`：复用 `BaseConnectionFields.vue` 与 `CommonDriverCollapse.vue`（通用 SSL、超时、`batchSizeOverride` 与白名单 `extraSafeParameters`）。
+4. **测通与库名自动检索 (`ConnectionTestResultBar.vue` & `BaseConnectionFields.vue`)**：
+   - `POST /api/datasources/test` 与 `POST /api/datasources/{id}/test` 在常规数据库连接失败时返回 `200 OK` + `{ isSuccess: false, errorMessage }`，成功时展示 `serverVersion`、`latencyMs` 与引擎 `capabilities`（Doris `alive_be_count` 等、MySQL `local_infile` 等）；
+   - `POST /api/datasources/databases` 支持在数据源表单中点击“查找”检索服务端可选数据库列表并切换为可搜索、可自由输入的下拉框（未查找或随时点击“手输”可回退至手动输入与 `${VAR}` 模式；编辑态留空密码时自动携带 `existingDataSourceId` 复用已加密凭据）。
+5. **表单抽屉/弹窗独立实例与防误关护栏**：所有编辑型抽屉与确认弹窗（`DataSourceFormDrawer`、`TaskConfigDrawer`、`SchemaPlanModal`）严禁作为常驻单例跨次复用表单状态，必须由父级按独立会话 key（`v-if` + `:key` + `@after-leave` 销毁）在每次打开时挂载全新实例，并配置 `:mask-closable="false"` 防止点击空白遮罩丢失已填配置；保存成功后需先释放 `saving` 锁再显式关闭抽屉。
 
 ### Step 3: 表结构预览与同步作业编排 (`JobsListView` & `JobEditorView`)
 1. **级联元数据加载与水位线防回退保真**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。

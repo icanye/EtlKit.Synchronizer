@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
@@ -8,15 +9,20 @@ namespace EtlKit.Synchronizer.Engine.Adapters.Doris;
 
 /// <summary>
 /// Apache Doris 高吞吐批量目标写入器。
-/// 严禁逐行或小批 SQL <c>INSERT</c>（避免触发 BE <c>-235 Too many versions</c> 版本风暴），
-/// 统一通过 <see cref="DorisStreamLoadClient"/> 推送 NDJSON 微批次；
+/// 优先通过 <see cref="DorisStreamLoadClient"/> 推送 NDJSON 微批次（严禁逐行小批 SQL 引发 BE <c>-235 Too many versions</c> 版本风暴）；
+/// 当网络防火墙隔离 BE HTTP 端口（<c>:8040</c>）导致 Stream Load 直连与 <c>feHost</c> 回退均不可达时，
+/// 自动降级为 FE MySQL 协议（<c>:9030</c>）大块多行 <c>INSERT INTO ... WITH LABEL ... VALUES</c> 批量写入并缓存 10 分钟；
 /// <see cref="SyncMode.FullOverwrite"/> 先写入同结构影子表，全部完成后执行 <c>ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap' = 'false')</c> 原子切换。
 /// </summary>
 public sealed class DorisTargetWriter : IDbTargetWriter
 {
+    private static readonly TimeSpan SqlFallbackCacheTtl = TimeSpan.FromMinutes(10);
+    private const int MaxFallbackCacheEntries = 1024;
+
     private readonly IConnectionStringGuard _connectionStringGuard;
     private readonly DorisStreamLoadClient _streamLoadClient;
     private readonly ILogger<DorisTargetWriter> _logger;
+    private readonly ConcurrentDictionary<Guid, DateTime> _sqlFallbackUntilUtc = new();
 
     /// <summary>
     /// 初始化 <see cref="DorisTargetWriter"/> 实例。
@@ -65,7 +71,7 @@ public sealed class DorisTargetWriter : IDbTargetWriter
             : null;
         string writeTableName = stagingTableName ?? targetSchema.TableName;
 
-        // UNIQUE KEY 模型在 IncrementalUpsert 模式下发送 merge_type: UPSERT 头实现天然幂等合并
+        // UNIQUE KEY 模型在 IncrementalUpsert 模式下发送 merge_type: APPEND（Doris UNIQUE KEY 表的 APPEND 即原生按主键幂等覆盖 Upsert）
         bool isUniqueKeyMerge = task.SyncMode == SyncMode.IncrementalUpsert
             && (targetSchema.HasPrimaryKey || task.LogicalKeyColumns.Count > 0);
 
@@ -76,9 +82,13 @@ public sealed class DorisTargetWriter : IDbTargetWriter
 
         long totalRows = 0;
         int totalBatches = 0;
-        string strategyUsed = "DorisStreamLoad";
+        bool useFeSqlFallback = IsSqlFallbackCached(target.DataSourceId);
+        string strategyUsed = useFeSqlFallback ? "DorisFeSqlBatchFallback" : "DorisStreamLoad";
         var warnings = new List<string>();
         bool loggedRewriteWarning = false;
+        bool loggedSqlFallbackWarning = false;
+        MySqlConnection? fallbackConn = null;
+        string writeQualifiedTable = FormatQualifiedTable(effectiveDb, writeTableName);
 
         try
         {
@@ -90,25 +100,61 @@ public sealed class DorisTargetWriter : IDbTargetWriter
                 }
 
                 string label = DorisStreamLoadClient.BuildDeterministicLabel(task.Id, effectiveRunId, batch.BatchSequence);
-                var result = await _streamLoadClient.SendBatchAsync(
-                    target,
-                    effectiveDb,
-                    writeTableName,
-                    batch,
-                    label,
-                    isUniqueKeyMerge,
-                    ct);
 
-                strategyUsed = result.RouteStrategyUsed;
-                if (!loggedRewriteWarning && string.Equals(result.RouteStrategyUsed, "DorisStreamLoad:FeHostRewrite", StringComparison.Ordinal))
+                if (!useFeSqlFallback)
                 {
-                    warnings.Add("检测到 Doris BE 容器内网地址不可直连，已自动回退改写至 feHost 端口完成 Stream Load。");
-                    loggedRewriteWarning = true;
+                    try
+                    {
+                        var result = await _streamLoadClient.SendBatchAsync(
+                            target,
+                            effectiveDb,
+                            writeTableName,
+                            batch,
+                            label,
+                            isUniqueKeyMerge,
+                            ct);
+
+                        strategyUsed = result.RouteStrategyUsed;
+                        if (!loggedRewriteWarning && string.Equals(result.RouteStrategyUsed, "DorisStreamLoad:FeHostRewrite", StringComparison.Ordinal))
+                        {
+                            warnings.Add("检测到 Doris BE 容器内网地址不可直连，已自动回退改写至 feHost 端口完成 Stream Load。");
+                            loggedRewriteWarning = true;
+                        }
+
+                        if (result.IsIdempotentReplay)
+                        {
+                            warnings.Add($"批次 #{batch.BatchSequence} (label={label}) 命中 Doris 幂等已完成状态，跳过重复落盘。");
+                        }
+                    }
+                    catch (DorisBeUnreachableException ex)
+                    {
+                        // 防火墙未暴露 Doris BE HTTP 端口（:8040）时，缓存降级决策 10 分钟并当场将当前内存批次切换至 FE :9030 大批量 INSERT 落盘。
+                        useFeSqlFallback = true;
+                        CacheSqlFallback(target.DataSourceId);
+                        strategyUsed = "DorisFeSqlBatchFallback";
+                        _logger.LogWarning(
+                            ex,
+                            "Doris 数据源 {DataSource} 的 BE HTTP 端口不可达，已自动降级为 FE MySQL 协议大批量多行 INSERT 通道（缓存 10 分钟）。",
+                            target);
+                    }
                 }
 
-                if (result.IsIdempotentReplay)
+                if (useFeSqlFallback)
                 {
-                    warnings.Add($"批次 #{batch.BatchSequence} (label={label}) 命中 Doris 幂等已完成状态，跳过重复落盘。");
+                    if (!loggedSqlFallbackWarning)
+                    {
+                        warnings.Add("检测到 Doris BE HTTP 端口不可达，已自动降级为 FE MySQL 协议（:9030）大批量多行 INSERT WITH LABEL 写入。");
+                        loggedSqlFallbackWarning = true;
+                    }
+
+                    fallbackConn ??= await OpenFeConnectionAsync(target, ct);
+                    await DorisSqlBatchFallbackWriter.WriteBatchAsync(
+                        fallbackConn,
+                        writeQualifiedTable,
+                        batch,
+                        label,
+                        target.EffectiveCommandTimeoutSeconds,
+                        ct);
                 }
 
                 totalRows += batch.RowCount;
@@ -147,6 +193,48 @@ public sealed class DorisTargetWriter : IDbTargetWriter
             }
             throw;
         }
+        finally
+        {
+            if (fallbackConn is not null)
+            {
+                await fallbackConn.DisposeAsync();
+            }
+        }
+    }
+
+    private bool IsSqlFallbackCached(Guid dataSourceId) =>
+        dataSourceId != Guid.Empty
+        && _sqlFallbackUntilUtc.TryGetValue(dataSourceId, out DateTime expiresAt)
+        && expiresAt > DateTime.UtcNow;
+
+    private void CacheSqlFallback(Guid dataSourceId)
+    {
+        if (dataSourceId == Guid.Empty)
+        {
+            return;
+        }
+
+        DateTime now = DateTime.UtcNow;
+        if (_sqlFallbackUntilUtc.Count >= MaxFallbackCacheEntries)
+        {
+            foreach (var kv in _sqlFallbackUntilUtc)
+            {
+                if (kv.Value <= now)
+                {
+                    _sqlFallbackUntilUtc.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        _sqlFallbackUntilUtc[dataSourceId] = now.Add(SqlFallbackCacheTtl);
+    }
+
+    private async Task<MySqlConnection> OpenFeConnectionAsync(ResolvedConnectionContext target, CancellationToken ct)
+    {
+        string connStr = _connectionStringGuard.BuildSafeConnectionString(target);
+        var conn = new MySqlConnection(connStr);
+        await conn.OpenAsync(ct);
+        return conn;
     }
 
     private async Task CreateStagingTableAsync(

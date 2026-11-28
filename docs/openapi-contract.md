@@ -77,6 +77,7 @@
 | `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码） |
 | `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源 |
 | `POST` | `/api/datasources/test` | 保存前临时测试未落盘的数据源连接可用性与服务端版本（常规数据库连接失败返回 `200` 及 `{ isSuccess: false, errorMessage }`） |
+| `POST` | `/api/datasources/databases` | 按当前主机与账号凭据探查服务端可见数据库名列表（供前端“查找”下拉选择，未填库名时使用各引擎只读引导库 `master`/`postgres`/`information_schema`；支持 `existingDataSourceId` 在编辑态留空密码时复用既有加密凭据） |
 | `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 或 JSON `{ "environmentKey": "Prod" }` 下的连通性（返回 `ConnectionTestResult`，含引擎专属 `capabilities`：Doris 返回 `alive_be_count`、`recommended_replication_num`、`fe_http_port`、`be_http_port`；MySQL 返回 `local_infile`、`max_allowed_packet`、`trusted_for_local_infile`） |
 
 **创建数据源请求示例 (`POST /api/datasources`)**：

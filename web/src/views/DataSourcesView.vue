@@ -26,6 +26,8 @@ const envStore = useEnvironmentStore();
 const selectedEngine = ref<'ALL' | DbEngine>('ALL');
 const keyword = ref('');
 const drawerVisible = ref(false);
+const drawerMounted = ref(false);
+const drawerSessionKey = ref(0);
 const editingId = ref<string | null>(null);
 const testingId = ref<string | null>(null);
 const openPopoverId = ref<string | null>(null);
@@ -55,15 +57,28 @@ function renderEndpointAddress(row: DataSourceResponse) {
   return h('div', { class: 'ds-endpoint mono tabular-nums' }, nodes);
 }
 
+/** 每次打开新增/编辑均递增会话键并挂载独立抽屉实例，彻底杜绝表单值与子组件状态共享 */
 function openCreate() {
   editingId.value = null;
+  drawerSessionKey.value += 1;
+  drawerMounted.value = true;
   drawerVisible.value = true;
 }
 
 function openEdit(id?: string) {
   if (!id) return;
   editingId.value = id;
+  drawerSessionKey.value += 1;
+  drawerMounted.value = true;
   drawerVisible.value = true;
+}
+
+/** 关闭动画结束后彻底销毁本次抽屉实例，确保下次打开 100% 干净独立 */
+function handleDrawerAfterLeave() {
+  if (!drawerVisible.value) {
+    drawerMounted.value = false;
+    editingId.value = null;
+  }
 }
 
 async function runSavedTest(row: DataSourceResponse, envKey?: string) {
@@ -250,7 +265,14 @@ onMounted(async () => {
       </NDataTable>
     </div>
 
-    <DataSourceFormDrawer v-model:show="drawerVisible" :data-source-id="editingId" @saved="handleRefresh" />
+    <DataSourceFormDrawer
+      v-if="drawerMounted"
+      :key="drawerSessionKey"
+      v-model:show="drawerVisible"
+      :data-source-id="editingId"
+      @saved="handleRefresh"
+      @after-leave="handleDrawerAfterLeave"
+    />
   </div>
 </template>
 

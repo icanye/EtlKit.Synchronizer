@@ -147,7 +147,7 @@
 | :--- | :--- | :--- | :--- |
 | **`FullOverwrite`** | 全量快照覆盖（**严禁先 `TRUNCATE` 生产表**） | 1. 克隆表结构创建临时影子表 `{tbl}__stg_{runShortId}`；<br>2. 全量批次写入影子表并校准序列；<br>3. 在元数据事务中原子重命名置换上线并删除旧表（失败时仅删除影子表）。 | 1. 创建同库影子表 `{tbl}__stg_{runShortId}`；<br>2. Stream Load 写入全部微批次；<br>3. 执行原子表置换 `ALTER TABLE {tbl} REPLACE WITH TABLE {stg} PROPERTIES('swap' = 'false');`。 |
 | **`IncrementalAppend`** | 仅追加日志/流水表（按水位线增量拉取） | 直接批量追加写入目标表，全部批次完成后校准序列并推进 `LastWatermarkValue`。 | 直接通过确定性 `label` 执行 Stream Load (`APPEND`)，完成后推进 `LastWatermarkValue`。 |
-| **`IncrementalUpsert`** | 按主键/逻辑键增量合并更新（要求有主键或 `LogicalKeyColumns`） | • **SQL Server / Postgres**：批量写入会话级临时表（`#stg` / `TEMP TABLE`），再执行单条集合式 `MERGE` / `INSERT ... ON CONFLICT DO UPDATE`；<br>• **MySQL**：多行参数化 `INSERT ... ON DUPLICATE KEY UPDATE`（或临时表合并）；<br>• **Oracle**：`ArrayBindCount` 参数化 `MERGE INTO`。 | 目标表为 `UNIQUE KEY` 模型，直接发送 Stream Load（请求头 `merge_type: UPSERT`），天然实现高吞吐幂等 Upsert。 |
+| **`IncrementalUpsert`** | 按主键/逻辑键增量合并更新（要求有主键或 `LogicalKeyColumns`） | • **SQL Server / Postgres**：批量写入会话级临时表（`#stg` / `TEMP TABLE`），再执行单条集合式 `MERGE` / `INSERT ... ON CONFLICT DO UPDATE`；<br>• **MySQL**：多行参数化 `INSERT ... ON DUPLICATE KEY UPDATE`（或临时表合并）；<br>• **Oracle**：`ArrayBindCount` 参数化 `MERGE INTO`。 | 目标表为 `UNIQUE KEY` 模型，优先通过 Stream Load 发送 `merge_type: APPEND`（Doris 仅支持 `APPEND`/`DELETE`/`MERGE`，`UNIQUE KEY` 下 `APPEND` 即天然按主键幂等 Upsert）；若 BE `:8040` 被防火墙隔离，自动降级至 FE `:9030` 大批量多行 `INSERT INTO ... WITH LABEL ... VALUES`。 |
 
 ---
 
@@ -164,10 +164,11 @@
 #### 标准实现步骤
 1. **复用内存载荷**：将单批 `RowBatch` 通过 `Utf8JsonWriter` 序列化为 NDJSON UTF-8 字节块，使用 **`ReadOnlyMemoryContent`** 包装，确保跨 `307` 跳转与网络重试可零拷贝安全重发，永不触发流关闭异常。
 2. **拦截 `307` 跳转**：使用命名客户端 `"DorisStreamLoad"`（`AllowAutoRedirect = false`），向 `http://{feHost}:{feHttpPort}/api/{db}/{table}/_stream_load` 发送带 `Expect: 100-continue`、`Authorization: Basic ...`、`format: json`、`read_json_by_line: true`、`fuzzy_parse: true` 及确定性 `label: etlkit_{taskId:N}_{runId:N}_{batchSequence}` 的请求。
-3. **三阶主机解析与 `1.5s` 快速探测回退**（按 `DataSourceId` 缓存探测结果于 `ConcurrentDictionary`，TTL `10 分钟`）：
+3. **四阶主机解析与快速探测回退**（按 `DataSourceId` 缓存探测结果于 `ConcurrentDictionary`，TTL `10 分钟`）：
    - **Step A（显式映射优先）**：若 `DorisDriverOptions.BeHostMap` 命中重定向返回的 `beHost`，立即替换为映射目标并校验非 SSRF 危险地址。
-   - **Step B（直连 BE 快速探测）**：若无历史回退缓存，使用 `1.5s` TCP 连接超时尝试直连 `http://{beHost}:{bePort}/...`（重挂 `Authorization` 与同一 `label`）。
-   - **Step C（自动回退 `feHost:bePort`）**：若 Step B 发生连接超时或 `SocketException`（内网容器 IP 不可达），立即将主机名重写为 `http://{feHost}:{bePort}/...` 并携带**同一确定性 `label`** 重发，同时将该数据源标记为 `RewriteToFeHost` 缓存策略，后续批次直接命中零延迟！
+   - **Step B（直连 BE / 远端回环改写探测）**：若远端 FE 重定向至 `127.0.0.1:8040`（单机部署 `priority_networks=127.0.0.1`），绝不向客户端本机回环发送凭据，直接安全改写为 `http://{feHost}:{bePort}/...` 探测；否则使用 `1.5s` 超时探测 `http://{beHost}:{bePort}/...`（重挂 `Authorization` 与同一 `label`）。
+   - **Step C（自动回退 `feHost:bePort`）**：若 Step B 发生连接超时或 `SocketException`（内网容器 IP 不可达），立即将主机名重写为 `http://{feHost}:{bePort}/...` 并携带**同一确定性 `label`** 重发，成功后缓存 `RewriteToFeHost` 策略 10 分钟。
+   - **Step D（防火墙隔离 BE `:8040` 的 FE SQL 批量回退）**：若直连与 `feHost:bePort` 均因防火墙隔离不可达，抛出 `DorisBeUnreachableException`，由 `DorisTargetWriter` 缓存 10 分钟并无缝切换至 FE MySQL 协议（`:9030`）大块多行 `INSERT INTO ... WITH LABEL ... VALUES`（每条最多 5,000 行且 ≤ 2 MiB，与 Stream Load 保持相近的低 Rowset 版本数与确定性标签幂等）。
 4. **响应 JSON 严格判据**：解析返回 JSON：
    - `Status == "Success"`（且过滤比例未超 `MaxFilterRatio`）-> 成功；
    - `Status == "Label Already Exists"` 且 `ExistingJobStatus == "FINISHED"` -> 幂等重试成功；

@@ -57,6 +57,12 @@ public static class DataSourceEndpoints
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest);
 
+        group.MapPost("/databases", DiscoverDatabasesAsync)
+            .WithSummary("根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）")
+            .Produces<DiscoverDatabasesResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
         group.MapPost("/{id:guid}/test", TestSavedDataSourceAsync)
             .WithSummary("测试已保存数据源在指定运行环境下的连通性")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
@@ -262,6 +268,83 @@ public static class DataSourceEndpoints
             return EndpointConnectionResolver.MapDatabaseFailure(ex, ctx.DecryptedPassword);
         }
     }
+
+    private static async Task<IResult> DiscoverDatabasesAsync(
+        DiscoverDatabasesRequest request,
+        SynchronizerDbContext db,
+        IEnvironmentInterpolator interpolator,
+        ICredentialProtector protector,
+        IConnectionStringGuard connectionGuard,
+        IServiceProvider serviceProvider,
+        CancellationToken ct)
+    {
+        string? effectiveDatabaseName = string.IsNullOrWhiteSpace(request.DatabaseName)
+            ? ResolveBootstrapDatabase(request.Engine)
+            : request.DatabaseName.Trim();
+
+        if (string.IsNullOrWhiteSpace(effectiveDatabaseName))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Database name required",
+                detail: "Oracle 需先填写服务名 (Service Name) 后才能建立连接，请先手动输入服务名。");
+        }
+
+        var tempProfile = new DataSourceProfile();
+        // 编辑态未重新输入密码时，若传入了 ExistingDataSourceId，从本地元数据库复用其已加密凭据。
+        if (request.ExistingDataSourceId is { } existingId && string.IsNullOrEmpty(request.Password))
+        {
+            DataSourceProfile? saved = await db.DataSourceProfiles
+                .AsNoTracking()
+                .FirstOrDefaultAsync(d => d.Id == existingId, ct);
+            if (saved is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status404NotFound,
+                    title: "DataSource not found",
+                    detail: $"DataSource '{existingId}' does not exist.");
+            }
+
+            tempProfile.EncryptedPassword = saved.EncryptedPassword;
+            ApiDtoMapper.ApplyToEntity(request, tempProfile, protector, isUpdate: true);
+        }
+        else
+        {
+            ApiDtoMapper.ApplyToEntity(request, tempProfile, protector, isUpdate: false);
+        }
+
+        tempProfile.DatabaseName = effectiveDatabaseName;
+
+        (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveFromProfileAsync(
+            db, tempProfile, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (error is not null || ctx is null)
+        {
+            return error!;
+        }
+
+        IDbDialectSchemaProvider provider = serviceProvider.GetRequiredKeyedService<IDbDialectSchemaProvider>(ctx.Engine);
+        try
+        {
+            IReadOnlyList<string> databases = await provider.GetDatabasesAsync(ctx, ct);
+            return Results.Ok(new DiscoverDatabasesResponse { Databases = databases });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return EndpointConnectionResolver.MapDatabaseFailure(ex, ctx.DecryptedPassword);
+        }
+    }
+
+    /// <summary>
+    /// 在用户尚未填写数据库名时，为各引擎提供只读引导库用于建立初始握手连接（不放松 ConnectionStringGuard 校验）。
+    /// </summary>
+    private static string? ResolveBootstrapDatabase(DbEngine engine) => engine switch
+    {
+        DbEngine.SqlServer => "master",
+        DbEngine.Postgres => "postgres",
+        DbEngine.MySql or DbEngine.Doris => "information_schema",
+        DbEngine.Oracle => null,
+        _ => null
+    };
 
     private static async Task<IResult> TestSavedDataSourceAsync(
         Guid id,

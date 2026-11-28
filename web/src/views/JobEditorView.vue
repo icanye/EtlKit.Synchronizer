@@ -39,9 +39,13 @@ const manualParallelOverride = ref(false);
 const extraStages = ref<number[]>([1]);
 const tasks = ref<EditorTaskEntry[]>([]);
 const drawerShow = ref(false);
+const drawerMounted = ref(false);
+const drawerSessionKey = ref(0);
 const editingClientKey = ref<string | null>(null);
 const drawerTaskDraft = ref<UpsertSyncTableTaskRequest | null>(null);
 const schemaModalShow = ref(false);
+const schemaModalMounted = ref(false);
+const schemaModalKey = ref(0);
 const schemaPlanReq = ref<SchemaPlanRequest | null>(null);
 
 const form = reactive({
@@ -69,7 +73,8 @@ function normalizeTask(src: Partial<SyncTableTask | UpsertSyncTableTaskRequest>,
     targetSchema: src.targetSchema ?? null, targetTable: src.targetTable ?? '', syncMode: src.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: src.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: src.batchSize ?? currentEnvBatchSize.value,
     maxBatchBytes: src.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES, watermarkColumn: src.watermarkColumn ?? null,
-    lastWatermarkValue: preserveIdentity ? (src.lastWatermarkValue ?? null) : null, resetWatermark: false,
+    lastWatermarkValue: preserveIdentity ? (src.lastWatermarkValue ?? null) : null,
+    resetWatermark: preserveIdentity ? Boolean('resetWatermark' in src && src.resetWatermark) : false,
     logicalKeyColumns: [...(src.logicalKeyColumns ?? [])], columnMappings: (src.columnMappings ?? []).map((m) => ({ ...m })),
     oracleEmptyStringPolicy: src.oracleEmptyStringPolicy ?? 'RelaxColumnNullability',
     highPrecisionNumericPolicy: src.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
@@ -118,13 +123,38 @@ async function initPage() {
 function openNewTask(stage: number) {
   editingClientKey.value = null;
   drawerTaskDraft.value = normalizeTask({ executionStage: stage }, false);
+  drawerSessionKey.value += 1;
+  drawerMounted.value = true;
   drawerShow.value = true;
 }
 
 function openEditTask(entry: EditorTaskEntry) {
   editingClientKey.value = entry.clientKey;
-  drawerTaskDraft.value = { ...entry.data };
+  drawerTaskDraft.value = normalizeTask(entry.data, true);
+  drawerSessionKey.value += 1;
+  drawerMounted.value = true;
   drawerShow.value = true;
+}
+
+function handleTaskDrawerAfterLeave() {
+  if (!drawerShow.value) {
+    drawerMounted.value = false;
+    drawerTaskDraft.value = null;
+  }
+}
+
+function openSchemaModal(req: SchemaPlanRequest) {
+  schemaPlanReq.value = req;
+  schemaModalKey.value += 1;
+  schemaModalMounted.value = true;
+  schemaModalShow.value = true;
+}
+
+function handleSchemaModalAfterLeave() {
+  if (!schemaModalShow.value) {
+    schemaModalMounted.value = false;
+    schemaPlanReq.value = null;
+  }
 }
 
 function handleDrawerSave(updated: UpsertSyncTableTaskRequest) {
@@ -153,7 +183,7 @@ function cloneTask(entry: EditorTaskEntry) {
 }
 
 function openSchemaPreviewFromTask(task: UpsertSyncTableTaskRequest) {
-  schemaPlanReq.value = {
+  openSchemaModal({
     sourceDataSourceId: task.sourceDataSourceId, sourceSchema: task.sourceSchema ?? null, sourceTable: task.sourceTable ?? '',
     targetDataSourceId: task.targetDataSourceId, targetSchema: task.targetSchema ?? null, targetTable: task.targetTable ?? '',
     environmentKey: form.environmentKey || null, syncMode: task.syncMode ?? 'FullOverwrite',
@@ -161,8 +191,7 @@ function openSchemaPreviewFromTask(task: UpsertSyncTableTaskRequest) {
     logicalKeyColumns: [...(task.logicalKeyColumns ?? [])], columnMappings: (task.columnMappings ?? []).map((m) => ({ ...m })),
     oracleEmptyStringPolicy: task.oracleEmptyStringPolicy ?? 'RelaxColumnNullability',
     highPrecisionNumericPolicy: task.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
-  };
-  schemaModalShow.value = true;
+  });
 }
 
 function buildPayload(): UpsertSyncJobRequest | null {
@@ -279,8 +308,24 @@ onUnmounted(() => uiStore.setBreadcrumbLabel(null));
       </div>
     </NSpin>
 
-    <TaskConfigDrawer v-model:show="drawerShow" :task="drawerTaskDraft" :environment-key="form.environmentKey" :default-batch-size="currentEnvBatchSize" @save="handleDrawerSave" @preview-ddl="(req) => { schemaPlanReq = req; schemaModalShow = true; }" />
-    <SchemaPlanModal v-model:show="schemaModalShow" :request="schemaPlanReq" />
+    <TaskConfigDrawer
+      v-if="drawerMounted"
+      :key="drawerSessionKey"
+      v-model:show="drawerShow"
+      :task="drawerTaskDraft"
+      :environment-key="form.environmentKey"
+      :default-batch-size="currentEnvBatchSize"
+      @save="handleDrawerSave"
+      @preview-ddl="openSchemaModal"
+      @after-leave="handleTaskDrawerAfterLeave"
+    />
+    <SchemaPlanModal
+      v-if="schemaModalMounted"
+      :key="schemaModalKey"
+      v-model:show="schemaModalShow"
+      :request="schemaPlanReq"
+      @after-leave="handleSchemaModalAfterLeave"
+    />
   </div>
 </template>
 

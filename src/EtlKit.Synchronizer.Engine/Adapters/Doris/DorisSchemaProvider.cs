@@ -63,6 +63,43 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
             : $"{QuoteIdentifier(schemaName)}.{QuoteIdentifier(tableName)}";
     }
 
+    /// <summary>列出当前 Apache Doris FE 上当前账号可见的数据库清单（过滤内部元数据库并剥离旧版集群前缀）。</summary>
+    public async Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        await using var conn = new MySqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new MySqlCommand("SHOW DATABASES;", conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        };
+
+        var databases = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(0)) continue;
+            string rawName = reader.GetString(0);
+            // Doris 1.x/部分 2.x 集群返回 "default_cluster:db_name"，此处剥离集群前缀返回纯库名。
+            int colonIdx = rawName.IndexOf(':');
+            string name = colonIdx >= 0 ? rawName[(colonIdx + 1)..] : rawName;
+            if (string.IsNullOrWhiteSpace(name) ||
+                name.Equals("information_schema", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("__internal_schema", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            databases.Add(name);
+        }
+
+        databases.Sort(StringComparer.OrdinalIgnoreCase);
+        return databases;
+    }
+
     /// <summary>
     /// 测试 Doris FE MySQL 协议连接，并通过 <c>SHOW BACKENDS</c> 探测存活 BE 节点数与推荐副本数。
     /// </summary>

@@ -107,6 +107,55 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
         }
     }
 
+    /// <summary>
+    /// 探查当前 Oracle 连接可见的开放 PDB 或当前服务名（Oracle Easy Connect 需先提供初始服务名建连）。
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        await using var conn = new OracleConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        var databases = new List<string>();
+        try
+        {
+            await using var pdbCmd = new OracleCommand(
+                "SELECT NAME FROM V$PDBS WHERE OPEN_MODE LIKE 'READ%' ORDER BY NAME",
+                conn)
+            {
+                CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+            };
+            await using var reader = await pdbCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    databases.Add(reader.GetString(0));
+                }
+            }
+        }
+        catch (OracleException)
+        {
+            // 普通应用账号无 V$PDBS 动态视图权限时，回退返回当前会话连接的服务名。
+            await using var svcCmd = new OracleCommand(
+                "SELECT SYS_CONTEXT('USERENV', 'SERVICE_NAME') FROM DUAL",
+                conn)
+            {
+                CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+            };
+            string? currentService = Convert.ToString(await svcCmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            if (!string.IsNullOrWhiteSpace(currentService))
+            {
+                databases.Add(currentService.Trim());
+            }
+        }
+
+        return databases;
+    }
+
     /// <summary>列出指定 Owner 下的全部可见关系表摘要。</summary>
     public async Task<IReadOnlyList<TableSummary>> GetTablesAsync(
         ResolvedConnectionContext connection,

@@ -50,13 +50,14 @@
 
 ## 4. Apache Doris (MySQL 协议读 + HTTP Stream Load 写) 关键细节
 
-1. **严禁逐行或小批 SQL `INSERT`**：高频 SQL `INSERT` 会在 BE 产生海量 Rowset 版本，迅速触发 `-235 Too many versions` 导致集群拒绝写入。所有数据写入统一走 HTTP `PUT /api/{db}/{table}/_stream_load`。
+1. **严禁逐行或小批 SQL `INSERT`**：高频小批 SQL `INSERT` 会在 BE 产生海量 Rowset 版本，迅速触发 `-235 Too many versions` 导致集群拒绝写入。所有数据写入优先走 HTTP `PUT /api/{db}/{table}/_stream_load`（注意 `merge_type` 仅允许 `APPEND`/`DELETE`/`MERGE`，**严禁发送 `UPSERT`**；对 `UNIQUE KEY` 表而言 `merge_type: APPEND` 即原生按主键幂等 Upsert）。
 2. **`307` 重定向丢鉴权与 `StreamContent` 关流 Bug**：
    - 必须从 `IHttpClientFactory` 获取 `AllowAutoRedirect = false` 的 `"DorisStreamLoad"` 客户端。
    - **禁止使用 `StreamContent` 承载需要跨 `307` 跳转重发的载荷**：首次 `HttpRequestMessage.Dispose()` 会连带关闭内部 `Stream`。必须将 NDJSON 序列化进字节缓冲区并包装为 **`ReadOnlyMemoryContent`**。
-3. **Docker / NAT 内网 BE 地址 `1.5s` 自适应回退**：
+3. **Docker / NAT / 远端防火墙 BE 端口不可达的四阶自适应回退**：
    - 向 FE `:8030` 发送带 `Expect: 100-continue` 的 `PUT` 后，解析 `307` 响应头 `Location: http://{beHost}:{bePort}/...`。
-   - 先查 `BeHostMap`；未配置时校验 `beHost` 非危险元数据地址（拒绝 `169.254.169.254` 等），以 `1.5s` 连接超时探测 `beHost:bePort`；若连接超时或 `SocketException`，自动改写为 `http://{feHost}:{bePort}/...` 并重挂 `Authorization: Basic ...` 与**同一个确定性 `label`**（`etlkit_{taskId:N}_{runId:N}_{batchSequence}`），成功后缓存该路由策略 10 分钟。
+   - 先查 `BeHostMap`；若远端 FE 返回 `127.0.0.1:8040`（单机 `priority_networks=127.0.0.1`），安全护栏严禁发往客户端本机回环，直接改写为 `http://{feHost}:{bePort}/...` 探测；其余情况先校验非云元数据 SSRF 地址（拒绝 `169.254.169.254`），以 `1.5s` 超时探测 `beHost:bePort`，失败后改写 `feHost:bePort` 并携带**同一确定性 `label`** 重发。
+   - **防火墙未开放 BE `:8040` 的兜底回退**：若直连与 `feHost:bePort` 探测均因网络超时/拒绝失败，`DorisStreamLoadClient` 抛出 `DorisBeUnreachableException`，由 `DorisTargetWriter` 缓存 10 分钟并无缝切换至 FE MySQL 协议（`:9030`）大块多行 `INSERT INTO ... WITH LABEL ... VALUES`（每条最多 5,000 行且 ≤ 2 MiB，与 Stream Load 保持相近的低 Rowset 版本数与确定性标签幂等）。
    - **DI 构造函数二义性避坑**：`DorisStreamLoadClient` 同时提供生产用 `IHttpClientFactory` 构造函数与单元测试用 `HttpClient` 构造函数；在 `EngineServiceCollectionExtensions` 中必须使用显式工厂委托 `services.AddSingleton<DorisStreamLoadClient>(sp => new DorisStreamLoadClient(sp.GetRequiredService<IHttpClientFactory>(), sp.GetRequiredService<ILogger<DorisStreamLoadClient>>()))` 注册，切勿仅靠 `[ActivatorUtilitiesConstructor]` 搭配 `AddSingleton<DorisStreamLoadClient>()`（`ServiceProvider` 校验会因 `AddHttpClient` 同时注册了 `HttpClient` 而报构造二义性异常）。
 4. **HTTP `200 OK` 假阳性校验**：
    - 反序列化返回 JSON，检查 `Status`：
@@ -101,3 +102,6 @@
    );
    ```
    绝不使用二参数 `setval(seq, COALESCE(MAX(id), 0))`，因为空表传入 `0` 会触发 `MINVALUE 1` 越界异常（`22023`）。
+4. **系统目录探查两大陷阱（`42P08` 与 `int2vector` 0 起始下标）**：
+   - `GetTablesAsync` 中可空 `@schema` 参数必须显式指定 `NpgsqlDbType.Text`（`cmd.Parameters.Add("@schema", NpgsqlDbType.Text).Value = (object?)filterSchema ?? DBNull.Value`），否则传入 `DBNull.Value` 时 PostgreSQL 无法推断 `(@schema IS NULL OR ...)` 的参数类型并抛出 `42P08: could not determine data type of parameter $1`。
+   - `pg_catalog.pg_index.indkey` 是 **0 起始下标**的 `int2vector`，直接 `array_position(i.indkey, a.attnum)` 会导致第一主键列返回 `0` 而被误判为非主键；必须使用 `CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)` 保证严格的 1 起始主键序号。

@@ -282,6 +282,37 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
         Assert.Equal(HttpStatusCode.NoContent, deleteResp.StatusCode);
     }
 
+    /// <summary>
+    /// 测试 POST /api/datasources/databases 校验：Oracle 未填服务名返回 400；编辑态传入不存在的 ExistingDataSourceId 返回 404。
+    /// </summary>
+    [Fact]
+    public async Task DiscoverDatabases_ShouldValidateOracleServiceNameAndExistingId()
+    {
+        var oracleReq = new DiscoverDatabasesRequest
+        {
+            Engine = DbEngine.Oracle,
+            Host = "127.0.0.1",
+            Port = 1521,
+            DatabaseName = "",
+            Username = "system"
+        };
+        var oracleResp = await _client.PostAsJsonAsync("/api/datasources/databases", oracleReq);
+        Assert.Equal(HttpStatusCode.BadRequest, oracleResp.StatusCode);
+
+        var missingIdReq = new DiscoverDatabasesRequest
+        {
+            ExistingDataSourceId = Guid.NewGuid(),
+            Engine = DbEngine.SqlServer,
+            Host = "127.0.0.1",
+            Port = 1433,
+            DatabaseName = "",
+            Username = "sa",
+            Password = null
+        };
+        var missingResp = await _client.PostAsJsonAsync("/api/datasources/databases", missingIdReq);
+        Assert.Equal(HttpStatusCode.NotFound, missingResp.StatusCode);
+    }
+
     private async Task<DataSourceResponse> CreateDataSourceHelperAsync(string name, DbEngine engine, int port)
     {
         var req = new UpsertDataSourceRequest

@@ -60,6 +60,28 @@ public class UpsertDataSourceRequest
 }
 
 /// <summary>
+/// 探查数据库服务器上可见数据库名清单的请求（支持未落盘配置与编辑态复用既有加密密码）。
+/// </summary>
+public sealed class DiscoverDatabasesRequest : UpsertDataSourceRequest
+{
+    /// <summary>
+    /// 编辑已有数据源时传入的数据源 ID：当 <see cref="UpsertDataSourceRequest.Password"/> 留空时自动复用库中已加密密码。
+    /// </summary>
+    public Guid? ExistingDataSourceId { get; init; }
+}
+
+/// <summary>
+/// 数据库服务器上可见数据库（或 Oracle 服务/PDB）名称清单响应。
+/// </summary>
+public sealed class DiscoverDatabasesResponse
+{
+    /// <summary>
+    /// 探查到的可选数据库名列表。
+    /// </summary>
+    public IReadOnlyList<string> Databases { get; init; } = [];
+}
+
+/// <summary>
 /// 已保存数据源连通性测试的可选覆盖请求。
 /// </summary>
 public sealed class TestSavedDataSourceRequest

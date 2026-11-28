@@ -222,11 +222,11 @@ flowchart LR
 
 | `AGENTS.md` 护栏 | 前端精确落地 | 归属组件 |
 | :--- | :--- | :--- |
-| **3.1 零裸连接串与参数白名单** | 仅结构化字段；按引擎白名单联想并即时阻断 24+ 高危键与非法连接字符 | `DataSourceFormDrawer`, `DriverOptionsForm` |
-| **3.2 密码只写脱敏** | 编辑态留空显示占位提示、未改传 `password: null`；绝不回填 `"******"` | `DataSourceFormDrawer` |
-| **3.3 MySQL `LOCAL INFILE` 门控** | 默认折叠关闭，开启弹出 1 句安全警示；Doris 彻底隐藏 | `DriverOptionsForm` |
+| **3.1 零裸连接串与参数白名单** | 仅结构化字段；按引擎白名单联想并即时阻断 24+ 高危键与非法连接字符 | `DataSourceFormDrawer`, `CommonDriverCollapse`, `engines/*FormView` |
+| **3.2 密码只写脱敏** | 编辑态留空显示占位提示、未改传 `password: null`；绝不回填 `"******"` | `BaseConnectionFields`, `engineFormModel.ts` |
+| **3.3 MySQL `LOCAL INFILE` 门控** | 默认折叠关闭，开启弹出 1 句安全警示；Doris 专属视图彻底不渲染 | `engines/MySqlFormView.vue`, `engines/DorisFormView.vue` |
 | **3.4 过滤 SQL 防注入** | `parameterizedFilterSql` 禁止 `WHERE` 及 `;`/注释/DDL/DML 关键字 | `TaskConfigDrawer` |
-| **3.5 Doris 307 / NAT 自适应** | 展示 `8030`/`8040`/`1500ms` 默认回退说明、可选 `beHostMap` 与 BE 测通能力标签 | `DriverOptionsForm`, `DataSourcesView` |
+| **3.5 Doris 307 / NAT 自适应** | 展示 `8030`/`8040`/`1500ms` 默认回退说明、可选 `beHostMap` 与 BE 测通能力标签 | `engines/DorisFormView.vue`, `DataSourcesView` |
 | **3.6 仅限 `GET` / `POST`** | `openapi-fetch` 中间件代码级断言拦截非 `GET`/`POST` 请求 | `src/api/client.ts` |
 | **4.1 五库主键自增保真与校准** | 列映射标注 `PK`/`AutoInc`/`ALWAYS`；运行详情专列回显 `autoIncrementReseededTo` | `ColumnMappingTable`, `RunDetailView` |
 | **4.2 `FullOverwrite` 影子表切换** | 选中全量覆盖时标注影子表原子置换保障，避免误解生产表预清空 | `TaskConfigDrawer` |
@@ -291,9 +291,18 @@ web/
         │   ├── SyncModeBadge.vue            # 统一中文 SyncMode 徽章
         │   └── VarInsertInput.vue           # ${VAR} 变量快捷插入输入框
         ├── datasources/
+        │   ├── BaseConnectionFields.vue     # 通用结构化基础连接字段区块（绑定当前引擎独立 ViewModel）
+        │   ├── CommonDriverCollapse.vue     # 通用超时/批次/SSL 与引擎白名单扩展参数折叠面板
         │   ├── ConnectionTestResultBar.vue  # 连接测通结果与 Doris/MySQL capabilities 回显条
-        │   ├── DataSourceFormDrawer.vue     # 结构化数据源表单抽屉（零裸连接串 + 只写密码）
-        │   └── DriverOptionsForm.vue        # 按 DbEngine 动态裁剪的安全驱动参数表单
+        │   ├── DataSourceFormDrawer.vue     # 结构化数据源抽屉（可检索引擎下拉、编辑锁类型、禁用遮罩误关）
+        │   ├── engineFormModel.ts           # 五库独立强类型 ViewModel 工厂、水合器、校验器与序列化器
+        │   └── engines/                     # 五库专属表单视图与注册表（按类型销毁重建，零共享实例）
+        │       ├── registry.ts
+        │       ├── SqlServerFormView.vue
+        │       ├── MySqlFormView.vue
+        │       ├── DorisFormView.vue
+        │       ├── OracleFormView.vue
+        │       └── PostgresFormView.vue
         ├── jobs/
         │   ├── ColumnMappingTable.vue       # 列映射、PK/自增/ALWAYS 标记与类型覆盖表
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 熔断弹窗

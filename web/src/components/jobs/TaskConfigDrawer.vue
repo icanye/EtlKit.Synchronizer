@@ -33,6 +33,7 @@ const emit = defineEmits<{
   'update:show': [value: boolean];
   save: [task: UpsertSyncTableTaskRequest];
   'preview-ddl': [request: SchemaPlanRequest];
+  'after-leave': [];
 }>();
 
 const message = useMessage();
@@ -201,7 +202,8 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
 </script>
 
 <template>
-  <NDrawer :show="show" :width="680" placement="right" @update:show="(v) => emit('update:show', v)">
+  <!-- 表单抽屉禁止点击遮罩关闭（mask-closable=false），避免误点空白丢失列映射配置 -->
+  <NDrawer :show="show" :width="680" placement="right" :mask-closable="false" :close-on-esc="false" @update:show="(v) => emit('update:show', v)" @after-leave="emit('after-leave')">
     <NDrawerContent :title="draft.id ? '编辑表同步任务' : '添加表同步任务'" closable>
       <div class="drawer-sections">
         <section class="drawer-sec">

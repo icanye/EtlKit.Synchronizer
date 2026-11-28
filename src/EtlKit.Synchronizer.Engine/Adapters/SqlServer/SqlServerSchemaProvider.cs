@@ -93,6 +93,40 @@ public sealed class SqlServerSchemaProvider : IDbDialectSchemaProvider
         }
     }
 
+    /// <summary>列出当前 SQL Server 实例中处于在线状态的数据库清单（用户库优先，排除 tempdb/model/msdb）。</summary>
+    public async Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        // 仅返回 state = 0 (ONLINE) 且具备访问权限的数据库，业务库排在 master 之前方便下拉选择。
+        const string sql = """
+            SELECT name
+            FROM sys.databases
+            WHERE state = 0
+              AND name NOT IN ('tempdb', 'model', 'msdb')
+              AND HAS_DBACCESS(name) = 1
+            ORDER BY CASE WHEN name = 'master' THEN 1 ELSE 0 END, name;
+            """;
+
+        await using var conn = new SqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new SqlCommand(sql, conn) { CommandTimeout = connection.EffectiveCommandTimeoutSeconds };
+
+        var databases = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (!reader.IsDBNull(0))
+            {
+                databases.Add(reader.GetString(0));
+            }
+        }
+
+        return databases;
+    }
+
     /// <summary>列出指定 Schema 下的所有用户表及估算行数。</summary>
     public async Task<IReadOnlyList<TableSummary>> GetTablesAsync(
         ResolvedConnectionContext connection,

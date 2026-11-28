@@ -31,6 +31,16 @@ public interface IDbDialectSchemaProvider
         ResolvedConnectionContext connection,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// 探查目标数据库服务器上当前账号可见的数据库（或 Catalog / Oracle PDB 服务）名称清单，供前端配置数据源时下拉检索。
+    /// </summary>
+    /// <param name="connection">已解析并通过安全白名单校验的连接上下文（未填库名时由端点层填充引擎只读引导库）。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>按可用性与名称排序的数据库名只读列表。</returns>
+    Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default);
+
     /// <summary>列出指定 <paramref name="schemaName"/>（为空时使用连接默认 Schema/库）下的所有用户表清单。</summary>
     /// <param name="connection">目标数据源连接上下文。</param>
     /// <param name="schemaName">可选的过滤 Schema 名称。</param>

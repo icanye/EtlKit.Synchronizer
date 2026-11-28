@@ -603,6 +603,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/datasources/databases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/datasources/databases · 根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）
+         * @description 根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DiscoverDatabasesRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DiscoverDatabasesResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/datasources/{id}/test": {
         parameters: {
             query?: never;
@@ -1525,6 +1586,24 @@ export interface components {
         };
         /** @enum {unknown} */
         DbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres";
+        DiscoverDatabasesRequest: {
+            /** Format: uuid */
+            existingDataSourceId?: string | null;
+            name?: string;
+            engine?: components["schemas"]["DbEngine"];
+            host?: string;
+            /** Format: int32 */
+            port?: number;
+            databaseName?: string;
+            defaultSchema?: string | null;
+            username?: string;
+            password?: string | null;
+            environmentKey?: string | null;
+            options?: components["schemas"]["DriverProfileOptionsDto2"];
+        };
+        DiscoverDatabasesResponse: {
+            databases?: string[];
+        };
         DorisDriverOptionsDto: {
             /** Format: int32 */
             feHttpPort?: number;

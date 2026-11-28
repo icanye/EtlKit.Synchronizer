@@ -37,6 +37,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:show': [value: boolean];
   applied: [plan: SchemaPlanResponse];
+  'after-leave': [];
 }>();
 
 const message = useMessage();
@@ -129,7 +130,7 @@ watch(
 </script>
 
 <template>
-  <NModal :show="show" preset="card" :mask-closable="!applying" style="width: 720px; max-width: 94vw" @update:show="(v) => emit('update:show', v)">
+  <NModal :show="show" preset="card" :mask-closable="false" :close-on-esc="!applying" style="width: 720px; max-width: 94vw" @update:show="(v) => emit('update:show', v)" @after-leave="emit('after-leave')">
     <template #header>
       <div class="plan-header">
         <span class="plan-header__title">目标表 DDL 预览</span>

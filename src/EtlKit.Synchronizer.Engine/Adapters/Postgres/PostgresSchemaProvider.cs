@@ -7,6 +7,7 @@ using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace EtlKit.Synchronizer.Engine.Adapters.Postgres;
 
@@ -89,6 +90,38 @@ public sealed class PostgresSchemaProvider : IDbDialectSchemaProvider
         }
     }
 
+    /// <summary>列出当前 PostgreSQL 实例中允许连接的非模板数据库清单（业务库排在 postgres 之前）。</summary>
+    public async Task<IReadOnlyList<string>> GetDatabasesAsync(
+        ResolvedConnectionContext connection,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        const string sql = """
+            SELECT datname
+            FROM pg_catalog.pg_database
+            WHERE datistemplate = false
+              AND datallowconn = true
+            ORDER BY CASE WHEN datname = 'postgres' THEN 1 ELSE 0 END, datname;
+            """;
+
+        await using var conn = new NpgsqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(sql, conn) { CommandTimeout = connection.EffectiveCommandTimeoutSeconds };
+
+        var databases = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (!reader.IsDBNull(0))
+            {
+                databases.Add(reader.GetString(0));
+            }
+        }
+
+        return databases;
+    }
+
     /// <summary>列出指定 Schema 下的所有用户普通表与分区主表。</summary>
     public async Task<IReadOnlyList<TableSummary>> GetTablesAsync(
         ResolvedConnectionContext connection,
@@ -114,7 +147,8 @@ public sealed class PostgresSchemaProvider : IDbDialectSchemaProvider
         await using var conn = new NpgsqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(sql, conn) { CommandTimeout = connection.EffectiveCommandTimeoutSeconds };
-        cmd.Parameters.AddWithValue("@schema", (object?)filterSchema ?? DBNull.Value);
+        // 必须显式指定 NpgsqlDbType.Text：当 filterSchema 为 null 时，无类型 DBNull 会使 PostgreSQL 无法推断 (@schema IS NULL OR ...) 中的参数类型并抛出 42P08。
+        cmd.Parameters.Add("@schema", NpgsqlDbType.Text).Value = (object?)filterSchema ?? DBNull.Value;
 
         var list = new List<TableSummary>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -159,8 +193,13 @@ public sealed class PostgresSchemaProvider : IDbDialectSchemaProvider
             INNER JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
             LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
             LEFT JOIN LATERAL (
-                SELECT array_position(i.indkey, a.attnum) AS pk_ordinal
-                FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary LIMIT 1
+                -- pg_index.indkey 为 0 起始的 int2vector，直接调用 array_position 会导致首主键列返回 0 而被误判为非主键；
+                -- 使用 unnest(...) WITH ORDINALITY 可保证跨版本返回严格的 1 起始主键序号。
+                SELECT k.ord::int AS pk_ordinal
+                FROM pg_catalog.pg_index i
+                CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                WHERE i.indrelid = c.oid AND i.indisprimary AND k.attnum = a.attnum
+                LIMIT 1
             ) pk ON TRUE
             WHERE n.nspname = @schema AND c.relname = @table AND c.relkind IN ('r', 'p')
             ORDER BY a.attnum;
