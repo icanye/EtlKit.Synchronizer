@@ -383,8 +383,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/auth/shareable-users · 获取可供作业共享选择的已启用用户精简名单
-         * @description 获取可供作业共享选择的已启用用户精简名单
+         * /api/auth/shareable-users · 获取可用于作业共享授权的已启用成员最小列表（仅含 ID、用户名、展示名与角色）
+         * @description 获取可用于作业共享授权的已启用成员最小列表（仅含 ID、用户名、展示名与角色）
          */
         get: {
             parameters: {
@@ -641,8 +641,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/delete · 删除系统用户账号（禁止删除当前登录账号或最后一个启用管理员）
-         * @description 删除系统用户账号（禁止删除当前登录账号或最后一个启用管理员）
+         * /api/users/{id:guid}/delete · 删除系统用户账号（禁止删除当前登录账号、最后一个启用管理员或仍持有数据源/作业资产的账号）
+         * @description 删除系统用户账号（禁止删除当前登录账号、最后一个启用管理员或仍持有数据源/作业资产的账号）
          */
         post: {
             parameters: {
@@ -696,8 +696,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/users/{id:guid}/grants · 查询指定用户已获授权的同步作业清单（仅管理员）
-         * @description 查询指定用户已获授权的同步作业清单（仅管理员）
+         * /api/users/{id:guid}/grants · 查询指定用户当前被授予的全部同步作业共享授权清单（仅系统管理员可见）
+         * @description 查询指定用户当前被授予的全部同步作业共享授权清单（仅系统管理员可见）
          */
         get: {
             parameters: {
@@ -748,8 +748,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/grants/sync · 全量同步指定用户的同步作业授权清单（仅管理员）
-         * @description 全量同步指定用户的同步作业授权清单（仅管理员）
+         * /api/users/{id:guid}/grants/sync · 原子同步指定用户被授权的同步作业清单（对 Viewer 自动拒绝 Operate 级别）
+         * @description 原子同步指定用户被授权的同步作业清单（对 Viewer 自动拒绝 Operate 级别）
          */
         post: {
             parameters: {
@@ -762,7 +762,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["SyncUserGrantsRequest"];
+                    "application/json": components["schemas"]["SyncUserJobGrantsRequest"];
                 };
             };
             responses: {
@@ -811,8 +811,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/transfer-assets · 将指定用户名下的全部数据源与同步作业一键过户给接任者（仅管理员）
-         * @description 将指定用户名下的全部数据源与同步作业一键过户给接任者（仅管理员）
+         * /api/users/{id:guid}/transfer-assets · 单事务将指定用户名下全部数据源与同步作业一键过户给目标启用 Admin 或 Operator
+         * @description 单事务将指定用户名下全部数据源与同步作业一键过户给目标启用 Admin 或 Operator
          */
         post: {
             parameters: {
@@ -825,7 +825,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["TransferAssetsRequest"];
+                    "application/json": components["schemas"]["TransferUserAssetsRequest"];
                 };
             };
             responses: {
@@ -835,7 +835,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["TransferAssetsResponse"];
+                        "application/json": components["schemas"]["TransferUserAssetsResponse"];
                     };
                 };
                 /** @description Bad Request */
@@ -872,8 +872,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/environments · 获取所有运行环境配置列表
-         * @description 获取所有运行环境配置列表
+         * /api/environments · 获取所有运行环境配置列表（仅管理员与运维操作员可见）
+         * @description 获取所有运行环境配置列表（仅管理员与运维操作员可见）
          */
         get: {
             parameters: {
@@ -897,8 +897,8 @@ export interface paths {
         };
         put?: never;
         /**
-         * /api/environments · 创建新的运行环境配置
-         * @description 创建新的运行环境配置
+         * /api/environments · 创建新的运行环境配置（仅系统管理员可执行）
+         * @description 创建新的运行环境配置（仅系统管理员可执行）
          */
         post: {
             parameters: {
@@ -956,8 +956,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/environments/{key} · 按唯一 Key 获取单个运行环境详情
-         * @description 按唯一 Key 获取单个运行环境详情
+         * /api/environments/{key} · 按唯一 Key 获取单个运行环境详情（仅管理员与运维操作员可见）
+         * @description 按唯一 Key 获取单个运行环境详情（仅管理员与运维操作员可见）
          */
         get: {
             parameters: {
@@ -1008,8 +1008,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/environments/{key}/update · 按 Key 创建或更新运行环境变量与默认并发/批次参数
-         * @description 按 Key 创建或更新运行环境变量与默认并发/批次参数
+         * /api/environments/{key}/update · 按 Key 创建或更新运行环境变量与默认并发/批次参数（仅系统管理员可执行）
+         * @description 按 Key 创建或更新运行环境变量与默认并发/批次参数（仅系统管理员可执行）
          */
         post: {
             parameters: {
@@ -1062,8 +1062,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/environments/{key}/delete · 删除未被数据源或同步作业引用的环境配置
-         * @description 删除未被数据源或同步作业引用的环境配置
+         * /api/environments/{key}/delete · 删除未被数据源或同步作业引用的环境配置（仅系统管理员可执行）
+         * @description 删除未被数据源或同步作业引用的环境配置（仅系统管理员可执行）
          */
         post: {
             parameters: {
@@ -1117,13 +1117,13 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/datasources · 获取所有数据源列表（密码已脱敏，支持按数据库引擎筛选）
-         * @description 获取所有数据源列表（密码已脱敏，支持按数据库引擎筛选）
+         * /api/datasources · 获取当前用户可见的数据源列表（管理员全量，运维仅见自有及公共共享，密码已脱敏）
+         * @description 获取当前用户可见的数据源列表（管理员全量，运维仅见自有及公共共享，密码已脱敏）
          */
         get: {
             parameters: {
                 query?: {
-                    engine?: components["schemas"]["NullableOfDbEngine"];
+                    engine?: components["schemas"]["NullableOfDbEngine2"];
                 };
                 header?: never;
                 path?: never;
@@ -1144,8 +1144,8 @@ export interface paths {
         };
         put?: never;
         /**
-         * /api/datasources · 创建数据源（加密保存密码并预检连接参数白名单）
-         * @description 创建数据源（加密保存密码并预检连接参数白名单）
+         * /api/datasources · 创建数据源（绑定当前用户为所有者，仅管理员可设置公共共享范围或 LocalInfile 门控）
+         * @description 创建数据源（绑定当前用户为所有者，仅管理员可设置公共共享范围或 LocalInfile 门控）
          */
         post: {
             parameters: {
@@ -1178,6 +1178,15 @@ export interface paths {
                         "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
                 /** @description Conflict */
                 409: {
                     headers: {
@@ -1203,8 +1212,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/datasources/{id:guid} · 按 ID 获取单个数据源及强类型驱动参数详情
-         * @description 按 ID 获取单个数据源及强类型驱动参数详情
+         * /api/datasources/{id:guid} · 按 ID 获取单个可见数据源及强类型驱动参数详情
+         * @description 按 ID 获取单个可见数据源及强类型驱动参数详情
          */
         get: {
             parameters: {
@@ -1255,8 +1264,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/datasources/{id:guid}/update · 更新数据源配置（密码留空时保留原有加密凭据不变）
-         * @description 更新数据源配置（密码留空时保留原有加密凭据不变）
+         * /api/datasources/{id:guid}/update · 更新数据源配置（仅管理员或所有者可编辑，密码留空时保留原有加密凭据不变）
+         * @description 更新数据源配置（仅管理员或所有者可编辑，密码留空时保留原有加密凭据不变）
          */
         post: {
             parameters: {
@@ -1284,6 +1293,15 @@ export interface paths {
                 };
                 /** @description Bad Request */
                 400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -1327,8 +1345,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/datasources/{id:guid}/delete · 删除未被同步作业引用的数据源
-         * @description 删除未被同步作业引用的数据源
+         * /api/datasources/{id:guid}/delete · 删除未被同步作业引用的数据源（仅管理员或所有者可删除）
+         * @description 删除未被同步作业引用的数据源（仅管理员或所有者可删除）
          */
         post: {
             parameters: {
@@ -1347,6 +1365,15 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
                 };
                 /** @description Not Found */
                 404: {
@@ -1418,6 +1445,15 @@ export interface paths {
                         "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
                 /** @description Not Found */
                 404: {
                     headers: {
@@ -1479,6 +1515,15 @@ export interface paths {
                         "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
                 /** @description Not Found */
                 404: {
                     headers: {
@@ -1506,8 +1551,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/datasources/{id:guid}/test · 测试已保存数据源在指定运行环境下的连通性
-         * @description 测试已保存数据源在指定运行环境下的连通性
+         * /api/datasources/{id:guid}/test · 测试已保存可见数据源在指定运行环境下的连通性
+         * @description 测试已保存可见数据源在指定运行环境下的连通性
          */
         post: {
             parameters: {
@@ -1569,8 +1614,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/datasources/{id:guid}/tables · 列出指定数据源下的用户表清单
-         * @description 列出指定数据源下的用户表清单
+         * /api/datasources/{id:guid}/tables · 列出指定可见数据源下的用户表清单
+         * @description 列出指定可见数据源下的用户表清单
          */
         get: {
             parameters: {
@@ -1631,8 +1676,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/datasources/{id:guid}/tables/{tableName}/schema · 探查单表完整字段定义、主键序号、自增属性与当前最大自增值
-         * @description 探查单表完整字段定义、主键序号、自增属性与当前最大自增值
+         * /api/datasources/{id:guid}/tables/{tableName}/schema · 探查可见数据源单表完整字段定义、主键序号、自增属性与当前最大自增值
+         * @description 探查可见数据源单表完整字段定义、主键序号、自增属性与当前最大自增值
          */
         get: {
             parameters: {
@@ -1757,8 +1802,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/schema/apply · 在目标库执行经校验的建表或增量 ALTER TABLE 计划
-         * @description 在目标库执行经校验的建表或增量 ALTER TABLE 计划
+         * /api/schema/apply · 在目标库执行经校验的建表或增量 ALTER TABLE 计划（公共只读目标库返 403）
+         * @description 在目标库执行经校验的建表或增量 ALTER TABLE 计划（公共只读目标库返 403）
          */
         post: {
             parameters: {
@@ -1784,6 +1829,15 @@ export interface paths {
                 };
                 /** @description Bad Request */
                 400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -1825,8 +1879,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/jobs · 获取所有同步作业摘要、下次 Cron 计划触发时间与最近运行状态
-         * @description 获取所有同步作业摘要、下次 Cron 计划触发时间与最近运行状态
+         * /api/jobs · 获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态
+         * @description 获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态
          */
         get: {
             parameters: {
@@ -1850,8 +1904,8 @@ export interface paths {
         };
         put?: never;
         /**
-         * /api/jobs · 创建多表同步作业并实时热加载 Cron 调度计划
-         * @description 创建多表同步作业并实时热加载 Cron 调度计划
+         * /api/jobs · 创建多表同步作业（绑定当前用户为所有者、校验源/目标库权限）并热加载 Cron 调度计划
+         * @description 创建多表同步作业（绑定当前用户为所有者、校验源/目标库权限）并热加载 Cron 调度计划
          */
         post: {
             parameters: {
@@ -1884,6 +1938,24 @@ export interface paths {
                         "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
                 /** @description Conflict */
                 409: {
                     headers: {
@@ -1909,8 +1981,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/jobs/{id:guid} · 获取单个同步作业完整配置及所有分阶段子表任务
-         * @description 获取单个同步作业完整配置及所有分阶段子表任务
+         * /api/jobs/{id:guid} · 获取单个可见同步作业完整配置、内联数据源快照及所有分阶段子表任务
+         * @description 获取单个可见同步作业完整配置、内联数据源快照及所有分阶段子表任务
          */
         get: {
             parameters: {
@@ -1961,8 +2033,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/update · 更新同步作业及子表任务配置（默认保留既有增量水位线）并刷新调度器
-         * @description 更新同步作业及子表任务配置（默认保留既有增量水位线）并刷新调度器
+         * /api/jobs/{id:guid}/update · 更新同步作业及子表任务配置（仅管理员或作业所有者可执行，默认保留既有增量水位线）并刷新调度器
+         * @description 更新同步作业及子表任务配置（仅管理员或作业所有者可执行，默认保留既有增量水位线）并刷新调度器
          */
         post: {
             parameters: {
@@ -1990,6 +2062,15 @@ export interface paths {
                 };
                 /** @description Bad Request */
                 400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -2033,8 +2114,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/enabled · 快捷开启或暂停同步作业定时调度
-         * @description 快捷开启或暂停同步作业定时调度
+         * /api/jobs/{id:guid}/enabled · 快捷开启或暂停同步作业定时调度（需管理员、所有者或 Operate 授权）
+         * @description 快捷开启或暂停同步作业定时调度（需管理员、所有者或 Operate 授权）
          */
         post: {
             parameters: {
@@ -2058,6 +2139,15 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["SyncJobSummaryResponse"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
                 /** @description Not Found */
@@ -2087,8 +2177,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/delete · 删除无活跃运行实例的同步作业
-         * @description 删除无活跃运行实例的同步作业
+         * /api/jobs/{id:guid}/delete · 删除无活跃运行实例的同步作业（仅管理员或作业所有者可执行）
+         * @description 删除无活跃运行实例的同步作业（仅管理员或作业所有者可执行）
          */
         post: {
             parameters: {
@@ -2107,6 +2197,15 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
                 };
                 /** @description Not Found */
                 404: {
@@ -2144,8 +2243,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/trigger · 立即手动触发一次同步作业入队执行（支持可选运行环境覆盖）
-         * @description 立即手动触发一次同步作业入队执行（支持可选运行环境覆盖）
+         * /api/jobs/{id:guid}/trigger · 立即手动触发一次同步作业入队执行（需管理员、所有者或 Operate 授权）
+         * @description 立即手动触发一次同步作业入队执行（需管理员、所有者或 Operate 授权）
          */
         post: {
             parameters: {
@@ -2175,6 +2274,15 @@ export interface paths {
                 };
                 /** @description Bad Request */
                 400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -2216,8 +2324,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/jobs/{id:guid}/grants · 查询指定同步作业的授权成员列表
-         * @description 查询指定同步作业的授权成员列表
+         * /api/jobs/{id:guid}/grants · 获取指定同步作业的成员共享授权清单（仅系统管理员或作业所有者可查看）
+         * @description 获取指定同步作业的成员共享授权清单（仅系统管理员或作业所有者可查看）
          */
         get: {
             parameters: {
@@ -2261,8 +2369,8 @@ export interface paths {
         };
         put?: never;
         /**
-         * /api/jobs/{id:guid}/grants · 新增或更新同步作业的成员共享权限
-         * @description 新增或更新同步作业的成员共享权限
+         * /api/jobs/{id:guid}/grants · 为指定同步作业新增或更新成员共享授权（禁止授给管理员/所有者，Viewer 仅限 ReadOnly）
+         * @description 为指定同步作业新增或更新成员共享授权（禁止授给管理员/所有者，Viewer 仅限 ReadOnly）
          */
         post: {
             parameters: {
@@ -2275,7 +2383,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["UpsertSyncJobGrantRequest"];
+                    "application/json": components["schemas"]["UpsertJobGrantRequest"];
                 };
             };
             responses: {
@@ -2333,8 +2441,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/grants/{userId:guid}/delete · 移除指定成员对该同步作业的共享授权
-         * @description 移除指定成员对该同步作业的共享授权
+         * /api/jobs/{id:guid}/grants/{userId:guid}/delete · 撤销指定成员对同步作业的共享授权（仅系统管理员或作业所有者可执行）
+         * @description 撤销指定成员对同步作业的共享授权（仅系统管理员或作业所有者可执行）
          */
         post: {
             parameters: {
@@ -2391,8 +2499,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/jobs/{id:guid}/transfer-owner · 管理员将指定同步作业负责人过户给目标运维或管理员
-         * @description 管理员将指定同步作业负责人过户给目标运维或管理员
+         * /api/jobs/{id:guid}/transfer-owner · 系统管理员将单个同步作业所有权移交给指定启用的 Admin 或 Operator
+         * @description 系统管理员将单个同步作业所有权移交给指定启用的 Admin 或 Operator
          */
         post: {
             parameters: {
@@ -2427,15 +2535,6 @@ export interface paths {
                         "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
-                /** @description Forbidden */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/problem+json": components["schemas"]["ProblemDetails"];
-                    };
-                };
                 /** @description Not Found */
                 404: {
                     headers: {
@@ -2461,8 +2560,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/runs · 分页查询同步运行历史记录（支持按作业 ID 与运行状态筛选）
-         * @description 分页查询同步运行历史记录（支持按作业 ID 与运行状态筛选）
+         * /api/runs · 分页查询当前用户可见作业范围内的同步运行历史记录
+         * @description 分页查询当前用户可见作业范围内的同步运行历史记录
          */
         get: {
             parameters: {
@@ -2505,8 +2604,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/runs/active-count · 查询当前用户可见作业范围内的活跃运行数量
-         * @description 查询当前用户可见作业范围内的活跃运行数量
+         * /api/runs/active-count · 统计当前用户可见作业范围内处于排队或运行中的活跃实例数
+         * @description 统计当前用户可见作业范围内处于排队或运行中的活跃实例数
          */
         get: {
             parameters: {
@@ -2544,8 +2643,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * /api/runs/{runId:guid} · 查询单次运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情
-         * @description 查询单次运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情
+         * /api/runs/{runId:guid} · 查询单次可见运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情
+         * @description 查询单次可见运行的汇总指标及各子表实时读写行数、心跳与脱敏诊断详情
          */
         get: {
             parameters: {
@@ -2596,8 +2695,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/runs/{runId:guid}/cancel · 向排队或执行中的同步运行实例发送协作式取消信号
-         * @description 向排队或执行中的同步运行实例发送协作式取消信号
+         * /api/runs/{runId:guid}/cancel · 向排队或执行中的同步运行实例发送协作式取消信号（需管理员、所有者或 Operate 授权）
+         * @description 向排队或执行中的同步运行实例发送协作式取消信号（需管理员、所有者或 Operate 授权）
          */
         post: {
             parameters: {
@@ -2617,6 +2716,15 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["CancelRunResponse"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
                 /** @description Not Found */
@@ -2771,6 +2879,7 @@ export interface components {
             username?: string;
             password?: string | null;
             environmentKey?: string | null;
+            shareScope?: components["schemas"]["NullableOfDataSourceShareScope"];
             options?: components["schemas"]["DriverProfileOptionsDto2"];
         };
         DiscoverDatabasesResponse: {
@@ -2852,8 +2961,10 @@ export interface components {
         NullableOfCanonicalDataType: "Boolean" | "Int16" | "Int32" | "Int64" | "Int128" | "Float" | "Double" | "Decimal" | "String" | "Bytes" | "DateOnly" | "TimeOnly" | "DateTimeUnspecified" | "DateTimeUtc" | "Guid" | "Json" | null;
         /** @enum {unknown|null} */
         NullableOfDataSourceShareScope: "Private" | "SharedReadOnly" | "SharedReadWrite" | null;
-        /** @enum {unknown} */
+        /** @enum {unknown|null} */
         NullableOfDbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
+        /** @enum {unknown} */
+        NullableOfDbEngine2: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
         /** @enum {unknown|null} */
         NullableOfSyncRunStatus: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
         /** @enum {unknown} */
@@ -2883,13 +2994,6 @@ export interface components {
         };
         /** @enum {unknown} */
         ResourceAccessLevel: "ReadOnly" | "Operate" | "Owner" | "Admin";
-        ShareableUserResponse: {
-            /** Format: uuid */
-            id?: string;
-            username?: string;
-            displayName?: string;
-            role?: components["schemas"]["UserRole"];
-        };
         SchemaApplyRequest: {
             allowDestructive?: boolean;
             /** Format: uuid */
@@ -2960,6 +3064,13 @@ export interface components {
             username?: string;
             displayName?: string | null;
             password?: string;
+        };
+        ShareableUserResponse: {
+            /** Format: uuid */
+            id?: string;
+            username?: string;
+            displayName?: string;
+            role?: components["schemas"]["UserRole"];
         };
         SyncJobDetailResponse: {
             tasks?: components["schemas"]["SyncTableTaskResponse"][];
@@ -3190,8 +3301,8 @@ export interface components {
             oracleEmptyStringPolicy?: components["schemas"]["OracleEmptyStringPolicy"];
             highPrecisionNumericPolicy?: components["schemas"]["HighPrecisionNumericPolicy"];
         };
-        SyncUserGrantsRequest: {
-            grants?: components["schemas"]["UserGrantItemRequest"][];
+        SyncUserJobGrantsRequest: {
+            grants?: components["schemas"]["UserJobGrantItemRequest"][];
         };
         TableSchema: {
             engine?: components["schemas"]["DbEngine"];
@@ -3238,24 +3349,25 @@ export interface components {
             username?: string;
             password?: string | null;
             environmentKey?: string | null;
+            shareScope?: components["schemas"]["NullableOfDataSourceShareScope"];
             options?: components["schemas"]["DriverProfileOptionsDto2"];
         };
         TestSavedDataSourceRequest: {
             environmentKey?: string | null;
         } | null;
-        TransferAssetsRequest: {
+        TransferOwnerRequest: {
             /** Format: uuid */
             targetUserId?: string;
         };
-        TransferAssetsResponse: {
+        TransferUserAssetsRequest: {
+            /** Format: uuid */
+            targetUserId?: string;
+        };
+        TransferUserAssetsResponse: {
             /** Format: int32 */
             transferredDataSources?: number;
             /** Format: int32 */
             transferredJobs?: number;
-        };
-        TransferOwnerRequest: {
-            /** Format: uuid */
-            targetUserId?: string;
         };
         TriggerJobRequest: {
             environmentKey?: string | null;
@@ -3279,16 +3391,6 @@ export interface components {
             shareScope?: components["schemas"]["NullableOfDataSourceShareScope"];
             options?: components["schemas"]["DriverProfileOptionsDto2"];
         };
-        UpsertSyncJobGrantRequest: {
-            /** Format: uuid */
-            userId?: string;
-            permission?: components["schemas"]["SyncJobGrantPermission"];
-        };
-        UserGrantItemRequest: {
-            /** Format: uuid */
-            syncJobId?: string;
-            permission?: components["schemas"]["SyncJobGrantPermission"];
-        };
         UpsertEnvironmentRequest: {
             key?: string | null;
             name?: string;
@@ -3302,6 +3404,11 @@ export interface components {
             maxParallelTables?: number;
             /** Format: int32 */
             defaultCommandTimeoutSeconds?: number;
+        };
+        UpsertJobGrantRequest: {
+            /** Format: uuid */
+            userId?: string;
+            permission?: components["schemas"]["SyncJobGrantPermission"];
         };
         UpsertSyncJobRequest: {
             name?: string;
@@ -3347,6 +3454,11 @@ export interface components {
             columnMappings?: components["schemas"]["ColumnMapping"][];
             oracleEmptyStringPolicy?: components["schemas"]["OracleEmptyStringPolicy"];
             highPrecisionNumericPolicy?: components["schemas"]["HighPrecisionNumericPolicy"];
+        };
+        UserJobGrantItemRequest: {
+            /** Format: uuid */
+            syncJobId?: string;
+            permission?: components["schemas"]["SyncJobGrantPermission"];
         };
         /** @enum {unknown} */
         UserRole: "Admin" | "Operator" | "Viewer";
