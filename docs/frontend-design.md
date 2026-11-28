@@ -1,9 +1,9 @@
 # Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
 
-本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 29 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 40 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
 
 > [!NOTE]
-> **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档与 6 屏 Google Stitch 终稿完成实现，并通过 `npm run type-check`、`npm run build` 及后端 `dotnet test`（47/47）全量回归验证。
+> **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 用户管理落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E 及后端 `dotnet test`（146/146）全量回归验证。
 
 ---
 
@@ -106,9 +106,9 @@ flowchart LR
 
 ---
 
-## 4. 后端 29 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
+## 4. 后端 40 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
 
-全站 29 个后端端点均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+全站 40 个后端入口（含 39 个 OpenAPI 端点与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
 
 | 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
 | :--- | :--- | :--- | :--- | :--- |
