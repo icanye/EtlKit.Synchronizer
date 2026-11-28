@@ -2,18 +2,24 @@
 import { computed, h, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
-  NAlert, NButton, NDataTable, NEmpty, NInput, NPopover, NSelect, NSpace, NSwitch, NTooltip,
+  NButton, NDataTable, NEmpty, NInput, NPopover, NSelect, NSpace, NSwitch, NTag, NTooltip,
   type DataTableColumns, useDialog, useMessage,
 } from 'naive-ui';
-import { ChevronDown, Eye, History, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
+import { ChevronDown, Eye, History, Pencil, Play, Plus, RefreshCw, Search, Share2, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { SyncJobSummaryResponse } from '@/api/types';
 import { formatDateTime, formatRelativeTime } from '@/composables/useFormatters';
+import {
+  canEditResource,
+  canOperateResource,
+  canShareResource,
+} from '@/constants/auth';
 import { useAuthStore } from '@/stores/auth';
 import { useEnvironmentStore } from '@/stores/environments';
 import { useHealthStore } from '@/stores/health';
 import EnvTag from '@/components/common/EnvTag.vue';
 import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
+import JobShareModal from '@/components/jobs/JobShareModal.vue';
 
 /**
  * 同步作业列表（默认控制台首页 /jobs，Screen 3）：
@@ -30,6 +36,7 @@ const canWrite = computed(() => authStore.canWrite);
 
 const jobs = ref<SyncJobSummaryResponse[]>([]);
 const loading = ref(false);
+const scopeFilter = ref<'ALL' | 'MINE' | 'SHARED'>('ALL');
 const keyword = ref('');
 const envFilter = ref<string | null>(null);
 const togglingId = ref<string | null>(null);
@@ -37,19 +44,55 @@ const triggeringId = ref<string | null>(null);
 /** 受控记录当前展开环境覆盖触发浮层的作业 ID，点击任意触发项后立即关闭（BUG-FE-10） */
 const openTriggerPopoverId = ref<string | null>(null);
 
-const envFilterOptions = computed(() => [
-  { label: '全部环境', value: '__ALL__' },
-  ...envStore.items.map((e) => ({ label: `${e.key} · ${e.name ?? ''}`, value: e.key ?? '' })),
-]);
+// 作业共享弹窗独立实例控制
+const shareModalShow = ref(false);
+const shareModalMounted = ref(false);
+const shareModalKey = ref(0);
+const sharingJob = ref<SyncJobSummaryResponse | null>(null);
+
+const isOwnedByMe = (job: SyncJobSummaryResponse) =>
+  Boolean(authStore.user?.id && job.ownerUserId && job.ownerUserId === authStore.user.id);
+
+const isSharedToMe = (job: SyncJobSummaryResponse) =>
+  !isOwnedByMe(job) && (job.effectiveAccess === 'Operate' || job.effectiveAccess === 'ReadOnly');
+
+const envFilterOptions = computed(() => {
+  if (canWrite.value && envStore.items.length > 0) {
+    return [
+      { label: '全部环境', value: '__ALL__' },
+      ...envStore.items.map((e) => ({ label: `${e.key} · ${e.name ?? ''}`, value: e.key ?? '' })),
+    ];
+  }
+  // Viewer 禁止调用 /api/environments，直接从已授权作业列表提取环境筛选项，确保零 403。
+  const keys = Array.from(new Set(jobs.value.map((j) => j.environmentKey).filter((k): k is string => Boolean(k))));
+  return [{ label: '全部环境', value: '__ALL__' }, ...keys.map((k) => ({ label: k, value: k }))];
+});
 
 const filteredJobs = computed(() => {
   const q = keyword.value.trim().toLowerCase();
   const env = envFilter.value && envFilter.value !== '__ALL__' ? envFilter.value.toLowerCase() : null;
   return jobs.value.filter((job) => {
+    if (canWrite.value && scopeFilter.value === 'MINE' && !isOwnedByMe(job)) return false;
+    if (canWrite.value && scopeFilter.value === 'SHARED' && !isSharedToMe(job)) return false;
     if (env && (job.environmentKey ?? '').toLowerCase() !== env) return false;
     return !q || (job.name ?? '').toLowerCase().includes(q) || (job.description ?? '').toLowerCase().includes(q);
   });
 });
+
+function openShareModal(row: SyncJobSummaryResponse) {
+  if (!row.id) return;
+  sharingJob.value = row;
+  shareModalKey.value += 1;
+  shareModalMounted.value = true;
+  shareModalShow.value = true;
+}
+
+function handleShareModalAfterLeave() {
+  if (!shareModalShow.value) {
+    shareModalMounted.value = false;
+    sharingJob.value = null;
+  }
+}
 
 async function loadJobs() {
   loading.value = true;
@@ -165,12 +208,20 @@ const columns = computed<DataTableColumns<SyncJobSummaryResponse>>(() => [
   {
     title: '作业名称',
     key: 'name',
-    minWidth: 180,
-    render: (row) =>
-      h('div', { class: 'job-name-cell' }, [
-        h('button', { type: 'button', class: 'job-name-link', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, row.name ?? '未命名作业'),
+    minWidth: 210,
+    render: (row) => {
+      // 仅对非自建共享作业贴轻量标签（共享·只读 / 共享·运维），自己建的不贴标保持视觉干净。
+      const showSharedTag = isSharedToMe(row);
+      const sharedLabel = row.effectiveAccess === 'Operate' ? '共享·运维' : '共享·只读';
+      const sharedType = row.effectiveAccess === 'Operate' ? 'info' : 'default';
+      return h('div', { class: 'job-name-cell' }, [
+        h('div', { class: 'job-name-row' }, [
+          h('button', { type: 'button', class: 'job-name-link', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, row.name ?? '未命名作业'),
+          showSharedTag ? h(NTag, { size: 'tiny', type: sharedType, bordered: false }, () => sharedLabel) : null,
+        ]),
         row.description ? h('div', { class: 'muted-text job-desc', title: row.description }, row.description) : null,
-      ]),
+      ]);
+    },
   },
   { title: '环境', key: 'environmentKey', width: 84, render: (row) => h(EnvTag, { envKey: row.environmentKey }) },
   {
@@ -209,51 +260,79 @@ const columns = computed<DataTableColumns<SyncJobSummaryResponse>>(() => [
     key: 'isEnabled',
     width: 62,
     align: 'center',
-    render: (row) => h(NSwitch, { size: 'small', value: Boolean(row.isEnabled), disabled: !canWrite.value, loading: togglingId.value === row.id, onUpdateValue: (v: boolean) => handleToggleEnabled(row, v) }),
+    render: (row) =>
+      h(NSwitch, {
+        size: 'small',
+        value: Boolean(row.isEnabled),
+        // 严格消费后端 effectiveAccess：Admin / Owner / Operate 允许启停，ReadOnly 禁用。
+        disabled: !canOperateResource(row.effectiveAccess),
+        loading: togglingId.value === row.id,
+        onUpdateValue: (v: boolean) => handleToggleEnabled(row, v),
+      }),
   },
   {
     title: '操作',
     key: 'actions',
-    width: canWrite.value ? 256 : 132,
+    width: canWrite.value ? 306 : 132,
     fixed: 'right',
-    render: (row) =>
-      h(NSpace, { size: 2, wrap: false, align: 'center', class: 'ops-row' }, {
-        default: () =>
-          canWrite.value
-            ? [
-                renderTriggerAction(row),
-                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
-                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' }),
-                h(NTooltip, { disabled: !row.isRunning }, {
-                  trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', class: 'op-btn', disabled: Boolean(row.isRunning), onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 12 }), default: () => '删除' }),
-                  default: () => '作业运行中，请先取消活跃运行后再删除',
-                }),
-              ]
-            : [
-                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
-                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Eye, { size: 12 }), default: () => '查看' }),
-              ],
-      }),
+    render: (row) => {
+      // 统一按后端 DTO 下发的 effectiveAccess 控制全部行操作按钮，彻底消除角色硬猜。
+      const allowEdit = canEditResource(row.effectiveAccess);
+      const allowOperate = canOperateResource(row.effectiveAccess);
+      const allowShare = canShareResource(row.effectiveAccess);
+      return h(NSpace, { size: 2, wrap: false, align: 'center', class: 'ops-row' }, {
+        default: () => [
+          allowOperate ? renderTriggerAction(row) : null,
+          h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
+          allowEdit
+            ? h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' })
+            : h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Eye, { size: 12 }), default: () => '查看' }),
+          allowShare
+            ? h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => openShareModal(row) }, { icon: () => h(Share2, { size: 12 }), default: () => '共享' })
+            : null,
+          allowEdit
+            ? h(NTooltip, { disabled: !row.isRunning }, {
+                trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', class: 'op-btn', disabled: Boolean(row.isRunning), onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 12 }), default: () => '删除' }),
+                default: () => '作业运行中，请先取消活跃运行后再删除',
+              })
+            : null,
+        ],
+      });
+    },
   },
 ]);
 
 onMounted(async () => {
-  await Promise.all([envStore.ensureLoaded(), loadJobs()]);
+  // Viewer 禁止调用 /api/environments，确保首屏零 403。
+  if (canWrite.value) {
+    await Promise.all([envStore.ensureLoaded().catch(() => undefined), loadJobs()]);
+  } else {
+    await loadJobs();
+  }
 });
 </script>
 
 <template>
   <div class="page-container">
-    <NAlert v-if="!canWrite" type="info" :bordered="false">
-      当前为只读角色（Viewer），仅支持浏览同步作业配置、预览目标表 DDL 与查看运行历史，无法新建、启停、触发或删除作业。
-    </NAlert>
-
     <div class="page-toolbar">
       <div class="page-toolbar-group">
-        <NInput v-model:value="keyword" size="small" clearable placeholder="搜索作业名称或描述..." style="width: 240px">
+        <!-- 轻量作业归属筛选胶囊：仅运维与管理员展示；Viewer 直接查看被授权列表 -->
+        <div v-if="canWrite" class="scope-pills" role="group" aria-label="按作业归属筛选">
+          <button type="button" class="scope-pill" :class="{ 'is-active': scopeFilter === 'ALL' }" @click="scopeFilter = 'ALL'">
+            全部
+          </button>
+          <button type="button" class="scope-pill" :class="{ 'is-active': scopeFilter === 'MINE' }" @click="scopeFilter = 'MINE'">
+            我创建的
+          </button>
+          <button type="button" class="scope-pill" :class="{ 'is-active': scopeFilter === 'SHARED' }" @click="scopeFilter = 'SHARED'">
+            共享给我
+          </button>
+        </div>
+
+        <NInput v-model:value="keyword" size="small" clearable placeholder="搜索作业名称或描述..." style="width: 220px">
           <template #prefix><Search :size="14" class="muted-text" /></template>
         </NInput>
-        <NSelect v-model:value="envFilter" size="small" clearable placeholder="全部环境" :options="envFilterOptions" style="width: 170px" />
+        <NSelect v-model:value="envFilter" size="small" clearable placeholder="全部环境" :options="envFilterOptions" style="width: 160px" />
         <NButton size="small" secondary :loading="loading" @click="loadJobs">
           <template #icon><RefreshCw :size="14" /></template>
           刷新
@@ -268,21 +347,46 @@ onMounted(async () => {
     </div>
 
     <div class="surface-card table-wrap">
-      <!-- 7 列总最小宽 ~942px，1440px 桌面端免滚动完整展示，窄屏通过 scroll-x=960 与右侧固定操作列防裁切 -->
-      <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''" :bordered="false" size="small" :scroll-x="960">
+      <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''" :bordered="false" size="small" :scroll-x="1040">
         <template #empty>
-          <NEmpty :description="canWrite ? '暂无同步作业，点击右上角创建首个 5×5 数据同步任务' : '暂无同步作业'">
+          <NEmpty
+            :description="
+              !canWrite && jobs.length === 0
+                ? '暂无已授权的同步作业，请联系管理员或作业负责人为您分配查看权限'
+                : canWrite
+                  ? '暂无同步作业，点击右上角创建首个 5×5 数据同步任务'
+                  : '暂无符合筛选条件的同步作业'
+            "
+          >
             <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="router.push('/jobs/new')">新建作业</NButton></template>
           </NEmpty>
         </template>
       </NDataTable>
     </div>
+
+    <JobShareModal
+      v-if="shareModalMounted && sharingJob?.id"
+      :key="shareModalKey"
+      v-model:show="shareModalShow"
+      :job-id="sharingJob.id"
+      :job-name="sharingJob.name"
+      :owner-user-id="sharingJob.ownerUserId"
+      :owner-display-name="sharingJob.ownerDisplayName"
+      :owner-username="sharingJob.ownerUsername"
+      @owner-transferred="() => void loadJobs()"
+      @after-leave="handleShareModalAfterLeave"
+    />
   </div>
 </template>
 
 <style scoped>
+.scope-pills { display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-surface-muted); gap: 2px; }
+.scope-pill { padding: 3px 10px; border: none; border-radius: calc(var(--radius-sm) - 1px); background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.scope-pill:hover { color: var(--text-primary); }
+.scope-pill.is-active { background: var(--bg-surface); color: var(--color-primary); font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06); }
 .table-wrap { overflow: hidden; }
 .job-name-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.job-name-row { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
 .job-name-link { border: none; background: transparent; padding: 0; text-align: left; cursor: pointer; color: var(--color-primary); font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-name-link:hover { text-decoration: underline; }
 .job-desc { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

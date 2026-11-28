@@ -16,12 +16,14 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui';
-import { KeyRound, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
-import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
+import { ArrowRightLeft, KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { ApiProblemError, apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { AuthUserResponse, UserRole } from '@/api/types';
 import { formatDateTime } from '@/composables/useFormatters';
 import { USER_ROLE_OPTIONS, getRoleLabel, getRoleTagType } from '@/constants/auth';
 import { useAuthStore } from '@/stores/auth';
+import UserGrantsModal from '@/components/users/UserGrantsModal.vue';
+import TransferAssetsModal from '@/components/users/TransferAssetsModal.vue';
 
 /**
  * 系统用户与三角色权限管理页（/users，仅 Admin 可访问）：
@@ -74,6 +76,48 @@ const resetForm = reactive({
   confirmPassword: '',
   mustChangePassword: true,
 });
+
+// 授权作业弹窗独立实例状态
+const grantsModalShow = ref(false);
+const grantsModalMounted = ref(false);
+const grantsModalKey = ref(0);
+const grantingUser = ref<AuthUserResponse | null>(null);
+
+// 过户资产弹窗独立实例状态
+const transferModalShow = ref(false);
+const transferModalMounted = ref(false);
+const transferModalKey = ref(0);
+const transferringUser = ref<AuthUserResponse | null>(null);
+
+function openGrantsModal(row: AuthUserResponse) {
+  if (!row.id || row.role === 'Admin') return;
+  grantingUser.value = row;
+  grantsModalKey.value += 1;
+  grantsModalMounted.value = true;
+  grantsModalShow.value = true;
+}
+
+function handleGrantsModalAfterLeave() {
+  if (!grantsModalShow.value) {
+    grantsModalMounted.value = false;
+    grantingUser.value = null;
+  }
+}
+
+function openTransferModal(row: AuthUserResponse) {
+  if (!row.id || (row.role !== 'Admin' && row.role !== 'Operator')) return;
+  transferringUser.value = row;
+  transferModalKey.value += 1;
+  transferModalMounted.value = true;
+  transferModalShow.value = true;
+}
+
+function handleTransferModalAfterLeave() {
+  if (!transferModalShow.value) {
+    transferModalMounted.value = false;
+    transferringUser.value = null;
+  }
+}
 
 const isSelf = (row?: AuthUserResponse | null) =>
   Boolean(row?.id && authStore.user?.id && row.id === authStore.user.id);
@@ -260,7 +304,13 @@ function confirmDelete(row: AuthUserResponse) {
         message.success(`已删除用户「${row.username ?? ''}」`);
         await loadUsers();
       } catch (err) {
-        message.error(extractErrorMessage(err, '删除用户失败'));
+        if (err instanceof ApiProblemError && err.status === 409 && (row.role === 'Operator' || row.role === 'Admin')) {
+          message.warning(`${extractErrorMessage(err, '该用户仍持有数据源或同步作业')}，请先点击「过户资产」完成离职交接`, {
+            duration: 6500,
+          });
+        } else {
+          message.error(extractErrorMessage(err, '删除用户失败'));
+        }
       }
     },
   });
@@ -330,11 +380,27 @@ const columns = computed<DataTableColumns<AuthUserResponse>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 220,
+    width: 344,
     fixed: 'right',
     render: (row) => {
       const self = isSelf(row);
-      return h(NSpace, { size: 4, align: 'center', wrap: false }, () => [
+      const canGrantJobs = row.role !== 'Admin';
+      const canTransferAssets = row.role === 'Admin' || row.role === 'Operator';
+      return h(NSpace, { size: 2, align: 'center', wrap: false }, () => [
+        canGrantJobs
+          ? h(
+              NButton,
+              { size: 'tiny', quaternary: true, type: 'primary', onClick: () => openGrantsModal(row) },
+              { icon: () => h(ShieldCheck, { size: 12 }), default: () => '授权作业' },
+            )
+          : null,
+        canTransferAssets
+          ? h(
+              NButton,
+              { size: 'tiny', quaternary: true, type: 'warning', onClick: () => openTransferModal(row) },
+              { icon: () => h(ArrowRightLeft, { size: 12 }), default: () => '过户资产' },
+            )
+          : null,
         h(
           NButton,
           { size: 'tiny', quaternary: true, onClick: () => openEditModal(row) },
@@ -412,7 +478,7 @@ onMounted(() => void loadUsers());
         :loading="loading"
         :row-key="(row: AuthUserResponse) => row.id ?? row.username ?? ''"
         :bordered="false"
-        :scroll-x="1040"
+        :scroll-x="1180"
         size="small"
       >
         <template #empty>
@@ -535,6 +601,24 @@ onMounted(() => void loadUsers());
         </div>
       </form>
     </NModal>
+
+    <UserGrantsModal
+      v-if="grantsModalMounted && grantingUser"
+      :key="grantsModalKey"
+      v-model:show="grantsModalShow"
+      :user="grantingUser"
+      @after-leave="handleGrantsModalAfterLeave"
+    />
+
+    <TransferAssetsModal
+      v-if="transferModalMounted && transferringUser"
+      :key="transferModalKey"
+      v-model:show="transferModalShow"
+      :source-user="transferringUser"
+      :all-users="users"
+      @transferred="() => void loadUsers()"
+      @after-leave="handleTransferModalAfterLeave"
+    />
   </div>
 </template>
 

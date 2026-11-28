@@ -2,12 +2,14 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   NAlert, NButton, NCollapse, NCollapseItem, NDrawer, NDrawerContent,
-  NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpace, NSwitch, NTag, useMessage,
+  NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpace, NSwitch, NTag,
+  type SelectGroupOption, type SelectOption, useMessage,
 } from 'naive-ui';
 import { FileCode2, RefreshCw } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type {
-  ColumnMapping, SchemaPlanRequest, SyncMode, TableSchemaResponse, TableSummary, UpsertSyncTableTaskRequest,
+  ColumnMapping, DataSourceResponse, DbEngine, SchemaPlanRequest, SyncMode,
+  TableSchemaResponse, TableSummary, UpsertSyncTableTaskRequest,
 } from '@/api/types';
 import {
   BATCH_SIZE_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES,
@@ -15,20 +17,32 @@ import {
   SCHEMA_SYNC_POLICY_OPTIONS, SYNC_MODE_OPTIONS, validateFilterSql,
 } from '@/constants/syncPolicies';
 import { ENGINE_META } from '@/constants/engines';
+import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import ColumnMappingTable from './ColumnMappingTable.vue';
 
+export interface TaskDataSourceSnapshot {
+  sourceDataSourceName?: string | null;
+  sourceEngine?: DbEngine | null;
+  targetDataSourceName?: string | null;
+  targetEngine?: DbEngine | null;
+}
+
 /**
  * 单表任务与列映射配置抽屉（Screen 4，680px 全视口遮罩）：
- * 承担源/目表级联探查、无主键锁定全量防呆、过滤 SQL 预检、批次阈值、水位线保护及字段映射编辑。
+ * - 编辑态：承担源/目表级联探查、公共/我的分组筛选、目标库过滤公共只读源、无主键防呆、过滤 SQL 预检及列映射编辑；
+ * - 只读态（Viewer / ReadOnly / Operate）：纯配置快照展示，不触发实时连库 /tables 与 /schema 请求，隐藏 DDL 预览。
  */
 const props = defineProps<{
   show: boolean;
   task: UpsertSyncTableTaskRequest | null;
+  snapshot?: TaskDataSourceSnapshot | null;
   environmentKey?: string;
   defaultBatchSize?: number;
-  /** 只读角色模式（仅浏览配置与预览 DDL，禁用修改与确定提交） */
+  /** 只读模式（禁止修改配置且不触发实时数据源元数据探查） */
   readonly?: boolean;
+  /** 是否允许预览目标表 DDL（默认仅非只读模式可见） */
+  showPreviewDdl?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -39,6 +53,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const authStore = useAuthStore();
 const dsStore = useDataSourceStore();
 
 // Naive UI NSelect 要求可变数组选项，避免 readonly 常量数组触发 TS4104
@@ -68,8 +83,94 @@ let sourceSchemaSeq = 0;
 let targetSchemaSeq = 0;
 let disposed = false;
 
-const dsOptions = computed(() =>
-  dsStore.items.map((ds) => ({ label: `[${ds.engine ? ENGINE_META[ds.engine].shortName : '?'}] ${ds.name ?? ds.id}`, value: ds.id ?? '' })),
+function formatDsOptionLabel(ds: DataSourceResponse): string {
+  const eng = ds.engine ? ENGINE_META[ds.engine].shortName : '?';
+  const suffix =
+    ds.shareScope === 'SharedReadOnly'
+      ? ' · 只读源'
+      : ds.shareScope === 'SharedReadWrite'
+        ? ' · 公共'
+        : '';
+  return `[${eng}] ${ds.name ?? ds.id}${suffix}`;
+}
+
+function buildSnapshotFallbackOption(
+  id?: string | null,
+  name?: string | null,
+  engine?: DbEngine | null,
+): SelectOption[] {
+  if (!id) return [];
+  const cached = dsStore.byId(id);
+  if (cached) return [{ label: formatDsOptionLabel(cached), value: id }];
+  const eng = engine ? ENGINE_META[engine].shortName : '?';
+  return [{ label: `[${eng}] ${name || id}`, value: id }];
+}
+
+function buildGroupedDsOptions(
+  list: DataSourceResponse[],
+  fallbackId?: string | null,
+  fallbackName?: string | null,
+  fallbackEngine?: DbEngine | null,
+): (SelectOption | SelectGroupOption)[] {
+  if (props.readonly) {
+    return buildSnapshotFallbackOption(fallbackId, fallbackName, fallbackEngine);
+  }
+  const currentUserId = authStore.user?.id;
+  const publicItems: SelectOption[] = [];
+  const mineItems: SelectOption[] = [];
+  const otherItems: SelectOption[] = [];
+
+  for (const ds of list) {
+    if (!ds.id) continue;
+    const opt: SelectOption = { label: formatDsOptionLabel(ds), value: ds.id };
+    if (ds.shareScope === 'SharedReadOnly' || ds.shareScope === 'SharedReadWrite') {
+      publicItems.push(opt);
+    } else if (!currentUserId || !ds.ownerUserId || ds.ownerUserId === currentUserId) {
+      mineItems.push(opt);
+    } else {
+      otherItems.push(opt);
+    }
+  }
+
+  const groups: (SelectOption | SelectGroupOption)[] = [];
+  if (publicItems.length > 0) {
+    groups.push({ type: 'group', label: '公共数据源', key: 'public', children: publicItems });
+  }
+  if (mineItems.length > 0) {
+    groups.push({ type: 'group', label: '我的数据源', key: 'mine', children: mineItems });
+  }
+  if (otherItems.length > 0) {
+    groups.push({ type: 'group', label: '其他成员私有', key: 'others', children: otherItems });
+  }
+  return groups;
+}
+
+/** 源数据源下拉：按「公共数据源 / 我的数据源」分组展示 */
+const sourceDsOptions = computed(() =>
+  buildGroupedDsOptions(
+    dsStore.items,
+    draft.sourceDataSourceId,
+    props.snapshot?.sourceDataSourceName,
+    props.snapshot?.sourceEngine,
+  ),
+);
+
+/** 目标数据源下拉：自动过滤掉 shareScope === 'SharedReadOnly' 的公共只读源库，从源头杜绝选错目标库 */
+const targetDsOptions = computed(() =>
+  buildGroupedDsOptions(
+    dsStore.items.filter((ds) => ds.shareScope !== 'SharedReadOnly'),
+    draft.targetDataSourceId,
+    props.snapshot?.targetDataSourceName,
+    props.snapshot?.targetEngine,
+  ),
+);
+
+const hiddenReadOnlyTargetCount = computed(
+  () => dsStore.items.filter((ds) => ds.shareScope === 'SharedReadOnly').length,
+);
+
+const allowPreviewDdlButton = computed(() =>
+  !props.readonly && props.showPreviewDdl !== false,
 );
 const sourceTableOptions = computed(() =>
   sourceTables.value.map((t) => ({ label: t.estimatedRowCount != null ? `${t.tableName} (~${t.estimatedRowCount.toLocaleString()} 行)` : t.tableName, value: t.tableName })),
@@ -278,11 +379,16 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
     oracleEmptyStringPolicy: incoming.oracleEmptyStringPolicy ?? 'RelaxColumnNullability', highPrecisionNumericPolicy: incoming.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
   });
   customBatchMode.value = !BATCH_SIZE_PRESETS.includes((draft.batchSize ?? DEFAULT_BATCH_SIZE) as 1000 | 2000 | 5000 | 10000);
-  expandedAdvanced.value = dsStore.byId(draft.sourceDataSourceId)?.engine === 'Oracle' || dsStore.byId(draft.targetDataSourceId)?.engine === 'Oracle' ? ['advanced'] : [];
+  const srcEngine = dsStore.byId(draft.sourceDataSourceId)?.engine ?? props.snapshot?.sourceEngine;
+  const tgtEngine = dsStore.byId(draft.targetDataSourceId)?.engine ?? props.snapshot?.targetEngine;
+  expandedAdvanced.value = srcEngine === 'Oracle' || tgtEngine === 'Oracle' ? ['advanced'] : [];
   sourceTables.value = []; targetTables.value = [];
   sourceSchemaInfo.value = null; targetSchemaInfo.value = null;
-  if (draft.sourceDataSourceId) { void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source'); if (draft.sourceTable) void loadSourceSchema(false); }
-  if (draft.targetDataSourceId) void refreshTargetMetadata();
+  // 只读快照模式绝不发起实时数据源表列表/Schema 探查请求，杜绝 Viewer 与非归属运维撞 403。
+  if (!props.readonly) {
+    if (draft.sourceDataSourceId) { void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source'); if (draft.sourceTable) void loadSourceSchema(false); }
+    if (draft.targetDataSourceId) void refreshTargetMetadata();
+  }
 }, { immediate: true });
 
 onUnmounted(() => {
@@ -302,15 +408,21 @@ defineExpose({ refreshTargetMetadata });
     <NDrawerContent :title="readonly ? '查看表同步任务' : (draft.id ? '编辑表同步任务' : '添加表同步任务')" closable>
       <div class="drawer-sections">
         <NAlert v-if="readonly" type="info" :bordered="false">
-          当前为只读模式，可查看表映射详情或点击左下角预览目标表 DDL，无法保存修改。
+          当前为只读快照查看模式，可浏览源/目标表配置、同步策略与字段映射，无法修改配置。
         </NAlert>
         <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">1. 源与目标表</h4>
           <div class="grid-2">
-            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="dsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
+            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="sourceDsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
             <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="readonly || !draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
             <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
-            <div class="field"><label>目标数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.targetDataSourceId || null" :options="dsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" /></div>
+            <div class="field">
+              <label>目标数据源 *</label>
+              <NSelect size="small" filterable :disabled="readonly" :value="draft.targetDataSourceId || null" :options="targetDsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" />
+              <span v-if="!readonly && hiddenReadOnlyTargetCount > 0" class="muted-text ds-filter-hint">
+                已自动过滤 {{ hiddenReadOnlyTargetCount }} 个公共只读源库（不可作目标写入）
+              </span>
+            </div>
             <div class="field"><label>目标 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.targetSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingTarget" :disabled="readonly || !draft.targetDataSourceId" aria-label="刷新目标表列表" @click="refreshTargetMetadata"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
             <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
           </div>
@@ -376,7 +488,8 @@ defineExpose({ refreshTargetMetadata });
       </div>
       <template #footer>
         <div class="drawer-footer">
-          <NButton size="small" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl', buildPlanRequest())"><template #icon><FileCode2 :size="14" /></template>预览目标表 DDL</NButton>
+          <NButton v-if="allowPreviewDdlButton" size="small" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl', buildPlanRequest())"><template #icon><FileCode2 :size="14" /></template>预览目标表 DDL</NButton>
+          <span v-else />
           <div class="drawer-footer-actions">
             <NButton size="small" @click="emit('update:show', false)">{{ readonly ? '关闭' : '取消' }}</NButton>
             <NButton v-if="!readonly" size="small" type="primary" :disabled="Boolean(filterSqlError)" @click="handleConfirm">确定</NButton>
@@ -393,6 +506,7 @@ defineExpose({ refreshTargetMetadata });
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.ds-filter-hint { font-size: 11px; }
 .meta-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--bg-surface-muted); border: 1px solid var(--border-color); }
 .watermark-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--status-warning-bg); color: var(--status-warning-fg); font-size: 12px; }
 .err-hint { font-size: 12px; color: var(--status-error-fg); }

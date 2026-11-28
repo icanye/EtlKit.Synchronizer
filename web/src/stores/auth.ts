@@ -44,6 +44,8 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => Boolean(token.value && user.value));
   const isAdmin = computed(() => isAuthenticated.value && user.value?.role === 'Admin');
+  const isOperator = computed(() => isAuthenticated.value && user.value?.role === 'Operator');
+  const isViewer = computed(() => isAuthenticated.value && user.value?.role === 'Viewer');
   const canWrite = computed(
     () =>
       isAuthenticated.value &&
@@ -182,6 +184,8 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrapError,
     isAuthenticated,
     isAdmin,
+    isOperator,
+    isViewer,
     canWrite,
     mustChangePassword,
     ensureSessionChecked,

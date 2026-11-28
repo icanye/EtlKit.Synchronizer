@@ -15,6 +15,9 @@ export type CanonicalDataType = Schemas['CanonicalDataType'];
 export type OracleEmptyStringPolicy = Schemas['OracleEmptyStringPolicy'];
 export type HighPrecisionNumericPolicy = Schemas['HighPrecisionNumericPolicy'];
 export type UserRole = Schemas['UserRole'];
+export type DataSourceShareScope = Schemas['DataSourceShareScope'];
+export type SyncJobGrantPermission = Schemas['SyncJobGrantPermission'];
+export type ResourceAccessLevel = Schemas['ResourceAccessLevel'];
 
 /* ===================== 身份认证与用户管理 DTO ===================== */
 export type AuthUserResponse = Schemas['AuthUserResponse'];
@@ -28,12 +31,20 @@ export type AuthLoginRequest =
   paths['/api/auth/login']['post']['requestBody']['content']['application/json'];
 export type ChangePasswordRequest =
   paths['/api/auth/change-password']['post']['requestBody']['content']['application/json'];
+export type ShareableUserResponse =
+  paths['/api/auth/shareable-users']['get']['responses'][200]['content']['application/json'][number];
 export type CreateUserRequest =
   paths['/api/users']['post']['requestBody']['content']['application/json'];
 export type UpdateUserRequest =
   paths['/api/users/{id}/update']['post']['requestBody']['content']['application/json'];
 export type ResetUserPasswordRequest =
   paths['/api/users/{id}/reset-password']['post']['requestBody']['content']['application/json'];
+export type SyncUserGrantsRequest =
+  paths['/api/users/{id}/grants/sync']['post']['requestBody']['content']['application/json'];
+export type TransferAssetsRequest =
+  paths['/api/users/{id}/transfer-assets']['post']['requestBody']['content']['application/json'];
+export type TransferAssetsResponse =
+  paths['/api/users/{id}/transfer-assets']['post']['responses'][200]['content']['application/json'];
 
 /* ===================== 环境管理 DTO ===================== */
 export type EnvironmentResponse = Schemas['EnvironmentResponse'];
@@ -64,12 +75,20 @@ export type SchemaApplyRequest = Schemas['SchemaApplyRequest'];
 export type SchemaPlanResponse = Schemas['SchemaPlanResponse'];
 
 /* ===================== 同步作业与表任务 DTO ===================== */
-export type SyncTableTask = Schemas['SyncTableTask'];
 export type SyncJobSummaryResponse = Schemas['SyncJobSummaryResponse'];
 export type SyncJobDetailResponse = Schemas['SyncJobDetailResponse'];
+/** 从 SyncJobDetailResponse.tasks 派生单表任务响应类型，兼容后端 DTO 命名演进并包含源/目标只读快照字段 */
+export type SyncTableTaskResponse = NonNullable<SyncJobDetailResponse['tasks']>[number];
+export type SyncTableTask = SyncTableTaskResponse;
 export type UpsertSyncJobRequest = Schemas['UpsertSyncJobRequest'];
 export type UpsertSyncTableTaskRequest = Schemas['UpsertSyncTableTaskRequest'];
 export type SetJobEnabledRequest = Schemas['SetJobEnabledRequest'];
+export type SyncJobGrantResponse =
+  paths['/api/jobs/{id}/grants']['get']['responses'][200]['content']['application/json'][number];
+export type UpsertSyncJobGrantRequest =
+  paths['/api/jobs/{id}/grants']['post']['requestBody']['content']['application/json'];
+export type TransferOwnerRequest =
+  paths['/api/jobs/{id}/transfer-owner']['post']['requestBody']['content']['application/json'];
 
 /* ===================== 运行监控与取消 DTO ===================== */
 export type SyncRunSummaryResponse = Schemas['SyncRunSummaryResponse'];
@@ -77,6 +96,8 @@ export type SyncRunDetailResponse = Schemas['SyncRunDetailResponse'];
 export type SyncTableRunLog = Schemas['SyncTableRunLog'];
 export type PagedRunsResponse = Schemas['PagedRunsResponse'];
 export type CancelRunResponse = Schemas['CancelRunResponse'];
+export type ActiveRunsCountResponse =
+  paths['/api/runs/active-count']['get']['responses'][200]['content']['application/json'];
 
 /* ===================== 健康检查响应 ===================== */
 export interface HealthStatusResponse {

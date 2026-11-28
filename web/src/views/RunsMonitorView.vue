@@ -11,6 +11,7 @@ import type { PagedRunsResponse, SyncJobSummaryResponse, SyncRunStatus, SyncRunS
 import EnvTag from '@/components/common/EnvTag.vue';
 import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
 import { useFormatters } from '@/composables/useFormatters';
+import { canOperateResource } from '@/constants/auth';
 import { RUN_STATUS_META, RUN_STATUS_OPTIONS, isActiveRunStatus } from '@/constants/syncPolicies';
 import { useAuthStore } from '@/stores/auth';
 import { useHealthStore } from '@/stores/health';
@@ -62,6 +63,23 @@ const jobOptions = computed<SelectOption[]>(() =>
     .filter((j): j is SyncJobSummaryResponse & { id: string } => Boolean(j.id))
     .map((j) => ({ label: j.name || j.id, value: j.id })),
 );
+
+/** 按作业 ID 映射当前用户有效权限，确保仅对 Operate / Owner / Admin 展示活跃运行取消按钮 */
+const jobAccessMap = computed(() => {
+  const map = new Map<string, SyncJobSummaryResponse['effectiveAccess']>();
+  for (const j of jobs.value) {
+    if (j.id) map.set(j.id, j.effectiveAccess);
+  }
+  return map;
+});
+
+function canCancelRunRow(row: SyncRunSummaryResponse): boolean {
+  if (!row.id || !isActiveRunStatus(row.status)) return false;
+  if (authStore.isAdmin) return true;
+  if (!canWrite.value) return false;
+  if (!row.syncJobId) return false;
+  return canOperateResource(jobAccessMap.value.get(row.syncJobId));
+}
 
 async function loadJobs() {
   try {
@@ -220,7 +238,7 @@ const columns = computed<DataTableColumns<SyncRunSummaryResponse>>(() => [
     title: '操作', key: 'actions', width: 118, fixed: 'right',
     render(row) {
       const runId = row.id ?? '';
-      const canCancel = canWrite.value && Boolean(runId) && isActiveRunStatus(row.status);
+      const canCancel = canCancelRunRow(row);
       return h(NSpace, { size: 6, align: 'center' }, () => [
         h(NButton, { size: 'tiny', quaternary: true, type: 'primary', disabled: !runId, onClick: () => runId && void router.push(`/runs/${runId}`) }, () => '详情'),
         canCancel
@@ -288,7 +306,15 @@ const columns = computed<DataTableColumns<SyncRunSummaryResponse>>(() => [
         :scroll-x="1100"
         size="small"
       >
-        <template #empty><NEmpty description="暂无符合条件的同步运行记录" /></template>
+        <template #empty>
+          <NEmpty
+            :description="
+              !canWrite && jobs.length === 0
+                ? '暂无已授权作业的运行记录，请联系管理员或作业负责人为您分配查看权限'
+                : '暂无符合条件的同步运行记录'
+            "
+          />
+        </template>
       </NDataTable>
     </div>
   </div>

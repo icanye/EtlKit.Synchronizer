@@ -1,6 +1,6 @@
 # Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
 
-本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 40 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 48 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
 
 > [!NOTE]
 > **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 用户管理落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E 及后端 `dotnet test`（146/146）全量回归验证。
@@ -51,14 +51,14 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `/login` | `LoginView.vue` | 未认证拦截重定向 / 退出登录（`public`, `standalone`，不挂载 `AppShell`） | 首次部署管理员初始化或登录后跳转 `redirect` 或 `/jobs` |
 | `/` | 重定向至 `/jobs` | 默认进入控制台 | — |
-| `/jobs` | `JobsListView.vue` | 侧边栏 `同步作业` | `+ 新建`（需写权限）→ `/jobs/new`；`编辑/查看` → `/jobs/:id/edit`；`触发(202)` / 点击 `lastRunStatus` → `/runs/:runId`；`历史` → `/runs?jobId=:id` |
+| `/jobs` | `JobsListView.vue` | 侧边栏 `同步作业` | `+ 新建`（需写权限）→ `/jobs/new`；`编辑/查看` → `/jobs/:id/edit`；`共享`（`Admin`/`Owner`）→ `JobShareModal`；`触发(202)` / 点击 `lastRunStatus` → `/runs/:runId`；`历史` → `/runs?jobId=:id` |
 | `/jobs/new` | `JobEditorView.vue` | `/jobs` 新建按钮（`requiresWrite`，`Viewer` 拦截回 `/jobs`） | `TaskConfigDrawer`、`SchemaPlanModal`；保存成功 → `/jobs/:id/edit` |
-| `/jobs/:id/edit` | `JobEditorView.vue` | `/jobs` 编辑/查看、`/runs/:runId` 作业名链接 | `TaskConfigDrawer`（`Viewer` 只读查看）、`SchemaPlanModal`（`Viewer` 仅预览 DDL）、`立即触发` → `/runs/:runId` |
-| `/runs` | `RunsMonitorView.vue` | 侧边栏 `运行监控`、`/jobs` 历史按钮、顶栏健康点 | 点击行 / `详情` → `/runs/:runId`（`Viewer` 隐藏取消按钮） |
-| `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit`（`Viewer` 隐藏取消运行按钮） |
-| `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源` | `DataSourceFormDrawer`（需写权限）、已保存环境测通弹窗（`Viewer` 只读浏览） |
-| `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置` | 左主右从内联编辑（`Viewer` 只读浏览与 `${KEY}` 复制） |
-| `/users` | `UsersView.vue` | 侧边栏 `用户管理`（`requiresAdmin`，仅 `Admin` 可见与访问） | 新建用户 / 编辑角色状态 / 重置密码弹窗与删除二次确认 |
+| `/jobs/:id/edit` | `JobEditorView.vue` | `/jobs` 编辑/查看、`/runs/:runId` 作业名链接 | `TaskConfigDrawer`（按 `effectiveAccess` 切换编辑/只读快照，非编辑态隐藏 `DDL 预览`）、`SchemaPlanModal`、`JobShareModal`、`立即触发` → `/runs/:runId` |
+| `/runs` | `RunsMonitorView.vue` | 侧边栏 `运行监控`、`/jobs` 历史按钮、顶栏健康点 | 点击行 / `详情` → `/runs/:runId`（按父作业 `effectiveAccess` 仅 `Operate`/`Owner`/`Admin` 展示取消按钮） |
+| `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit`（仅 `Operate`/`Owner`/`Admin` 展示取消运行按钮） |
+| `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源`（`requiresOperator`，`Viewer` 拦截回 `/jobs`） | 作用域筛选胶囊（`全部`/`我的`/`公共`）、`DataSourceFormDrawer`（按 `effectiveAccess` 控制编辑/删除，仅 `Admin` 配置 `shareScope` 与 MySQL `trustedForLocalInfile`） |
+| `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置`（`requiresOperator`，`Viewer` 拦截回 `/jobs`） | 左主右从内联编辑（仅 `Admin` 可写，`Operator` 只读查看并复制 `${VAR}`） |
+| `/users` | `UsersView.vue` | 侧边栏 `用户管理`（`requiresAdmin`，仅 `Admin` 可见与访问） | 新建/编辑/重置密码、`UserGrantsModal`（非 Admin 批量授权作业）、`TransferAssetsModal`（Admin/Operator 离职资产一键过户）与删除确认 |
 
 ---
 
@@ -70,19 +70,18 @@ flowchart LR
 - **未认证零泄漏隔离 (`AppRoot.vue`)**：当 `route.meta.standalone === true`（如 `/login`）时直接渲染 `<RouterView />`；未完成会话验证前仅渲染轻量居中加载态，绝不提前挂载 `AppShell`，彻底杜绝未登录状态下侧边栏闪烁与业务 API（`/health`、`/api/environments`、`/api/datasources`）偷跑请求。
 - **左侧固定导航栏 (`200px`)**：
   - 顶部标识：无衬线加粗 `EtlKit.Synchronizer`（**禁止衬线字体、禁止版本号徽章**）；
-  - 基础 **4 个一级菜单** + **`Admin` 专属第 5 项**：
-    1. `同步作业` (`/jobs`)
-    2. `运行监控` (`/runs`，当 `health.activeRuns > 0` 时右侧显示实心 `#0F62FE` 蓝底白字胶囊数字，为 `0` 时隐藏）
-    3. `数据源` (`/datasources`)
-    4. `环境配置` (`/environments`)
-    5. `用户管理` (`/users`，仅 `authStore.isAdmin === true` 时展示)
+  - **按角色精准裁剪（拒绝空壳菜单与首屏 403）**：
+    - `Viewer` 纯净视图仅展示 **2 项**：`同步作业` (`/jobs`)、`运行监控` (`/runs`，蓝点由鉴权后的 `GET /api/runs/active-count` 按当前用户可见作业范围驱动)；
+    - `Operator` 展示 **4 项**：`同步作业`、`运行监控`、`数据源` (`/datasources`)、`环境配置` (`/environments`)；
+    - `Admin` 展示 **5 项**：额外开放 `用户管理` (`/users`)。
+  - `AppShell.vue` `onMounted` 仅当 `authStore.canWrite`（`Admin`/`Operator`）时预拉 `envStore.ensureLoaded()` 与 `dataSourceStore.ensureLoaded()`，确保 `Viewer` 首屏零 403；
   - **底部完全留空**（禁止版本文案）。
 - **顶部栏 (`48px`)**：
   - 左侧：当前页标题或两级面包屑（如 `环境配置`、`同步作业 / 订单中心 SQLServer → Doris`、`运行监控 / 运行详情 #a84f2c19`）；
-  - 右侧 **5 个真实控件**：
-    1. 全局环境选择器（来自 `GET /api/environments`，如 `Prod` 红点 / `Test` 琥珀点 / `Dev` 蓝点）；
-    2. 后端健康状态点（来自 `GET /health` 每 `15s` 探针：绿点 `API 在线` / 红点 `API 离线`，点击跳转 `/runs?status=Running`）；
-    3. `API 文档` 外链按钮（新标签页打开 `/scalar/v1`）；
+  - 右侧控件：
+    1. 全局环境选择器（来自 `GET /api/environments`，仅 `Admin`/`Operator` 展示，`Viewer` 隐藏）；
+    2. 后端健康状态点（来自 `GET /health` 判断在线 + 已认证时调用 `GET /api/runs/active-count` 精准展示当前用户可见活跃运行数，点击跳转 `/runs?status=Running`）；
+    3. `API 文档` 外链按钮（新标签页打开 `/scalar/v1`，仅 `Admin`/`Operator` 展示，`Viewer` 隐藏）；
     4. 浅色 / 暗黑主题切换图标按钮；
     5. 紧凑当前用户菜单（显示名/用户名 + 角色标签 `管理员`/`运维`/`只读`），下拉提供“修改密码”与“退出登录”；若 `authStore.mustChangePassword === true`，自动弹出不可关闭的 `ChangePasswordModal.vue` 强制改密。
 
@@ -106,9 +105,9 @@ flowchart LR
 
 ---
 
-## 4. 后端 40 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
+## 4. 后端 48 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
 
-全站 40 个后端入口（含 39 个 OpenAPI 端点与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+全站 48 个后端入口（含 47 个 OpenAPI 端点与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
 
 | 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -131,27 +130,36 @@ flowchart LR
 | | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | `?schema=&environmentKey=` | `TaskConfigDrawer` 探查列、主键、自增列、`isIdentityAlways` 与 `currentMaxAutoIncrementValue` |
 | 表结构 (2) | `POST` | `/api/schema/plan` | `SchemaPlanRequest` | `SchemaPlanModal` 预览同构/异构 DDL、`safeActions`、`blockingDiffs`、`effectiveTargetSchema` 与 `warnings` |
 | | `POST` | `/api/schema/apply` | `SchemaApplyRequest` | `SchemaPlanModal` 仅当 `canProceed === true` 且用户勾选确认后执行（`!canProceed` 后端返回 `409`） |
-| 作业 (7) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表（含 `isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
-| | `GET` | `/api/jobs/{id}` | path `id` | `JobEditorView` 加载作业全局设置与按 Stage 排序的 `tasks` |
+| 作业 (11) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表（含 `effectiveAccess`、`owner*`、`isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
+| | `GET` | `/api/jobs/{id}` | path `id` | `JobEditorView` 加载作业全局设置、`effectiveAccess` 与内联数据源快照的 `tasks` |
 | | `POST` | `/api/jobs` | `UpsertSyncJobRequest` | `JobEditorView` 新建作业（至少 1 个任务，校验 Cron 与水位线） |
 | | `POST` | `/api/jobs/{id}/update` | `UpsertSyncJobRequest` | `JobEditorView` 更新作业（强回传已有 `task.id` 保留水位线） |
-| | `POST` | `/api/jobs/{id}/enabled` | `SetJobEnabledRequest` | `JobsListView` 行内开关快捷启停定时调度 |
+| | `POST` | `/api/jobs/{id}/enabled` | `SetJobEnabledRequest` | `JobsListView` / `JobEditorView` 行内/顶栏开关快捷启停定时调度（`Admin`/`Owner`/`Operate`） |
 | | `POST` | `/api/jobs/{id}/delete` | — | `JobsListView` 删除作业（`isRunning === true` 时禁用，防 `409`） |
 | | `POST` | `/api/jobs/{id}/trigger` | `?environmentKey=` 或可选 `requestBody` | `JobsListView` / `JobEditorView` 立即触发（返回 `202` + `SyncRunSummaryResponse` 直达 `/runs/:id`） |
-| 运行 (3) | `GET` | `/api/runs` | `?jobId=&status=&page=&pageSize=` | `RunsMonitorView` 分页查询历史（`PagedRunsResponse`，`pageSize` 钳制 `1..200`） |
+| | `GET` | `/api/jobs/{id}/grants` | path `id` | `JobShareModal` 查询作业已授权成员清单（`Admin`/`Owner`） |
+| | `POST` | `/api/jobs/{id}/grants` | `UpsertSyncJobGrantRequest` | `JobShareModal` 新增或更新成员共享权限（`Viewer` 自动锁定 `ReadOnly`） |
+| | `POST` | `/api/jobs/{id}/grants/{userId}/delete` | path `id`, `userId` | `JobShareModal` 移除成员共享权限（`204`） |
+| | `POST` | `/api/jobs/{id}/transfer-owner` | `TransferOwnerRequest` | `JobShareModal`（仅 `Admin`）将作业负责人过户给目标 `Admin`/`Operator` |
+| 运行 (4) | `GET` | `/api/runs` | `?jobId=&status=&page=&pageSize=` | `RunsMonitorView` 分页查询当前可见作业的运行历史（`PagedRunsResponse`） |
+| | `GET` | `/api/runs/active-count` | — | `useHealthStore` 已认证时按用户可见作业范围拉取精确活跃运行数，驱动侧边栏与顶栏蓝点 |
 | | `GET` | `/api/runs/{runId}` | path `runId` | `RunDetailView` 详情与活跃态 `2s` 串行轮询（含运行级与表级日志） |
-| | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（解析 `CancelRunResponse`，`Viewer` 隐藏） |
-| 认证 (6) | `GET` | `/api/auth/bootstrap-status` | — | `useAuthStore.ensureSessionChecked()` 首次启动探测是否已初始化管理员 |
+| | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（仅 `Operate`/`Owner`/`Admin` 展示） |
+| 认证 (7) | `GET` | `/api/auth/bootstrap-status` | — | `useAuthStore.ensureSessionChecked()` 首次启动探测是否已初始化管理员 |
 | | `POST` | `/api/auth/setup` | `SetupInitialAdminRequest` | `LoginView` 首次部署创建首个 `Admin` 账号并签发 Token（`201`） |
 | | `POST` | `/api/auth/login` | `AuthLoginRequest` | `LoginView` 账号密码登录并签发 Bearer Token（处理 `401` / `429`） |
 | | `POST` | `/api/auth/logout` | — | `AppShell` 退出登录，吊销后端令牌并清空本地环境/数据源缓存与停止健康轮询 |
 | | `GET` | `/api/auth/me` | — | `useAuthStore.ensureSessionChecked()` 校验既有 Token 并恢复当前用户信息与角色 |
 | | `POST` | `/api/auth/change-password` | `ChangePasswordRequest` | `ChangePasswordModal` 主动或强制修改密码并轮换 Bearer 令牌 |
-| 用户 (5) | `GET` | `/api/users` | — | `UsersView`（仅 `Admin`）加载系统用户列表 |
+| | `GET` | `/api/auth/shareable-users` | — | `JobShareModal` 获取可供共享选择的已启用成员精简名单（无需 `/api/users` 权限） |
+| 用户 (8) | `GET` | `/api/users` | — | `UsersView`（仅 `Admin`）加载系统用户列表 |
 | | `POST` | `/api/users` | `CreateUserRequest` | `UsersView` 新建系统用户并指定 `UserRole` 与 `mustChangePassword`（`201`） |
 | | `POST` | `/api/users/{id}/update` | `UpdateUserRequest` | `UsersView` 更新显示名称、角色与启用状态（前端禁改当前自身角色/启用状态） |
 | | `POST` | `/api/users/{id}/reset-password` | `ResetUserPasswordRequest` | `UsersView` 重置目标用户密码并强制吊销旧会话（`204`） |
-| | `POST` | `/api/users/{id}/delete` | — | `UsersView` 删除用户（前端禁用当前自身删除，配合后端保护最后一个管理员，`204`） |
+| | `POST` | `/api/users/{id}/delete` | — | `UsersView` 删除用户（禁删自身，遇 `409` 引导先执行资产过户，`204`） |
+| | `GET` | `/api/users/{id}/grants` | path `id` | `UserGrantsModal`（仅 `Admin`）加载目标用户已获授权的同步作业清单 |
+| | `POST` | `/api/users/{id}/grants/sync` | `SyncUserGrantsRequest` | `UserGrantsModal`（仅 `Admin`）全量同步目标用户的同步作业授权清单 |
+| | `POST` | `/api/users/{id}/transfer-assets` | `TransferAssetsRequest` | `TransferAssetsModal`（仅 `Admin`）将用户名下数据源与作业一键过户给接任者 |
 
 ---
 
@@ -239,15 +247,19 @@ flowchart LR
   - **表级明细表 (`tableLogs`)**：全宽不挤压展示 `Stage`、`源表 → 目标表`、`模式`、`状态`、`重试 (attemptCount)`、`读 / 写行数 (batchesProcessed 悬浮)`、`推进水位线 (newWatermarkValue)`、`自增校准 (autoIncrementReseededTo)`、`诊断` 按钮。
   - **诊断日志抽屉 (`DiagnosticDrawer.vue`, `480px` 全视口遮罩)**：仅展示真实 `errorSummary` 与最多 `8 KB` 的 `diagnosticExcerpt`（`#0F172A` 等宽面板 + `自动换行` / `复制` / `导出 .log`）。
 
-### 5.5 身份认证、强制改密与三角色权限管控 (`LoginView.vue` + `ChangePasswordModal.vue` + `UsersView.vue`)
+### 5.5 身份认证、行级数据权限、双向作业共享与离职交接 (`LoginView` + `JobShareModal` + `UsersView`)
 - **独立认证页 (`/login`)**：不挂载 `AppShell`，提供浅色/暗黑切换按钮；自动探测 `GET /api/auth/bootstrap-status`：
   - `isInitialized === false`：展示“首次部署 · 初始化管理员账号”表单（默认用户名 `admin`、显示名称、密码 `>= 8` 位、确认密码），提交后自动登录跳转 `/jobs`；
   - `isInitialized === true`：展示标准登录表单，支持回车提交，清晰呈现 `401` 凭据/禁用提示与 `429` 登录频控锁定提示；
   - 后端离线时展示错误提示与“重新检测服务状态”按钮。
 - **强制改密弹窗 (`ChangePasswordModal.vue`)**：当 `authStore.mustChangePassword === true` 时以不可关闭模式（禁遮罩、禁 ESC、禁关闭按钮）强制弹出，修改成功后自动轮换 Bearer Token 并解除限制（同步提供“退出登录”以便切换账号）。
-- **用户管理 (`/users`，仅 `Admin`)**：支持用户名/显示名检索、按角色筛选、新建用户、编辑显示名/角色/启用状态、重置密码与删除确认；对当前登录自身账号禁用删除、禁用与角色变更按钮，配合后端保护最后一个管理员。
-- **只读角色 (`Viewer`，`!authStore.canWrite`) 全局防呆**：
-  - `EnvironmentsView`、`DataSourcesView`、`JobsListView`、`JobEditorView`（含 `StageTaskCard`、`TaskConfigDrawer`）、`RunsMonitorView`、`RunDetailView`、`SchemaPlanModal` 统一隐藏或禁用新建/编辑/保存/删除/测通/启停/触发/取消/执行 DDL 等全部写操作按钮，并呈现简洁的只读提示，同时完整保留配置浏览、`${KEY}` 复制、Schema DDL 预览与 8 KB 诊断日志查看能力。
+- **行级权限统一消费 `effectiveAccess` (`Admin` | `Owner` | `Operate` | `ReadOnly`)**：
+  - **环境配置 (`/environments`)**：仅 `Admin` 可新建/编辑/删除，`Operator` 进入展示只读横幅（“环境配置由系统管理员统一维护，运维人员可只读查看并引用 `${VAR}`”）并禁用写操作，`Viewer` 路由拦截回 `/jobs`。
+  - **数据源 (`/datasources`)**：增加 `全部 | 我的 | 公共` 作用域筛选胶囊；公共数据源展示 `公共·只读`（琥珀）/ `公共·可读写`（蓝）标签与归属人；非自身且非 `Admin` 的公共数据源仅允许“测通”、隐藏编辑/删除；`DataSourceFormDrawer` 仅 `Admin` 展示 `shareScope` 分段选择，`MySqlFormView` 仅 `Admin` 可开启 `trustedForLocalInfile`；`TaskConfigDrawer` 源库按公共/我的分组，目标库自动过滤 `SharedReadOnly`。
+  - **同步作业 (`/jobs` & `/jobs/:id/edit`)**：工具栏新增 `全部 | 我创建的 | 共享给我` 胶囊（`Viewer` 不展示，0 授权呈现明确空态引导）；非自建共享作业名称旁展示 `共享·只读` / `共享·运维` 标签；操作按钮严格按 `effectiveAccess` 分级（`Admin`/`Owner` 编辑/删/共享/DDL 预览、`Operate` 只读配置 + 启停/触发/取消、`ReadOnly` 纯只读查看）；只读查看详情时直接消费 `SyncTableTaskResponse` 内联快照字段渲染引擎与名称，不发 `/api/datasources` 请求且隐藏 `DDL 预览`。
+  - **双向授权与离职过户闭环**：
+    - 作业侧：`JobShareModal.vue`（`480px`）由 `Admin`/`Owner` 从 `GET /api/auth/shareable-users` 选人授权（选 `Viewer` 自动锁定 `只读查看`），`Admin` 可就地过户作业负责人（`POST /api/jobs/{id}/transfer-owner`）；
+    - 用户侧：`UsersView.vue`（仅 `Admin`）为非 `Admin` 行新增 `授权作业`（`UserGrantsModal.vue`，调用 `POST /api/users/{id}/grants/sync`），为 `Admin`/`Operator` 行新增 `过户资产`（`TransferAssetsModal.vue`，调用 `POST /api/users/{id}/transfer-assets`），配合删除 `409` 提示形成离职交接闭环。
 
 ---
 
@@ -348,11 +360,15 @@ web/
         │       └── PostgresFormView.vue
         ├── jobs/
         │   ├── ColumnMappingTable.vue       # 列映射、PK/自增/ALWAYS 标记与类型覆盖表
+        │   ├── JobShareModal.vue            # 480px 作业共享成员管理与 Admin 负责人过户弹窗
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 熔断弹窗
-        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片
-        │   └── TaskConfigDrawer.vue         # 单表元数据探查、无主键防呆与策略抽屉
-        └── runs/
-            └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志抽屉
+        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片（支持只读内联快照）
+        │   └── TaskConfigDrawer.vue         # 单表元数据探查、源库分组/目标过滤只读源与快照查看抽屉
+        ├── runs/
+        │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志抽屉
+        └── users/
+            ├── TransferAssetsModal.vue      # 460px Admin 离职资产一键过户弹窗
+            └── UserGrantsModal.vue          # 520px Admin 用户侧批量授权作业弹窗
 ```
 
 ---

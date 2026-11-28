@@ -21,7 +21,8 @@ const message = useMessage();
 const dialog = useDialog();
 const authStore = useAuthStore();
 const envStore = useEnvironmentStore();
-const canWrite = computed(() => authStore.canWrite);
+/** 仅系统管理员可维护运行环境配置，运维人员只读查看并引用 ${VAR} */
+const canManage = computed(() => authStore.isAdmin);
 
 const mode = ref<'edit' | 'create'>('edit');
 const selectedKey = ref('');
@@ -160,7 +161,7 @@ onMounted(async () => {
     if (disposed) return;
     const preferred = envStore.byKey(envStore.currentEnvironmentKey)?.key ?? envStore.items[0]?.key;
     if (preferred) await selectEnvironment(preferred);
-    else if (canWrite.value) startCreate();
+    else if (canManage.value) startCreate();
   } catch (e) {
     if (!disposed) message.error(extractErrorMessage(e, '加载运行环境列表失败'));
   }
@@ -174,8 +175,8 @@ onUnmounted(() => {
 
 <template>
   <div class="page-container">
-    <NAlert v-if="!canWrite" type="info" :bordered="false">
-      当前为只读角色（Viewer），仅可浏览运行环境配置与 ${VAR} 变量字典，无法新建、修改或删除环境。
+    <NAlert v-if="!canManage" type="info" :bordered="false">
+      环境配置由系统管理员统一维护，运维人员可只读查看并引用 &#36;{VAR}
     </NAlert>
 
     <div class="env-layout">
@@ -183,7 +184,7 @@ onUnmounted(() => {
       <aside class="surface-card env-sidebar">
         <div class="env-sidebar__header">
           <h2 class="section-title">环境列表</h2>
-          <NButton v-if="canWrite" size="small" type="primary" @click="startCreate">
+          <NButton v-if="canManage" size="small" type="primary" @click="startCreate">
             <template #icon><Plus :size="14" /></template>
             新建
           </NButton>
@@ -192,7 +193,7 @@ onUnmounted(() => {
         <NSpin :show="envStore.loading">
           <div v-if="envStore.items.length === 0 && !envStore.loading" class="env-sidebar__empty">
             <NEmpty description="暂无运行环境" size="small">
-              <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="startCreate">新建环境</NButton></template>
+              <template v-if="canManage" #extra><NButton size="small" type="primary" @click="startCreate">新建环境</NButton></template>
             </NEmpty>
           </div>
 
@@ -219,10 +220,10 @@ onUnmounted(() => {
       <section class="surface-card env-detail">
         <div class="env-detail__header">
           <div class="env-detail__title-row">
-            <h2 class="section-title">{{ isCreateMode ? '新建运行环境' : (canWrite ? '编辑环境' : '环境详情') }}</h2>
+            <h2 class="section-title">{{ isCreateMode ? '新建运行环境' : (canManage ? '编辑环境' : '环境详情') }}</h2>
             <EnvTag v-if="!isCreateMode && selectedKey" :env-key="selectedKey" size="medium" />
           </div>
-          <div v-if="canWrite" class="page-toolbar-group">
+          <div v-if="canManage" class="page-toolbar-group">
             <NButton v-if="!isCreateMode && selectedKey" size="small" type="error" secondary :loading="deleting" @click="handleDelete">
               <template #icon><Trash2 :size="14" /></template>
               删除
@@ -239,33 +240,33 @@ onUnmounted(() => {
             <div class="env-form__grid-2">
               <div class="env-form__field">
                 <label class="env-form__label">环境标识 (Key) *</label>
-                <NInput v-model:value="form.key" :disabled="!canWrite || !isCreateMode" :status="keyError ? 'error' : undefined" class="mono" placeholder="例如：Prod / Staging / UAT" />
+                <NInput v-model:value="form.key" :disabled="!canManage || !isCreateMode" :status="keyError ? 'error' : undefined" class="mono" placeholder="例如：Prod / Staging / UAT" />
                 <span v-if="keyError" class="env-form__err">{{ keyError }}</span>
-                <span v-else-if="!isCreateMode && canWrite" class="muted-text">编辑模式下 Key 锁定只读，防止误创建新环境</span>
+                <span v-else-if="!isCreateMode && canManage" class="muted-text">编辑模式下 Key 锁定只读，防止误创建新环境</span>
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">显示名称 *</label>
-                <NInput v-model:value="form.name" :disabled="!canWrite" placeholder="例如：生产环境" />
+                <NInput v-model:value="form.name" :disabled="!canManage" placeholder="例如：生产环境" />
               </div>
             </div>
 
             <div class="env-form__field">
               <label class="env-form__label">描述说明</label>
-              <NInput v-model:value="form.description" :disabled="!canWrite" placeholder="可选：说明该环境面向的集群或用途" />
+              <NInput v-model:value="form.description" :disabled="!canManage" placeholder="可选：说明该环境面向的集群或用途" />
             </div>
 
             <div class="env-form__grid-3">
               <div class="env-form__field">
                 <label class="env-form__label">默认批次大小 (行) *</label>
-                <NInputNumber v-model:value="form.defaultBatchSize" :disabled="!canWrite" :min="1" :step="500" />
+                <NInputNumber v-model:value="form.defaultBatchSize" :disabled="!canManage" :min="1" :step="500" />
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">最大并发同步表数 *</label>
-                <NInputNumber v-model:value="form.maxParallelTables" :disabled="!canWrite" :min="1" :max="64" />
+                <NInputNumber v-model:value="form.maxParallelTables" :disabled="!canManage" :min="1" :max="64" />
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">默认命令超时 (秒) *</label>
-                <NInputNumber v-model:value="form.defaultCommandTimeoutSeconds" :disabled="!canWrite" :min="1" :step="30" />
+                <NInputNumber v-model:value="form.defaultCommandTimeoutSeconds" :disabled="!canManage" :min="1" :step="30" />
               </div>
             </div>
 
@@ -276,7 +277,7 @@ onUnmounted(() => {
               </div>
               <KeyValueTable
                 v-model="form.variables"
-                :disabled="!canWrite"
+                :disabled="!canManage"
                 key-placeholder="变量名，如 DORIS_FE_HOST"
                 value-placeholder="变量值，如 10.20.2.30"
                 add-button-text="添加变量"

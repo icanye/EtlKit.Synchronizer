@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { NButton, NSpace, NSwitch, NTag, NTooltip } from 'naive-ui';
 import { ArrowDown, ArrowRight, ArrowUp, Copy, Eye, FileCode2, Settings2, Trash2 } from 'lucide-vue-next';
-import type { DataSourceResponse, UpsertSyncTableTaskRequest } from '@/api/types';
+import type { DataSourceResponse, DbEngine, UpsertSyncTableTaskRequest } from '@/api/types';
 import { DEFAULT_BATCH_SIZE } from '@/constants/syncPolicies';
 import EngineBadge from '@/components/common/EngineBadge.vue';
 import SyncModeBadge from '@/components/common/SyncModeBadge.vue';
@@ -10,19 +10,29 @@ import SyncModeBadge from '@/components/common/SyncModeBadge.vue';
 /**
  * 分阶段编排泳道内的单表任务卡片：
  * 以单行紧凑卡片展示源/目标库引擎与表名、同步模式、批次与水位线信息，
- * 并提供跨阶段上下调整、DDL 预览、抽屉配置、复制与删除操作。
+ * 支持优先回退至作业详情内联只读快照（sourceEngine/sourceName），彻底解耦 Viewer 对 dataSourceStore 的依赖。
  */
 const props = defineProps<{
   /** 单表任务配置 */
   task: UpsertSyncTableTaskRequest;
   /** 所在阶段序号（从 1 开始） */
   stageNumber: number;
-  /** 源数据源摘要（用于渲染引擎徽章） */
+  /** 源数据源摘要（编辑态优先使用） */
   sourceDs?: DataSourceResponse;
-  /** 目标数据源摘要（用于渲染引擎徽章） */
+  /** 目标数据源摘要（编辑态优先使用） */
   targetDs?: DataSourceResponse;
-  /** 只读角色模式（禁用启停并隐藏阶段调整/复制/删除） */
+  /** 源数据源内联快照名称（Viewer / 非 Owner 零 /api/datasources 请求回退） */
+  sourceName?: string | null;
+  /** 源数据源内联快照引擎 */
+  sourceEngine?: DbEngine | null;
+  /** 目标数据源内联快照名称 */
+  targetName?: string | null;
+  /** 目标数据源内联快照引擎 */
+  targetEngine?: DbEngine | null;
+  /** 只读模式（禁用启停并隐藏阶段调整/复制/删除） */
   readonly?: boolean;
+  /** 是否展示 DDL 预览按钮（仅具备编辑权角色可见，避免无数据源权限触发 403） */
+  showPreviewDdl?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +43,14 @@ const emit = defineEmits<{
   'toggle-enabled': [value: boolean];
   'move-stage': [delta: -1 | 1];
 }>();
+
+const resolvedSourceEngine = computed(() => props.sourceDs?.engine ?? props.sourceEngine ?? null);
+const resolvedSourceName = computed(() => props.sourceDs?.name ?? props.sourceName ?? '数据源');
+const resolvedTargetEngine = computed(() => props.targetDs?.engine ?? props.targetEngine ?? null);
+const resolvedTargetName = computed(() => props.targetDs?.name ?? props.targetName ?? '数据源');
+const allowPreviewDdlButton = computed(() =>
+  props.showPreviewDdl !== undefined ? props.showPreviewDdl : !props.readonly,
+);
 
 const sourceLabel = computed(() => {
   const schema = props.task.sourceSchema?.trim();
@@ -62,15 +80,15 @@ const canPreviewDdl = computed(
     <!-- 左：源表 → 目标表流向 -->
     <div class="task-card__flow">
       <div class="task-card__endpoint">
-        <EngineBadge :engine="sourceDs?.engine" size="small" compact />
-        <span class="mono task-card__table" :title="`${sourceDs?.name ?? '未知数据源'} · ${sourceLabel}`">
+        <EngineBadge :engine="resolvedSourceEngine" size="small" compact />
+        <span class="mono task-card__table" :title="`${resolvedSourceName} · ${sourceLabel}`">
           {{ sourceLabel }}
         </span>
       </div>
       <ArrowRight :size="14" class="task-card__arrow" />
       <div class="task-card__endpoint">
-        <EngineBadge :engine="targetDs?.engine" size="small" compact />
-        <span class="mono task-card__table" :title="`${targetDs?.name ?? '未知数据源'} · ${targetLabel}`">
+        <EngineBadge :engine="resolvedTargetEngine" size="small" compact />
+        <span class="mono task-card__table" :title="`${resolvedTargetName} · ${targetLabel}`">
           {{ targetLabel }}
         </span>
       </div>
@@ -131,7 +149,7 @@ const canPreviewDdl = computed(
           </template>
           移至 Stage {{ stageNumber + 1 }}
         </NTooltip>
-        <NButton size="tiny" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl')">
+        <NButton v-if="allowPreviewDdlButton" size="tiny" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl')">
           <template #icon><FileCode2 :size="13" /></template>
           DDL 预览
         </NButton>

@@ -2,12 +2,15 @@ import { ref } from 'vue';
 import { defineStore } from 'pinia';
 import { apiClient } from '@/api/client';
 import type { HealthStatusResponse } from '@/api/types';
+import { useAuthStore } from './auth';
 
 const HEALTH_POLL_INTERVAL_MS = 15_000;
 
 /**
  * 后端健康与活跃运行计数 Store：
- * 每 15 秒通过 apiClient 探测 GET /health，驱动顶栏“API 在线/离线”状态点与侧边栏“运行监控”蓝底胶囊计数。
+ * 1. 每 15 秒探测 GET /health 判断服务端在线状态；
+ * 2. 已认证时同步拉取 GET /api/runs/active-count，按当前用户可见作业范围精准驱动侧边栏与顶栏蓝点，
+ *    避免向 Viewer/Operator 泄露全局未授权活跃计数导致幽灵红点。
  */
 export const useHealthStore = defineStore('health', () => {
   const isOnline = ref(false);
@@ -26,19 +29,36 @@ export const useHealthStore = defineStore('health', () => {
     }
     inFlight = true;
     try {
-      const result = await apiClient.GET('/health');
-      if (!result.response.ok) {
+      const authStore = useAuthStore();
+      const shouldFetchScopedCount = authStore.isAuthenticated;
+
+      const [healthRes, activeCountRes] = await Promise.all([
+        apiClient.GET('/health'),
+        shouldFetchScopedCount
+          ? apiClient.GET('/api/runs/active-count').catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!healthRes.response.ok) {
         isOnline.value = false;
         status.value = 'Offline';
         return false;
       }
 
       // OpenAPI 中 /health 为匿名对象（content?: never），openapi-fetch 运行期仍会自动解析 JSON 放入 data。
-      const payload = result.data as Partial<HealthStatusResponse> | undefined;
+      const payload = healthRes.data as Partial<HealthStatusResponse> | undefined;
       isOnline.value = true;
       status.value = typeof payload?.status === 'string' ? payload.status : 'Healthy';
-      activeRuns.value = typeof payload?.activeRuns === 'number' ? payload.activeRuns : 0;
       timestampUtc.value = typeof payload?.timestampUtc === 'string' ? payload.timestampUtc : null;
+
+      if (shouldFetchScopedCount) {
+        if (activeCountRes?.response.ok && typeof activeCountRes.data?.activeRuns === 'number') {
+          activeRuns.value = activeCountRes.data.activeRuns;
+        }
+      } else {
+        activeRuns.value = 0;
+      }
+
       lastCheckedAt.value = Date.now();
       return true;
     } catch {

@@ -18,6 +18,8 @@ declare module 'vue-router' {
     standalone?: boolean;
     /** 仅允许 Admin 角色访问 */
     requiresAdmin?: boolean;
+    /** 仅允许 Admin 或 Operator 角色访问（拦截 Viewer，杜绝 403） */
+    requiresOperator?: boolean;
     /** 需要写权限（Admin 或 Operator）方可进入 */
     requiresWrite?: boolean;
   }
@@ -87,13 +89,13 @@ const routes: RouteRecordRaw[] = [
     path: '/datasources',
     name: 'datasources',
     component: () => import('@/views/DataSourcesView.vue'),
-    meta: { title: '数据源', navKey: 'datasources' },
+    meta: { title: '数据源', navKey: 'datasources', requiresOperator: true },
   },
   {
     path: '/environments',
     name: 'environments',
     component: () => import('@/views/EnvironmentsView.vue'),
-    meta: { title: '环境配置', navKey: 'environments' },
+    meta: { title: '环境配置', navKey: 'environments', requiresOperator: true },
   },
   {
     path: '/users',
@@ -140,6 +142,11 @@ router.beforeEach(async (to) => {
 
   if (to.meta.requiresAdmin && !authStore.isAdmin) {
     notifyWarning('无权访问：仅管理员角色可进入用户管理页面');
+    return '/jobs';
+  }
+
+  if (to.meta.requiresOperator && !authStore.canWrite) {
+    notifyWarning('无权访问：只读角色仅可访问已授权的同步作业与运行监控');
     return '/jobs';
   }
 

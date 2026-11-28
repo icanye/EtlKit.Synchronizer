@@ -375,6 +375,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/shareable-users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * /api/auth/shareable-users · 获取可供作业共享选择的已启用用户精简名单
+         * @description 获取可供作业共享选择的已启用用户精简名单
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ShareableUserResponse"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/users": {
         parameters: {
             query?: never;
@@ -634,6 +673,182 @@ export interface paths {
                 };
                 /** @description Conflict */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/{id}/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * /api/users/{id:guid}/grants · 查询指定用户已获授权的同步作业清单（仅管理员）
+         * @description 查询指定用户已获授权的同步作业清单（仅管理员）
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SyncJobGrantResponse"][];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/{id}/grants/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/users/{id:guid}/grants/sync · 全量同步指定用户的同步作业授权清单（仅管理员）
+         * @description 全量同步指定用户的同步作业授权清单（仅管理员）
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SyncUserGrantsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SyncJobGrantResponse"][];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/{id}/transfer-assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/users/{id:guid}/transfer-assets · 将指定用户名下的全部数据源与同步作业一键过户给接任者（仅管理员）
+         * @description 将指定用户名下的全部数据源与同步作业一键过户给接任者（仅管理员）
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TransferAssetsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TransferAssetsResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -1993,6 +2208,251 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/jobs/{id}/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * /api/jobs/{id:guid}/grants · 查询指定同步作业的授权成员列表
+         * @description 查询指定同步作业的授权成员列表
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SyncJobGrantResponse"][];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * /api/jobs/{id:guid}/grants · 新增或更新同步作业的成员共享权限
+         * @description 新增或更新同步作业的成员共享权限
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["UpsertSyncJobGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SyncJobGrantResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{id}/grants/{userId}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/jobs/{id:guid}/grants/{userId:guid}/delete · 移除指定成员对该同步作业的共享授权
+         * @description 移除指定成员对该同步作业的共享授权
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    userId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description No Content */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{id}/transfer-owner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/jobs/{id:guid}/transfer-owner · 管理员将指定同步作业负责人过户给目标运维或管理员
+         * @description 管理员将指定同步作业负责人过户给目标运维或管理员
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TransferOwnerRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SyncJobSummaryResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs": {
         parameters: {
             query?: never;
@@ -2025,6 +2485,45 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["PagedRunsResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/active-count": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * /api/runs/active-count · 查询当前用户可见作业范围内的活跃运行数量
+         * @description 查询当前用户可见作业范围内的活跃运行数量
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ActiveRunsCountResponse"];
                     };
                 };
             };
@@ -2141,6 +2640,10 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ActiveRunsCountResponse: {
+            /** Format: int32 */
+            activeRuns?: number;
+        };
         AuthBootstrapStatusResponse: {
             isInitialized?: boolean;
             /** Format: int32 */
@@ -2239,12 +2742,20 @@ export interface components {
             hasPassword?: boolean;
             maskedPassword?: string;
             environmentKey?: string | null;
+            /** Format: uuid */
+            ownerUserId?: string | null;
+            ownerUsername?: string | null;
+            ownerDisplayName?: string | null;
+            shareScope?: components["schemas"]["DataSourceShareScope"];
+            effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
             options?: components["schemas"]["DriverProfileOptionsDto"];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */
             updatedAtUtc?: string;
         };
+        /** @enum {unknown} */
+        DataSourceShareScope: "Private" | "SharedReadOnly" | "SharedReadWrite";
         /** @enum {unknown} */
         DbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres";
         DiscoverDatabasesRequest: {
@@ -2339,6 +2850,8 @@ export interface components {
         };
         /** @enum {unknown|null} */
         NullableOfCanonicalDataType: "Boolean" | "Int16" | "Int32" | "Int64" | "Int128" | "Float" | "Double" | "Decimal" | "String" | "Bytes" | "DateOnly" | "TimeOnly" | "DateTimeUnspecified" | "DateTimeUtc" | "Guid" | "Json" | null;
+        /** @enum {unknown|null} */
+        NullableOfDataSourceShareScope: "Private" | "SharedReadOnly" | "SharedReadWrite" | null;
         /** @enum {unknown} */
         NullableOfDbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
         /** @enum {unknown|null} */
@@ -2367,6 +2880,15 @@ export interface components {
         ResetUserPasswordRequest: {
             newPassword?: string;
             mustChangePassword?: boolean | null;
+        };
+        /** @enum {unknown} */
+        ResourceAccessLevel: "ReadOnly" | "Operate" | "Owner" | "Admin";
+        ShareableUserResponse: {
+            /** Format: uuid */
+            id?: string;
+            username?: string;
+            displayName?: string;
+            role?: components["schemas"]["UserRole"];
         };
         SchemaApplyRequest: {
             allowDestructive?: boolean;
@@ -2440,7 +2962,7 @@ export interface components {
             password?: string;
         };
         SyncJobDetailResponse: {
-            tasks?: components["schemas"]["SyncTableTask"][];
+            tasks?: components["schemas"]["SyncTableTaskResponse"][];
             /** Format: uuid */
             id?: string;
             name?: string;
@@ -2466,10 +2988,32 @@ export interface components {
             lastRunStatus?: components["schemas"]["NullableOfSyncRunStatus"];
             /** Format: date-time */
             lastRunAtUtc?: string | null;
+            /** Format: uuid */
+            ownerUserId?: string | null;
+            ownerUsername?: string | null;
+            ownerDisplayName?: string | null;
+            effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */
             updatedAtUtc?: string;
+        };
+        /** @enum {unknown} */
+        SyncJobGrantPermission: "ReadOnly" | "Operate";
+        SyncJobGrantResponse: {
+            /** Format: uuid */
+            syncJobId?: string;
+            jobName?: string;
+            /** Format: uuid */
+            userId?: string;
+            username?: string;
+            displayName?: string;
+            userRole?: components["schemas"]["UserRole"];
+            permission?: components["schemas"]["SyncJobGrantPermission"];
+            effectivePermission?: components["schemas"]["SyncJobGrantPermission"];
+            grantedByUsername?: string | null;
+            /** Format: date-time */
+            grantedAtUtc?: string;
         };
         SyncJobSummaryResponse: {
             /** Format: uuid */
@@ -2497,6 +3041,11 @@ export interface components {
             lastRunStatus?: components["schemas"]["NullableOfSyncRunStatus"];
             /** Format: date-time */
             lastRunAtUtc?: string | null;
+            /** Format: uuid */
+            ownerUserId?: string | null;
+            ownerUsername?: string | null;
+            ownerDisplayName?: string | null;
+            effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */
@@ -2607,7 +3156,7 @@ export interface components {
             errorSummary?: string | null;
             diagnosticExcerpt?: string | null;
         };
-        SyncTableTask: {
+        SyncTableTaskResponse: {
             /** Format: uuid */
             id?: string;
             /** Format: uuid */
@@ -2617,11 +3166,15 @@ export interface components {
             isEnabled?: boolean;
             /** Format: uuid */
             sourceDataSourceId?: string;
+            sourceDataSourceName?: string | null;
+            sourceEngine?: components["schemas"]["NullableOfDbEngine"];
             sourceSchema?: string | null;
             sourceTable?: string;
             parameterizedFilterSql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
+            targetDataSourceName?: string | null;
+            targetEngine?: components["schemas"]["NullableOfDbEngine"];
             targetSchema?: string | null;
             targetTable?: string;
             syncMode?: components["schemas"]["SyncMode"];
@@ -2636,6 +3189,9 @@ export interface components {
             columnMappings?: components["schemas"]["ColumnMapping"][];
             oracleEmptyStringPolicy?: components["schemas"]["OracleEmptyStringPolicy"];
             highPrecisionNumericPolicy?: components["schemas"]["HighPrecisionNumericPolicy"];
+        };
+        SyncUserGrantsRequest: {
+            grants?: components["schemas"]["UserGrantItemRequest"][];
         };
         TableSchema: {
             engine?: components["schemas"]["DbEngine"];
@@ -2687,6 +3243,20 @@ export interface components {
         TestSavedDataSourceRequest: {
             environmentKey?: string | null;
         } | null;
+        TransferAssetsRequest: {
+            /** Format: uuid */
+            targetUserId?: string;
+        };
+        TransferAssetsResponse: {
+            /** Format: int32 */
+            transferredDataSources?: number;
+            /** Format: int32 */
+            transferredJobs?: number;
+        };
+        TransferOwnerRequest: {
+            /** Format: uuid */
+            targetUserId?: string;
+        };
         TriggerJobRequest: {
             environmentKey?: string | null;
         } | null;
@@ -2706,7 +3276,18 @@ export interface components {
             username?: string;
             password?: string | null;
             environmentKey?: string | null;
+            shareScope?: components["schemas"]["NullableOfDataSourceShareScope"];
             options?: components["schemas"]["DriverProfileOptionsDto2"];
+        };
+        UpsertSyncJobGrantRequest: {
+            /** Format: uuid */
+            userId?: string;
+            permission?: components["schemas"]["SyncJobGrantPermission"];
+        };
+        UserGrantItemRequest: {
+            /** Format: uuid */
+            syncJobId?: string;
+            permission?: components["schemas"]["SyncJobGrantPermission"];
         };
         UpsertEnvironmentRequest: {
             key?: string | null;

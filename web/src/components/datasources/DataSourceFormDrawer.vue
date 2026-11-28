@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, ref } from 'vue';
 import {
-  NButton, NDrawer, NDrawerContent, NSelect, NSpin, useMessage, type SelectOption,
+  NButton, NDrawer, NDrawerContent, NRadioButton, NRadioGroup, NSelect, NSpin, useMessage, type SelectOption,
 } from 'naive-ui';
 import { PlugZap, Save, X } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
-import type { ConnectionTestResult, DataSourceResponse, DbEngine } from '@/api/types';
+import type { ConnectionTestResult, DataSourceResponse, DataSourceShareScope, DbEngine } from '@/api/types';
+import { DATA_SOURCE_SHARE_SCOPE_META, DATA_SOURCE_SHARE_SCOPE_OPTIONS } from '@/constants/auth';
 import { ENGINE_META } from '@/constants/engines';
+import { useAuthStore } from '@/stores/auth';
 import { useEnvironmentStore } from '@/stores/environments';
 import ConnectionTestResultBar from './ConnectionTestResultBar.vue';
 import {
@@ -35,7 +37,13 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const authStore = useAuthStore();
 const envStore = useEnvironmentStore();
+const isAdmin = computed(() => authStore.isAdmin);
+const shareScopeDescription = computed(() => {
+  const scope = activeModel.value?.shareScope ?? 'Private';
+  return DATA_SOURCE_SHARE_SCOPE_META[scope]?.description ?? '';
+});
 
 const isEditMode = computed(() => Boolean(props.dataSourceId));
 const loadingDetail = ref(Boolean(props.dataSourceId));
@@ -132,7 +140,7 @@ async function handleSave() {
   if (err) return message.warning(err);
   saving.value = true;
   try {
-    const payload = buildUpsertDataSourcePayload(model);
+    const payload = buildUpsertDataSourcePayload(model, isAdmin.value);
     const res = isEditMode.value && props.dataSourceId
       ? await apiClient.POST('/api/datasources/{id}/update', { params: { path: { id: props.dataSourceId } }, body: payload })
       : await apiClient.POST('/api/datasources', { body: payload });
@@ -229,6 +237,28 @@ onUnmounted(() => {
               placeholder="输入关键词检索数据库类型，如 SQL Server / MySQL / Doris / Oracle / PG"
               @update:value="handleEngineChange"
             />
+          </div>
+
+          <!-- 共享范围（仅 Admin 可配置：决定公共资产的源/目可用边界） -->
+          <div v-if="isAdmin && activeModel" class="ds-form__field">
+            <div class="ds-form__label-row">
+              <span class="ds-form__label">共享范围 (shareScope)</span>
+            </div>
+            <NRadioGroup
+              :value="activeModel.shareScope"
+              size="small"
+              :disabled="saving"
+              @update:value="(v: DataSourceShareScope) => { if (activeModel) activeModel.shareScope = v; }"
+            >
+              <NRadioButton
+                v-for="opt in DATA_SOURCE_SHARE_SCOPE_OPTIONS"
+                :key="opt.value"
+                :value="opt.value"
+              >
+                {{ opt.label }}
+              </NRadioButton>
+            </NRadioGroup>
+            <span class="muted-text ds-form__lock-hint">{{ shareScopeDescription }}</span>
           </div>
 
           <!-- 按当前数据库类型挂载独立专属视图与独立 ViewModel 实例，切换类型时销毁重建 -->

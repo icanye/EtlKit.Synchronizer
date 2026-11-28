@@ -107,11 +107,15 @@ web/
         │       └── PostgresFormView.vue
         ├── jobs/
         │   ├── ColumnMappingTable.vue       # 源列 -> 目标列映射、PK/自增/ALWAYS 标记与类型覆盖表
+        │   ├── JobShareModal.vue            # 480px 作业共享成员管理与 Admin 负责人过户弹窗
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 破坏性变更阻断弹窗
-        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片
-        │   └── TaskConfigDrawer.vue         # 单表元数据探查、无主键防呆与策略抽屉
-        └── runs/
-            └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志查看与导出抽屉
+        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片（支持内联只读快照渲染）
+        │   └── TaskConfigDrawer.vue         # 单表元数据探查、源库分组、目标库过滤只读源与只读快照抽屉
+        ├── runs/
+        │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志查看与导出抽屉
+        └── users/
+            ├── TransferAssetsModal.vue      # 460px 离职资产一键过户弹窗（/api/users/{id}/transfer-assets）
+            └── UserGrantsModal.vue          # 520px 用户侧批量授权作业弹窗（/api/users/{id}/grants/sync）
 ```
 
 ---
@@ -126,10 +130,12 @@ web/
    - `AppRoot.vue` 在 `route.meta.standalone === true` 时直接渲染 `<RouterView />`，未认证时绝不挂载 `AppShell`，彻底杜绝未授权业务 API 请求；
    - `LoginView.vue` 自动识别 `isInitialized === false`（首次部署初始化管理员并登录）与 `isInitialized === true`（账号密码登录，区分展示 `401` 与 `429` 提示）；
    - 登出或会话失效时必须同步调用 `useEnvironmentStore().reset()`、`useDataSourceStore().reset()` 与 `useHealthStore().reset()`，严防切换账号残留上一会话数据。
-4. **强制改密、用户管理与只读角色防呆 (`AppShell` & `ChangePasswordModal` & `UsersView`)**：
-   - `AppShell` 顶栏右侧提供紧凑用户菜单（用户名 + `管理员`/`运维`/`只读` 角色标签 + `修改密码`/`退出登录`）；当 `authStore.mustChangePassword === true` 时弹出不可关闭的 `ChangePasswordModal.vue`；
-   - `/users`（`meta.requiresAdmin: true`）仅对 `Admin` 可见与可访问，提供用户列表、新建、编辑角色/启用状态、重置密码与删除确认，前端禁用当前登录自身账号的删除、禁用与角色变更；
-   - `Viewer`（`!authStore.canWrite`）在所有业务视图（`EnvironmentsView`、`DataSourcesView`、`JobsListView`、`JobEditorView`、`StageTaskCard`、`TaskConfigDrawer`、`SchemaPlanModal`、`RunsMonitorView`、`RunDetailView`）隐藏或禁用全部写操作按钮并给出只读提示，同时保留只读查看、DDL 预览与诊断日志查阅能力。
+4. **纯净 Viewer 视口、行级 `effectiveAccess` 边界、双向授权与离职过户 (`AppShell` & `Jobs` & `Users`)**：
+   - `AppShell` 左侧菜单对 `Viewer` 仅展示 `同步作业` 与 `运行监控` 2 项，隐藏顶栏环境选择器与 `API 文档`；路由守卫对 `/datasources`、`/environments` 增加 `requiresOperator: true` 拦截 `Viewer` 回 `/jobs`；`AppShell` / `JobsListView` / `JobEditorView` 对 `Viewer`（及非编辑态）绝不调用 `/api/environments` 或 `/api/datasources`，确保首屏零 403；`useHealthStore` 在已认证时同步拉取 `GET /api/runs/active-count` 按用户可见范围精准驱动蓝点；
+   - 全站按钮统一消费后端 DTO 下发的 `effectiveAccess`（`Admin` / `Owner` / `Operate` / `ReadOnly`）与 `constants/auth.ts` 助手（`canEditResource` / `canOperateResource` / `canShareResource`），严禁硬猜角色；
+   - `EnvironmentsView` 仅 `Admin` 可写，`Operator` 只读查看并引用 `${VAR}`；`DataSourcesView` 提供 `全部 | 我的 | 公共` 筛选胶囊、公共数据源标签与归属人展示，仅 `Admin` 可在抽屉配置 `shareScope` 与 MySQL `trustedForLocalInfile`；`TaskConfigDrawer` 源库按公共/我的分组、目标库自动过滤 `SharedReadOnly`；
+   - `JobsListView` 与 `JobEditorView` 提供 `全部 | 我创建的 | 共享给我` 胶囊、共享标签（`共享·只读`/`共享·运维`）、`JobShareModal.vue`（作业侧选人共享 + `Admin` 负责人过户），只读态直接渲染 `SyncTableTaskResponse` 内联数据源快照并隐藏 `DDL 预览`；
+   - `/users`（`meta.requiresAdmin: true`）为非 `Admin` 行新增 `授权作业`（`UserGrantsModal.vue`），为 `Admin`/`Operator` 行新增 `过户资产`（`TransferAssetsModal.vue`），与删除 `409` 提示组成离职交接闭环。
 
 ### Step 2: 环境与数据源配置体验 (`EnvironmentsView` & `DataSourcesView`)
 1. **`${VAR}` 变量联动提示**：在数据源的 `host`、`databaseName`、`defaultSchema`、`username` 及 `KeyValueTable` 安全扩展参数/映射值中统一复用 `VarInsertInput.vue`，提供当前 `EnvironmentProfile.variables` 快捷插入，严禁提供原始连接字符串输入框。
