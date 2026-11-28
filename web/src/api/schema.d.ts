@@ -508,8 +508,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/update · 更新用户展示名、RBAC 角色或启用状态（禁用时立即吊销全部会话）
-         * @description 更新用户展示名、RBAC 角色或启用状态（禁用时立即吊销全部会话）
+         * /api/users/{id:guid}/update · 更新用户展示名、RBAC 角色或启用状态（禁止自停/自降级与停用末管理员；禁用时立即清除全部会话）
+         * @description 更新用户展示名、RBAC 角色或启用状态（禁止自停/自降级与停用末管理员；禁用时立即清除全部会话）
          */
         post: {
             parameters: {
@@ -580,8 +580,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/status · 管理员行内快捷启用或停用目标用户账号（停用时立即强制下线，禁止停用自身或最后管理员）
-         * @description 管理员行内快捷启用或停用目标用户账号（停用时立即强制下线，禁止停用自身或最后管理员）
+         * /api/users/{id:guid}/status · 快捷切换用户启用或停用状态（禁止自停与停用末管理员；停用立即删除全部活跃会话，启用同步清理锁定态）
+         * @description 快捷切换用户启用或停用状态（禁止自停与停用末管理员；停用立即删除全部活跃会话，启用同步清理锁定态）
          */
         post: {
             parameters: {
@@ -594,7 +594,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["SetUserStatusRequest"];
+                    "application/json": components["schemas"]["SetUserEnabledRequest"];
                 };
             };
             responses: {
@@ -605,15 +605,6 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["AuthUserResponse"];
-                    };
-                };
-                /** @description Bad Request */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/problem+json": components["schemas"]["ProblemDetails"];
                     };
                 };
                 /** @description Not Found */
@@ -652,8 +643,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/users/{id:guid}/unlock · 管理员立即解除因连续登录失败被锁定的用户账号
-         * @description 管理员立即解除因连续登录失败被锁定的用户账号
+         * /api/users/{id:guid}/unlock · 管理员一键解除目标用户因连续登录失败触发的防爆破锁定并清零失败计数
+         * @description 管理员一键解除目标用户因连续登录失败触发的防爆破锁定并清零失败计数
          */
         post: {
             parameters: {
@@ -3194,13 +3185,13 @@ export interface components {
         SetJobEnabledRequest: {
             isEnabled?: boolean;
         };
-        SetUserStatusRequest: {
-            isEnabled?: boolean;
-        };
         SetupAdminRequest: {
             username?: string;
             displayName?: string | null;
             password?: string;
+        };
+        SetUserEnabledRequest: {
+            isEnabled?: boolean;
         };
         ShareableUserResponse: {
             /** Format: uuid */
@@ -3241,6 +3232,8 @@ export interface components {
             ownerUsername?: string | null;
             ownerDisplayName?: string | null;
             effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
+            sourceDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
+            targetDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */

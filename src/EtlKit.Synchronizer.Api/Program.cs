@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Endpoints;
 using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
@@ -92,6 +93,27 @@ builder.Services.AddOpenApi("v1", options =>
             Name = "Authorization",
             Description = "请先调用 POST /api/auth/login（或首次部署调用 POST /api/auth/setup）获取 accessToken，并填入此处。"
         };
+
+        return Task.CompletedTask;
+    });
+
+    // 修复 .NET 9 Microsoft.AspNetCore.OpenApi 在同一 DTO 中多次声明相同元素类型集合（sourceDataSources / targetDataSources）时，
+    // 第二个集合属性 targetDataSources.items 退化为空对象 {}（导致 openapi-typescript 生成 unknown[]）的框架缺陷：
+    // 保留首个属性 sourceDataSources 原样触发 JobDataSourceRefResponse 提升至 components.schemas，仅修正 targetDataSources 的 items 引用。
+    options.AddSchemaTransformer((schema, context, _) =>
+    {
+        if (string.Equals(context.JsonPropertyInfo?.Name, "targetDataSources", StringComparison.Ordinal) &&
+            string.Equals(schema.Type, "array", StringComparison.OrdinalIgnoreCase))
+        {
+            schema.Items = new OpenApiSchema
+            {
+                Reference = new OpenApiReference
+                {
+                    Id = nameof(JobDataSourceRefResponse),
+                    Type = ReferenceType.Schema
+                }
+            };
+        }
 
         return Task.CompletedTask;
     });
