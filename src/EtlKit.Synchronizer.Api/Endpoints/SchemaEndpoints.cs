@@ -1,8 +1,10 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
+using EtlKit.Synchronizer.Infrastructure.Security;
 
 namespace EtlKit.Synchronizer.Api.Endpoints;
 
@@ -46,9 +48,10 @@ public static class SchemaEndpoints
         ISchemaSynchronizer schemaSynchronizer,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        string? validationError = ApiInputValidator.ValidateSchemaPlanRequest(request);
+        if (validationError is not null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "SourceTable and TargetTable are required.");
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid schema plan request", detail: validationError);
         }
 
         (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
@@ -73,11 +76,17 @@ public static class SchemaEndpoints
         }
         catch (KeyNotFoundException ex)
         {
-            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "Source table not found", detail: ex.Message);
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "Source table not found",
+                detail: SecretRedactor.Redact(ex.Message, 1024, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword));
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Schema planning failed", detail: ex.Message);
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Schema planning failed",
+                detail: SecretRedactor.Redact(ex.Message, 1024, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -95,9 +104,10 @@ public static class SchemaEndpoints
         ISchemaSynchronizer schemaSynchronizer,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        string? validationError = ApiInputValidator.ValidateSchemaPlanRequest(request);
+        if (validationError is not null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "SourceTable and TargetTable are required.");
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid schema apply request", detail: validationError);
         }
 
         (ResolvedConnectionContext? sourceCtx, IResult? sourceErr) = await EndpointConnectionResolver.ResolveSavedAsync(
@@ -128,7 +138,7 @@ public static class SchemaEndpoints
                     title: "Blocked by destructive or policy-disallowed schema differences",
                     detail: string.IsNullOrWhiteSpace(reasons)
                         ? "Destructive schema differences require manual resolution or confirmation."
-                        : reasons);
+                        : SecretRedactor.Redact(reasons, 2048, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword));
             }
 
             SchemaSyncPlan applied = await schemaSynchronizer.EnsureTargetSchemaAsync(sourceCtx, targetCtx, ephemeralTask, ct: ct);
@@ -136,11 +146,17 @@ public static class SchemaEndpoints
         }
         catch (KeyNotFoundException ex)
         {
-            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "Source table not found", detail: ex.Message);
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "Source table not found",
+                detail: SecretRedactor.Redact(ex.Message, 1024, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword));
         }
         catch (InvalidOperationException ex)
         {
-            return Results.Problem(statusCode: StatusCodes.Status409Conflict, title: "Schema apply blocked", detail: ex.Message);
+            return Results.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Schema apply blocked",
+                detail: SecretRedactor.Redact(ex.Message, 1024, sourceCtx.DecryptedPassword, targetCtx.DecryptedPassword));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -160,8 +176,13 @@ public static class SchemaEndpoints
             TargetTable = request.TargetTable.Trim(),
             SyncMode = request.SyncMode,
             SchemaSyncPolicy = request.SchemaSyncPolicy,
-            LogicalKeyColumns = request.LogicalKeyColumns ?? [],
-            ColumnMappings = request.ColumnMappings ?? [],
+            LogicalKeyColumns = request.LogicalKeyColumns?
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim())
+                .ToList() ?? [],
+            ColumnMappings = request.ColumnMappings?
+                .Where(m => m is not null)
+                .ToList() ?? [],
             OracleEmptyStringPolicy = request.OracleEmptyStringPolicy,
             HighPrecisionNumericPolicy = request.HighPrecisionNumericPolicy
         };

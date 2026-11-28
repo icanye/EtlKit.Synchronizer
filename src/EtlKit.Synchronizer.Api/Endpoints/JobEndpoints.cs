@@ -114,11 +114,7 @@ public static class JobEndpoints
                 detail: $"SyncJob '{id}' does not exist.");
         }
 
-        SyncRun? latestRun = await db.SyncRuns
-            .AsNoTracking()
-            .Where(r => r.SyncJobId == id)
-            .OrderByDescending(r => r.CreatedAtUtc)
-            .FirstOrDefaultAsync(ct);
+        SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToDetailResponse(job, latestRun, isRunning, DateTime.UtcNow));
@@ -168,7 +164,7 @@ public static class JobEndpoints
             ContinueOnStageFailure = request.ContinueOnStageFailure,
             CreatedAtUtc = nowUtc,
             UpdatedAtUtc = nowUtc,
-            Tasks = request.Tasks.Select(t => ApiDtoMapper.ToTaskEntity(t, jobId)).ToList()
+            Tasks = request.Tasks.Select(t => ApiDtoMapper.ToTaskEntity(t, jobId, allowPreserveExistingId: false)).ToList()
         };
 
         db.SyncJobs.Add(job);
@@ -203,6 +199,18 @@ public static class JobEndpoints
                 detail: $"SyncJob '{id}' does not exist.");
         }
 
+        // 并发一致性防线：作业处于 Queued 或 Running 时禁止修改任务列表与水位线配置，避免破坏在途运行日志或错写增量水位线。
+        bool hasActiveRun = (orchestrator is NativeSyncJobOrchestrator native && native.IsJobActive(id)) ||
+            await db.SyncRuns.AnyAsync(
+                r => r.SyncJobId == id && (r.Status == SyncRunStatus.Queued || r.Status == SyncRunStatus.Running), ct);
+        if (hasActiveRun)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "SyncJob has an active run",
+                detail: $"SyncJob '{job.Name}' is currently queued or running. Wait for completion or cancel the active run before updating.");
+        }
+
         string trimmedName = request.Name.Trim();
         bool duplicateName = await db.SyncJobs.AnyAsync(j => j.Id != id && j.Name.ToLower() == trimmedName.ToLower(), ct);
         if (duplicateName)
@@ -233,11 +241,7 @@ public static class JobEndpoints
         await db.SaveChangesAsync(ct);
         await orchestrator.ReloadSchedulesAsync(ct);
 
-        SyncRun? latestRun = await db.SyncRuns
-            .AsNoTracking()
-            .Where(r => r.SyncJobId == id)
-            .OrderByDescending(r => r.CreatedAtUtc)
-            .FirstOrDefaultAsync(ct);
+        SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToDetailResponse(job, latestRun, isRunning, DateTime.UtcNow));
@@ -265,11 +269,7 @@ public static class JobEndpoints
         await db.SaveChangesAsync(ct);
         await orchestrator.ReloadSchedulesAsync(ct);
 
-        SyncRun? latestRun = await db.SyncRuns
-            .AsNoTracking()
-            .Where(r => r.SyncJobId == id)
-            .OrderByDescending(r => r.CreatedAtUtc)
-            .FirstOrDefaultAsync(ct);
+        SyncRun? latestRun = await LoadLatestRunForJobAsync(db, id, ct);
 
         bool isRunning = IsJobRunning(id, latestRun, orchestrator.GetActiveRunIds().ToHashSet(), orchestrator);
         return Results.Ok(ApiDtoMapper.ToSummaryResponse(job, latestRun, isRunning, DateTime.UtcNow));
@@ -309,18 +309,13 @@ public static class JobEndpoints
     private static async Task<IResult> TriggerJobAsync(
         Guid id,
         string? environmentKey,
-        HttpRequest httpRequest,
+        TriggerJobRequest? body,
         ISyncJobOrchestrator orchestrator,
         CancellationToken ct)
     {
-        string? envOverride = environmentKey;
-        if (string.IsNullOrWhiteSpace(envOverride) &&
-            httpRequest.ContentLength is > 0 &&
-            httpRequest.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true)
-        {
-            TriggerJobRequest? body = await httpRequest.ReadFromJsonAsync<TriggerJobRequest>(ct);
-            envOverride = body?.EnvironmentKey;
-        }
+        string? envOverride = !string.IsNullOrWhiteSpace(environmentKey)
+            ? environmentKey
+            : body?.EnvironmentKey;
 
         try
         {
@@ -445,19 +440,66 @@ public static class JobEndpoints
             return [];
         }
 
-        List<SyncRun> runs = await db.SyncRuns
+        // 利用 (SyncJobId, CreatedAtUtc) 复合索引在 SQL 侧按作业分组取最新 1 条，并仅投影摘要所需 4 个标量列，
+        // 避免全表加载历史 SyncRuns 及 8KB DiagnosticExcerpt 引发内存膨胀。
+        var latestRows = await db.SyncRuns
             .AsNoTracking()
             .Where(r => jobIds.Contains(r.SyncJobId))
-            .OrderByDescending(r => r.CreatedAtUtc)
+            .GroupBy(r => r.SyncJobId)
+            .Select(g => g
+                .OrderByDescending(r => r.CreatedAtUtc)
+                .Select(r => new
+                {
+                    r.SyncJobId,
+                    r.Id,
+                    r.Status,
+                    r.CreatedAtUtc
+                })
+                .First())
             .ToListAsync(ct);
 
-        var latest = new Dictionary<Guid, SyncRun>();
-        foreach (SyncRun run in runs)
+        var latest = new Dictionary<Guid, SyncRun>(latestRows.Count);
+        foreach (var row in latestRows)
         {
-            latest.TryAdd(run.SyncJobId, run);
+            latest[row.SyncJobId] = new SyncRun
+            {
+                Id = row.Id,
+                SyncJobId = row.SyncJobId,
+                Status = row.Status,
+                CreatedAtUtc = row.CreatedAtUtc
+            };
         }
 
         return latest;
+    }
+
+    private static async Task<SyncRun?> LoadLatestRunForJobAsync(
+        SynchronizerDbContext db,
+        Guid jobId,
+        CancellationToken ct)
+    {
+        var row = await db.SyncRuns
+            .AsNoTracking()
+            .Where(r => r.SyncJobId == jobId)
+            .OrderByDescending(r => r.CreatedAtUtc)
+            .Select(r => new
+            {
+                r.Id,
+                r.SyncJobId,
+                r.Status,
+                r.CreatedAtUtc
+            })
+            .FirstOrDefaultAsync(ct);
+
+        return row is null
+            ? null
+            : new SyncRun
+            {
+                Id = row.Id,
+                SyncJobId = row.SyncJobId,
+                Status = row.Status,
+                CreatedAtUtc = row.CreatedAtUtc
+            };
     }
 
     private static bool IsJobRunning(

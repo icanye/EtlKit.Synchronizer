@@ -55,7 +55,8 @@ public static class DataSourceEndpoints
         group.MapPost("/test", TestAdHocDataSourceAsync)
             .WithSummary("保存前临时测试数据源连接可用性与服务端能力")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
-            .ProducesProblem(StatusCodes.Status400BadRequest);
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/databases", DiscoverDatabasesAsync)
             .WithSummary("根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）")
@@ -90,6 +91,14 @@ public static class DataSourceEndpoints
         ICredentialProtector protector,
         CancellationToken ct)
     {
+        if (engine.HasValue && !Enum.IsDefined(engine.Value))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid engine filter",
+                detail: $"Engine value '{engine.Value}' is not a valid DbEngine.");
+        }
+
         IQueryable<DataSourceProfile> query = db.DataSourceProfiles.AsNoTracking();
         if (engine.HasValue)
         {
@@ -128,9 +137,13 @@ public static class DataSourceEndpoints
         IConnectionStringGuard connectionGuard,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.Name))
+        string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: true);
+        if (requestError is not null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "DataSource name must not be empty.");
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid DataSource request",
+                detail: requestError);
         }
 
         string normalizedName = request.Name.Trim();
@@ -144,8 +157,15 @@ public static class DataSourceEndpoints
                 detail: $"A DataSource named '{normalizedName}' already exists.");
         }
 
+        (string? canonicalEnvKey, IResult? envError) = await ValidateOptionalEnvironmentKeyAsync(db, request.EnvironmentKey, ct);
+        if (envError is not null)
+        {
+            return envError;
+        }
+
         var entity = new DataSourceProfile { CreatedAtUtc = DateTime.UtcNow };
         ApiDtoMapper.ApplyToEntity(request, entity, protector, isUpdate: false);
+        entity.EnvironmentKey = canonicalEnvKey;
 
         string? validationError = ApiInputValidator.ValidateDataSourceProfile(entity, connectionGuard);
         if (validationError is not null)
@@ -178,9 +198,26 @@ public static class DataSourceEndpoints
                 detail: $"DataSource '{id}' does not exist.");
         }
 
-        if (string.IsNullOrWhiteSpace(request.Name))
+        string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: true);
+        if (requestError is not null)
         {
-            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, detail: "DataSource name must not be empty.");
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid DataSource request",
+                detail: requestError);
+        }
+
+        if (entity.Engine != request.Engine)
+        {
+            bool usedByTask = await db.SyncTableTasks
+                .AnyAsync(t => t.SourceDataSourceId == id || t.TargetDataSourceId == id, ct);
+            if (usedByTask)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "DataSource engine cannot be changed while referenced",
+                    detail: $"DataSource '{entity.Name}' is referenced by one or more SyncTableTasks; changing Engine from '{entity.Engine}' to '{request.Engine}' is not allowed.");
+            }
         }
 
         string normalizedName = request.Name.Trim();
@@ -194,7 +231,14 @@ public static class DataSourceEndpoints
                 detail: $"Another DataSource named '{normalizedName}' already exists.");
         }
 
+        (string? canonicalEnvKey, IResult? envError) = await ValidateOptionalEnvironmentKeyAsync(db, request.EnvironmentKey, ct);
+        if (envError is not null)
+        {
+            return envError;
+        }
+
         ApiDtoMapper.ApplyToEntity(request, entity, protector, isUpdate: true);
+        entity.EnvironmentKey = canonicalEnvKey;
 
         string? validationError = ApiInputValidator.ValidateDataSourceProfile(entity, connectionGuard);
         if (validationError is not null)
@@ -239,7 +283,7 @@ public static class DataSourceEndpoints
     }
 
     private static async Task<IResult> TestAdHocDataSourceAsync(
-        UpsertDataSourceRequest request,
+        TestAdHocDataSourceRequest request,
         SynchronizerDbContext db,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
@@ -247,8 +291,22 @@ public static class DataSourceEndpoints
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: false);
+        if (requestError is not null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid DataSource test request",
+                detail: requestError);
+        }
+
         var tempProfile = new DataSourceProfile();
-        ApiDtoMapper.ApplyToEntity(request, tempProfile, protector, isUpdate: false);
+        IResult? credentialGateError = await EndpointConnectionResolver.ApplyAdHocProfileWithCredentialGateAsync(
+            db, request, request.ExistingDataSourceId, tempProfile, protector, ct);
+        if (credentialGateError is not null)
+        {
+            return credentialGateError;
+        }
 
         (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveFromProfileAsync(
             db, tempProfile, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
@@ -278,6 +336,15 @@ public static class DataSourceEndpoints
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        string? requestError = ApiInputValidator.ValidateDataSourceRequest(request, requireName: false);
+        if (requestError is not null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid database discovery request",
+                detail: requestError);
+        }
+
         string? effectiveDatabaseName = string.IsNullOrWhiteSpace(request.DatabaseName)
             ? ResolveBootstrapDatabase(request.Engine)
             : request.DatabaseName.Trim();
@@ -291,26 +358,11 @@ public static class DataSourceEndpoints
         }
 
         var tempProfile = new DataSourceProfile();
-        // 编辑态未重新输入密码时，若传入了 ExistingDataSourceId，从本地元数据库复用其已加密凭据。
-        if (request.ExistingDataSourceId is { } existingId && string.IsNullOrEmpty(request.Password))
+        IResult? credentialGateError = await EndpointConnectionResolver.ApplyAdHocProfileWithCredentialGateAsync(
+            db, request, request.ExistingDataSourceId, tempProfile, protector, ct);
+        if (credentialGateError is not null)
         {
-            DataSourceProfile? saved = await db.DataSourceProfiles
-                .AsNoTracking()
-                .FirstOrDefaultAsync(d => d.Id == existingId, ct);
-            if (saved is null)
-            {
-                return Results.Problem(
-                    statusCode: StatusCodes.Status404NotFound,
-                    title: "DataSource not found",
-                    detail: $"DataSource '{existingId}' does not exist.");
-            }
-
-            tempProfile.EncryptedPassword = saved.EncryptedPassword;
-            ApiDtoMapper.ApplyToEntity(request, tempProfile, protector, isUpdate: true);
-        }
-        else
-        {
-            ApiDtoMapper.ApplyToEntity(request, tempProfile, protector, isUpdate: false);
+            return credentialGateError;
         }
 
         tempProfile.DatabaseName = effectiveDatabaseName;
@@ -334,6 +386,34 @@ public static class DataSourceEndpoints
         }
     }
 
+    private static async Task<(string? CanonicalKey, IResult? Error)> ValidateOptionalEnvironmentKeyAsync(
+        SynchronizerDbContext db,
+        string? environmentKey,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(environmentKey))
+        {
+            return (null, null);
+        }
+
+        string lowerKey = environmentKey.Trim().ToLowerInvariant();
+        string? existingKey = await db.EnvironmentProfiles
+            .AsNoTracking()
+            .Where(e => e.Key.ToLower() == lowerKey)
+            .Select(e => e.Key)
+            .FirstOrDefaultAsync(ct);
+
+        if (existingKey is null)
+        {
+            return (null, Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Unknown environment key",
+                detail: $"Environment '{environmentKey.Trim()}' does not exist."));
+        }
+
+        return (existingKey, null);
+    }
+
     /// <summary>
     /// 在用户尚未填写数据库名时，为各引擎提供只读引导库用于建立初始握手连接（不放松 ConnectionStringGuard 校验）。
     /// </summary>
@@ -349,7 +429,7 @@ public static class DataSourceEndpoints
     private static async Task<IResult> TestSavedDataSourceAsync(
         Guid id,
         string? environmentKey,
-        HttpRequest httpRequest,
+        TestSavedDataSourceRequest? body,
         SynchronizerDbContext db,
         IEnvironmentInterpolator interpolator,
         ICredentialProtector protector,
@@ -357,14 +437,9 @@ public static class DataSourceEndpoints
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
-        string? envOverride = environmentKey;
-        if (string.IsNullOrWhiteSpace(envOverride) &&
-            httpRequest.ContentLength is > 0 &&
-            httpRequest.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true)
-        {
-            TestSavedDataSourceRequest? body = await httpRequest.ReadFromJsonAsync<TestSavedDataSourceRequest>(ct);
-            envOverride = body?.EnvironmentKey;
-        }
+        string? envOverride = !string.IsNullOrWhiteSpace(environmentKey)
+            ? environmentKey
+            : body?.EnvironmentKey;
 
         (ResolvedConnectionContext? ctx, IResult? error) = await EndpointConnectionResolver.ResolveSavedAsync(
             db, id, envOverride, interpolator, protector, connectionGuard, ct);

@@ -48,6 +48,14 @@ public static class RunEndpoints
         SynchronizerDbContext db,
         CancellationToken ct)
     {
+        if (status.HasValue && !Enum.IsDefined(status.Value))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid status filter",
+                detail: $"Status value '{status.Value}' is not a valid SyncRunStatus.");
+        }
+
         int effectivePage = Math.Max(1, page ?? 1);
         int effectivePageSize = Math.Clamp(pageSize ?? 20, 1, 200);
 
@@ -63,11 +71,16 @@ public static class RunEndpoints
         }
 
         int totalCount = await query.CountAsync(ct);
-        List<SyncRun> items = await query
-            .OrderByDescending(r => r.CreatedAtUtc)
-            .Skip((effectivePage - 1) * effectivePageSize)
-            .Take(effectivePageSize)
-            .ToListAsync(ct);
+
+        // 防 32 位整型溢出原因：大页码（如 page=20000000, pageSize=200）若以 int 相乘会溢出为负值，导致 SQLite OFFSET 退化为 0 误返首页数据。
+        long offset = (long)(effectivePage - 1) * effectivePageSize;
+        List<SyncRun> items = offset >= totalCount
+            ? []
+            : await query
+                .OrderByDescending(r => r.CreatedAtUtc)
+                .Skip((int)offset)
+                .Take(effectivePageSize)
+                .ToListAsync(ct);
 
         return Results.Ok(new PagedRunsResponse
         {

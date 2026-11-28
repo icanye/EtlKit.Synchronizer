@@ -160,12 +160,17 @@ public sealed class SyncRunStateStore
         DateTime nowUtc = DateTime.UtcNow;
         await using SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(CancellationToken.None);
 
-        // 水位线延迟提交硬护栏：仅在整表落盘与序列高水位校准全部成功后才推进 LastWatermarkValue，杜绝中途异常导致漏采数据。
+        // 水位线延迟提交硬护栏：仅在整表落盘与序列高水位校准全部成功且库中 WatermarkColumn 未发生变更时才推进 LastWatermarkValue，
+        // 杜绝中途异常漏采或并发编辑修改水位线列后将旧列值写回新列。
         if (!string.IsNullOrWhiteSpace(taskSnapshot.WatermarkColumn) &&
             !string.IsNullOrWhiteSpace(result.NewWatermarkValue))
         {
             SyncTableTask? persistedTask = await db.SyncTableTasks.FirstOrDefaultAsync(t => t.Id == taskSnapshot.Id);
-            if (persistedTask is not null)
+            if (persistedTask is not null &&
+                string.Equals(
+                    persistedTask.WatermarkColumn?.Trim(),
+                    taskSnapshot.WatermarkColumn.Trim(),
+                    StringComparison.OrdinalIgnoreCase))
             {
                 persistedTask.LastWatermarkValue = result.NewWatermarkValue;
             }

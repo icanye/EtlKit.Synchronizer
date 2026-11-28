@@ -58,42 +58,70 @@ public sealed class SynchronizerDatabaseInitializer
     {
         DateTime nowUtc = DateTime.UtcNow;
 
-        List<SyncRun> staleRuns = await db.SyncRuns
+        List<Guid> staleRunIds = await db.SyncRuns
+            .AsNoTracking()
             .Where(r => r.Status == SyncRunStatus.Queued || r.Status == SyncRunStatus.Running)
+            .Select(r => r.Id)
             .ToListAsync(ct);
 
-        List<SyncTableRunLog> staleTableLogs = await db.SyncTableRunLogs
+        List<Guid> staleLogRunIds = await db.SyncTableRunLogs
+            .AsNoTracking()
             .Where(l => l.Status == SyncRunStatus.Queued || l.Status == SyncRunStatus.Running)
+            .Select(l => l.SyncRunId)
+            .Distinct()
             .ToListAsync(ct);
 
-        if (staleRuns.Count == 0 && staleTableLogs.Count == 0)
+        HashSet<Guid> affectedRunIds = [.. staleRunIds, .. staleLogRunIds];
+        if (affectedRunIds.Count == 0)
         {
             return;
         }
 
-        foreach (SyncRun run in staleRuns)
-        {
-            run.Status = SyncRunStatus.Failed;
-            run.FinishedAtUtc = nowUtc;
-            run.ErrorSummary = string.IsNullOrWhiteSpace(run.ErrorSummary)
-                ? HostRestartErrorSummary
-                : $"{run.ErrorSummary} ({HostRestartErrorSummary})";
-        }
+        List<SyncRun> affectedRuns = await db.SyncRuns
+            .Include(r => r.TableLogs)
+            .Where(r => affectedRunIds.Contains(r.Id))
+            .ToListAsync(ct);
 
-        foreach (SyncTableRunLog log in staleTableLogs)
+        int cleanedRunCount = 0;
+        int cleanedLogCount = 0;
+
+        foreach (SyncRun run in affectedRuns)
         {
-            log.Status = SyncRunStatus.Failed;
-            log.FinishedAtUtc = nowUtc;
-            log.ErrorSummary = string.IsNullOrWhiteSpace(log.ErrorSummary)
-                ? HostRestartErrorSummary
-                : $"{log.ErrorSummary} ({HostRestartErrorSummary})";
+            if (run.Status is SyncRunStatus.Queued or SyncRunStatus.Running)
+            {
+                run.Status = SyncRunStatus.Failed;
+                run.FinishedAtUtc = nowUtc;
+                run.LastHeartbeatUtc = nowUtc;
+                run.ErrorSummary = string.IsNullOrWhiteSpace(run.ErrorSummary)
+                    ? HostRestartErrorSummary
+                    : $"{run.ErrorSummary} ({HostRestartErrorSummary})";
+                cleanedRunCount++;
+            }
+
+            foreach (SyncTableRunLog log in run.TableLogs.Where(l => l.Status is SyncRunStatus.Queued or SyncRunStatus.Running))
+            {
+                log.Status = SyncRunStatus.Failed;
+                log.FinishedAtUtc = nowUtc;
+                log.LastHeartbeatUtc = nowUtc;
+                log.ErrorSummary = string.IsNullOrWhiteSpace(log.ErrorSummary)
+                    ? HostRestartErrorSummary
+                    : $"{log.ErrorSummary} ({HostRestartErrorSummary})";
+                cleanedLogCount++;
+            }
+
+            // 崩溃自愈后必须按完整 TableLogs 重算父级聚合指标，确保 FailedTables/SucceededTables 与明细一致。
+            run.SucceededTables = run.TableLogs.Count(l => l.Status == SyncRunStatus.Succeeded);
+            run.FailedTables = run.TableLogs.Count(l => l.Status == SyncRunStatus.Failed);
+            run.RowsRead = run.TableLogs.Sum(l => l.RowsRead);
+            run.RowsWritten = run.TableLogs.Sum(l => l.RowsWritten);
+            run.BatchesProcessed = run.TableLogs.Sum(l => l.BatchesProcessed);
         }
 
         await db.SaveChangesAsync(ct);
         _logger.LogWarning(
             "Cleaned up {RunCount} stale SyncRuns and {TableLogCount} stale SyncTableRunLogs interrupted by previous host shutdown.",
-            staleRuns.Count,
-            staleTableLogs.Count);
+            cleanedRunCount,
+            cleanedLogCount);
     }
 
     private async Task SeedDefaultEnvironmentsAsync(SynchronizerDbContext db, CancellationToken ct)

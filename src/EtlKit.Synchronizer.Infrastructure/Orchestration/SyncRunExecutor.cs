@@ -149,11 +149,17 @@ public sealed class SyncRunExecutor
     {
         string? sourceSecret = null;
         string? targetSecret = null;
-        using var progressLock = new SemaphoreSlim(1, 1);
-        long lastHeartbeatTicks = 0;
+        var heartbeat = new TableHeartbeatCoordinator(_stateStore, runId, logId);
 
         try
         {
+            // 运行期二次安全防线：在任何 SQL 拼接前复用 FilterSqlGuard 校验过滤谓词，防止绕过 API 或历史脏配置注入。
+            string? filterError = FilterSqlGuard.Validate(task.ParameterizedFilterSql);
+            if (filterError is not null)
+            {
+                throw new ArgumentException(filterError, nameof(task));
+            }
+
             if (!dataSources.TryGetValue(task.SourceDataSourceId, out DataSourceProfile? sourceProfile))
             {
                 throw new KeyNotFoundException($"Source DataSource '{task.SourceDataSourceId}' was not found.");
@@ -186,30 +192,27 @@ public sealed class SyncRunExecutor
                     sourceCtx,
                     targetCtx,
                     task,
-                    onProgress: progress => QueueHeartbeatUpdate(runId, logId, progress, progressLock, ref lastHeartbeatTicks),
+                    onProgress: heartbeat.TryQueueUpdate,
                     ct: attemptCt);
             }, ct);
 
-            await progressLock.WaitAsync(CancellationToken.None);
-            try
-            {
-                await _stateStore.PersistTableSuccessAndWatermarkAsync(task, logId, result, sourceSecret, targetSecret);
-            }
-            finally
-            {
-                progressLock.Release();
-            }
+            // 等待在途心跳落库完成并停止后续心跳，避免心跳与最终成功状态/水位线写入产生竞态。
+            await heartbeat.StopAndDrainAsync();
+            await _stateStore.PersistTableSuccessAndWatermarkAsync(task, logId, result, sourceSecret, targetSecret);
 
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            await heartbeat.StopAndDrainAsync();
             await _stateStore.MarkTableTerminalFailureAsync(
                 logId, SyncRunStatus.Cancelled, "Cancelled by user or host shutdown.", null);
             return false;
         }
         catch (Exception ex)
         {
+            await heartbeat.StopAndDrainAsync();
+
             string? redMessage = SecretRedactor.Redact(ex.Message, 1024, sourceSecret, targetSecret);
             string rawExcerpt = ex is DorisStreamLoadException dorisEx && !string.IsNullOrWhiteSpace(dorisEx.DiagnosticExcerpt)
                 ? $"{dorisEx.DiagnosticExcerpt}\n---\n{ex}"
@@ -281,40 +284,76 @@ public sealed class SyncRunExecutor
         return ex is DbException or HttpRequestException or IOException or SocketException or TimeoutException;
     }
 
-    private void QueueHeartbeatUpdate(
-        Guid runId,
-        Guid logId,
-        SyncBatchProgress progress,
-        SemaphoreSlim progressLock,
-        ref long lastHeartbeatTicks)
+    /// <summary>
+    /// 单表进度心跳无锁节流协调器：通过原子占用位与在途任务跟踪消除 <see cref="SemaphoreSlim"/> 释放竞态，
+    /// 并确保单表终态持久化前所有在途心跳均已安全收尾。
+    /// </summary>
+    private sealed class TableHeartbeatCoordinator(SyncRunStateStore stateStore, Guid runId, Guid logId)
     {
-        long nowTicks = Environment.TickCount64;
-        long previousTicks = Interlocked.Read(ref lastHeartbeatTicks);
-        if (progress.BatchSequence > 1 && nowTicks - previousTicks < 500)
-        {
-            return;
-        }
+        private readonly object _gate = new();
+        private long _lastHeartbeatTicks;
+        private int _inFlight;
+        private bool _stopped;
+        private Task _inFlightTask = Task.CompletedTask;
 
-        Interlocked.Exchange(ref lastHeartbeatTicks, nowTicks);
-        _ = Task.Run(async () =>
+        public void TryQueueUpdate(SyncBatchProgress progress)
         {
-            if (!await progressLock.WaitAsync(0))
+            long nowTicks = Environment.TickCount64;
+            long previousTicks = Interlocked.Read(ref _lastHeartbeatTicks);
+            if (progress.BatchSequence > 1 && nowTicks - previousTicks < 500)
             {
                 return;
             }
 
+            if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (_stopped)
+                {
+                    Volatile.Write(ref _inFlight, 0);
+                    return;
+                }
+
+                Interlocked.Exchange(ref _lastHeartbeatTicks, nowTicks);
+                _inFlightTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await stateStore.PersistBatchHeartbeatAsync(runId, logId, progress);
+                    }
+                    catch
+                    {
+                        // 心跳属于非关键遥测，偶发写繁忙不应中断流式批次写入。
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref _inFlight, 0);
+                    }
+                });
+            }
+        }
+
+        public async Task StopAndDrainAsync()
+        {
+            Task pending;
+            lock (_gate)
+            {
+                _stopped = true;
+                pending = _inFlightTask;
+            }
+
             try
             {
-                await _stateStore.PersistBatchHeartbeatAsync(runId, logId, progress);
+                await pending;
             }
             catch
             {
-                // 心跳属于非关键遥测，偶发写繁忙不应中断流式批次写入。
+                // 心跳异常已在任务内部吞除，此处兜底确保收尾流程不中断。
             }
-            finally
-            {
-                progressLock.Release();
-            }
-        });
+        }
     }
 }

@@ -15,11 +15,13 @@ namespace EtlKit.Synchronizer.Infrastructure.Orchestration;
 /// </summary>
 public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
 {
+    private const int DefaultQueueCapacity = 256;
+
     private readonly IDbContextFactory<SynchronizerDbContext> _dbContextFactory;
     private readonly SyncRunExecutor _runExecutor;
     private readonly ILogger<NativeSyncJobOrchestrator> _logger;
     private readonly Channel<Guid> _runQueue;
-    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeRunTokens = new();
+    private readonly ConcurrentDictionary<Guid, ActiveRunControl> _activeRunControls = new();
     private readonly ConcurrentDictionary<Guid, Guid> _activeJobRuns = new();
     private volatile IReadOnlyList<ScheduledJobEntry> _schedules = [];
 
@@ -33,16 +35,29 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
         IDbContextFactory<SynchronizerDbContext> dbContextFactory,
         SyncRunExecutor runExecutor,
         ILogger<NativeSyncJobOrchestrator> logger)
+        : this(dbContextFactory, runExecutor, logger, DefaultQueueCapacity)
+    {
+    }
+
+    /// <summary>
+    /// 供单元测试自定义队列容量的内部构造函数。
+    /// </summary>
+    internal NativeSyncJobOrchestrator(
+        IDbContextFactory<SynchronizerDbContext> dbContextFactory,
+        SyncRunExecutor runExecutor,
+        ILogger<NativeSyncJobOrchestrator> logger,
+        int queueCapacity)
     {
         ArgumentNullException.ThrowIfNull(dbContextFactory);
         ArgumentNullException.ThrowIfNull(runExecutor);
         ArgumentNullException.ThrowIfNull(logger);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(queueCapacity);
 
         _dbContextFactory = dbContextFactory;
         _runExecutor = runExecutor;
         _logger = logger;
 
-        _runQueue = Channel.CreateBounded<Guid>(new BoundedChannelOptions(256)
+        _runQueue = Channel.CreateBounded<Guid>(new BoundedChannelOptions(queueCapacity)
         {
             SingleReader = false,
             SingleWriter = false,
@@ -99,8 +114,9 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
                 $"SyncJob '{job.Name}' ({syncJobId}) already has an active run '{existingRunId}'.");
         }
 
-        var runCts = new CancellationTokenSource();
-        _activeRunTokens[runId] = runCts;
+        var control = new ActiveRunControl(syncJobId, new CancellationTokenSource());
+        _activeRunControls[runId] = control;
+        bool persistedToDb = false;
 
         try
         {
@@ -138,22 +154,46 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
 
             db.SyncRuns.Add(run);
             await db.SaveChangesAsync(ct);
+            persistedToDb = true;
 
-            await _runQueue.Writer.WriteAsync(runId, ct);
+            // 先尝试非阻塞入队；若队列已满，Cron 定时触发限制短超时快速失败防阻塞调度环，手动触发响应调用方取消令牌。
+            if (!_runQueue.Writer.TryWrite(runId))
+            {
+                if (string.Equals(run.TriggerSource, "Cron", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var cronEnqueueCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cronEnqueueCts.CancelAfter(TimeSpan.FromSeconds(2));
+                    await _runQueue.Writer.WriteAsync(runId, cronEnqueueCts.Token);
+                }
+                else
+                {
+                    await _runQueue.Writer.WriteAsync(runId, ct);
+                }
+            }
+
             _logger.LogInformation(
                 "Enqueued SyncRun {RunId} for job '{JobName}' ({JobId}) via {TriggerSource} in environment '{Env}'.",
                 runId, job.Name, job.Id, run.TriggerSource, effectiveEnvKey);
 
             return run;
         }
-        catch
+        catch (Exception ex)
         {
-            if (_activeRunTokens.TryRemove(runId, out CancellationTokenSource? removedCts))
+            // 入队从未成功，ProcessQueuedRunAsync 不会消费该 runId，因此此处可安全释放 CTS 并按 (jobId, runId) 原子移除防重入锁。
+            if (_activeRunControls.TryRemove(runId, out ActiveRunControl? removedControl))
             {
-                removedCts.Dispose();
+                removedControl.Cts.Dispose();
             }
 
-            _activeJobRuns.TryRemove(syncJobId, out _);
+            _activeJobRuns.TryRemove(new KeyValuePair<Guid, Guid>(syncJobId, runId));
+
+            // 补偿机制原因：若 SyncRun 已落库但入队被取消或失败，必须用 CancellationToken.None 将其终态化，
+            // 避免数据库永久滞留 Queued 僵尸记录从而阻断后续删除或更新作业。
+            if (persistedToDb)
+            {
+                await CompensateFailedEnqueueAsync(runId, ex);
+            }
+
             throw;
         }
     }
@@ -167,10 +207,25 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
     public async Task<bool> CancelRunAsync(Guid syncRunId, CancellationToken ct = default)
     {
         bool signaledInMemory = false;
-        if (_activeRunTokens.TryGetValue(syncRunId, out CancellationTokenSource? cts))
+        bool cancelledBeforeStart = false;
+        Guid trackedJobId = Guid.Empty;
+
+        if (_activeRunControls.TryGetValue(syncRunId, out ActiveRunControl? control))
         {
-            await cts.CancelAsync();
-            signaledInMemory = true;
+            trackedJobId = control.SyncJobId;
+
+            // 单一释放所有权原因：此处绝不 Dispose CTS（统一由 ProcessQueuedRunAsync.finally 释放），仅发送协作取消信号，
+            // 并通过原子状态机判定该运行是否尚未被工作协程认领执行，杜绝并发 Dispose 与误删新运行锁竞态。
+            cancelledBeforeStart = control.TryMarkCancelledBeforeStart();
+            try
+            {
+                await control.Cts.CancelAsync();
+                signaledInMemory = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                // 工作协程恰好在读取与取消之间完成收尾并释放了 CTS，忽略即可。
+            }
         }
 
         await using SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(ct);
@@ -197,7 +252,14 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
             }
 
             await db.SaveChangesAsync(ct);
-            ReleaseRunTracking(run.Id, run.SyncJobId);
+
+            // 仅当确认本运行尚未启动（或内存中无活跃跟踪）时才提前释放本 runId 对应的作业防重入锁，允许用户立刻重新触发；
+            // 使用 KeyValuePair 原子比对移除，绝不误伤同作业后续启动的新运行锁。
+            if (cancelledBeforeStart || trackedJobId == Guid.Empty)
+            {
+                _activeJobRuns.TryRemove(new KeyValuePair<Guid, Guid>(run.SyncJobId, run.Id));
+            }
+
             return true;
         }
 
@@ -246,7 +308,11 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
     /// <summary>
     /// 返回当前所有处于排队或活跃执行中的 <see cref="SyncRun"/> ID 列表。
     /// </summary>
-    public IReadOnlyCollection<Guid> GetActiveRunIds() => _activeRunTokens.Keys.ToArray();
+    public IReadOnlyCollection<Guid> GetActiveRunIds() =>
+        _activeRunControls
+            .Where(kv => !kv.Value.IsCancelledBeforeStart)
+            .Select(kv => kv.Key)
+            .ToArray();
 
     /// <summary>
     /// 判断指定作业当前是否存在正在排队或执行中的运行实例。
@@ -260,56 +326,126 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
     internal IReadOnlyList<ScheduledJobEntry> GetSchedulesSnapshot() => _schedules;
 
     /// <summary>
-    /// 供后台调度工作协程拉取并执行单个排队运行，保证结束时释放取消令牌与防重入锁。
+    /// 供后台调度工作协程拉取并执行单个排队运行，由单一 <c>finally</c> 路径释放取消令牌与原子防重入锁。
     /// </summary>
     internal async Task ProcessQueuedRunAsync(Guid runId, CancellationToken hostStoppingToken)
     {
-        Guid jobId = Guid.Empty;
-        await using (SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(CancellationToken.None))
+        if (!_activeRunControls.TryGetValue(runId, out ActiveRunControl? control))
         {
-            jobId = await db.SyncRuns
-                .AsNoTracking()
-                .Where(r => r.Id == runId)
-                .Select(r => r.SyncJobId)
-                .FirstOrDefaultAsync(CancellationToken.None);
-        }
-
-        if (!_activeRunTokens.TryGetValue(runId, out CancellationTokenSource? runCts))
-        {
-            if (jobId != Guid.Empty)
+            Guid fallbackJobId;
+            await using (SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(CancellationToken.None))
             {
-                _activeJobRuns.TryRemove(jobId, out _);
+                fallbackJobId = await db.SyncRuns
+                    .AsNoTracking()
+                    .Where(r => r.Id == runId)
+                    .Select(r => r.SyncJobId)
+                    .FirstOrDefaultAsync(CancellationToken.None);
+            }
+
+            if (fallbackJobId != Guid.Empty)
+            {
+                // 仅在锁值仍指向当前 runId 时移除，严禁抹除同作业后续启动的新运行锁。
+                _activeJobRuns.TryRemove(new KeyValuePair<Guid, Guid>(fallbackJobId, runId));
             }
 
             return;
         }
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token, hostStoppingToken);
         try
         {
+            // 若在排队期间已被 CancelRunAsync 抢先取消，直接跳过执行并在 finally 中统一释放 CTS。
+            if (!control.TryMarkStarted())
+            {
+                return;
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(control.Cts.Token, hostStoppingToken);
             await _runExecutor.ExecuteRunAsync(runId, linkedCts.Token);
         }
         finally
         {
-            ReleaseRunTracking(runId, jobId);
+            ReleaseRunTracking(runId, control.SyncJobId);
         }
     }
 
     private void ReleaseRunTracking(Guid runId, Guid syncJobId)
     {
-        if (_activeRunTokens.TryRemove(runId, out CancellationTokenSource? cts))
+        if (_activeRunControls.TryRemove(runId, out ActiveRunControl? control))
         {
-            cts.Dispose();
+            control.Cts.Dispose();
         }
 
         if (syncJobId != Guid.Empty)
         {
-            _activeJobRuns.TryRemove(syncJobId, out _);
+            _activeJobRuns.TryRemove(new KeyValuePair<Guid, Guid>(syncJobId, runId));
+        }
+    }
+
+    private async Task CompensateFailedEnqueueAsync(Guid runId, Exception enqueueException)
+    {
+        try
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            bool isCancelled = enqueueException is OperationCanceledException;
+            SyncRunStatus terminalStatus = isCancelled ? SyncRunStatus.Cancelled : SyncRunStatus.Failed;
+            string reason = isCancelled
+                ? "Cancelled before run could be enqueued."
+                : $"Failed to enqueue sync run: {enqueueException.Message}";
+
+            await using SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(CancellationToken.None);
+            SyncRun? run = await db.SyncRuns
+                .Include(r => r.TableLogs)
+                .FirstOrDefaultAsync(r => r.Id == runId, CancellationToken.None);
+            if (run is null || run.Status != SyncRunStatus.Queued)
+            {
+                return;
+            }
+
+            run.Status = terminalStatus;
+            run.FinishedAtUtc = nowUtc;
+            run.ErrorSummary = reason;
+            foreach (SyncTableRunLog log in run.TableLogs.Where(l => l.Status == SyncRunStatus.Queued))
+            {
+                log.Status = terminalStatus;
+                log.FinishedAtUtc = nowUtc;
+                log.ErrorSummary = reason;
+            }
+
+            run.FailedTables = run.TableLogs.Count(l => l.Status == SyncRunStatus.Failed);
+            await db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception compEx)
+        {
+            _logger.LogError(compEx, "Failed to compensate orphaned SyncRun {RunId} after enqueue error.", runId);
         }
     }
 
     private static string FormatQualifiedName(string? schema, string table) =>
         string.IsNullOrWhiteSpace(schema) ? table : $"{schema}.{table}";
+
+    /// <summary>
+    /// 单个活跃运行的取消令牌与启动/排队取消原子状态机，确保 CTS 仅在单一路径释放且无并发竞态。
+    /// </summary>
+    private sealed class ActiveRunControl(Guid syncJobId, CancellationTokenSource cts)
+    {
+        private const int PhaseQueued = 0;
+        private const int PhaseStarted = 1;
+        private const int PhaseCancelledBeforeStart = 2;
+
+        private int _phase = PhaseQueued;
+
+        public Guid SyncJobId { get; } = syncJobId;
+
+        public CancellationTokenSource Cts { get; } = cts;
+
+        public bool IsCancelledBeforeStart => Volatile.Read(ref _phase) == PhaseCancelledBeforeStart;
+
+        public bool TryMarkStarted() =>
+            Interlocked.CompareExchange(ref _phase, PhaseStarted, PhaseQueued) == PhaseQueued;
+
+        public bool TryMarkCancelledBeforeStart() =>
+            Interlocked.CompareExchange(ref _phase, PhaseCancelledBeforeStart, PhaseQueued) == PhaseQueued;
+    }
 }
 
 /// <summary>
