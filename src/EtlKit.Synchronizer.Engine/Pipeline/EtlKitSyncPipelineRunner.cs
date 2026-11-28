@@ -93,7 +93,14 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
             .ConfigureAwait(false);
 
         var effectiveTargetSchema = schemaPlan.EffectiveTargetSchema;
-        var watermarkTracker = new WatermarkHighWaterTracker(task.WatermarkColumn, task.LastWatermarkValue);
+        var watermarkColSchema = string.IsNullOrWhiteSpace(task.WatermarkColumn)
+            ? null
+            : sourceSchema.Columns.FirstOrDefault(c =>
+                string.Equals(c.Name, task.WatermarkColumn, StringComparison.OrdinalIgnoreCase));
+        var watermarkTracker = new WatermarkHighWaterTracker(
+            task.WatermarkColumn,
+            watermarkColSchema?.CanonicalType,
+            task.LastWatermarkValue);
         long rowsRead = 0;
 
         // 通过信号量限制管道内最多同时驻留 MaxInFlightBatches 个微批次：
@@ -281,17 +288,26 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
 
     /// <summary>
     /// 跨批次单调追踪最高水位线值，仅在整表全部批次提交成功后由管道返回给编排器持久化。
+    /// 初始化时将既有高水位解析为可比较基准值，防止批次中出现低于旧水位线的记录导致高水位向后回退。
     /// </summary>
-    private sealed class WatermarkHighWaterTracker
+    internal sealed class WatermarkHighWaterTracker
     {
         private readonly string? _watermarkColumn;
         private object? _maxComparable;
         private string? _formattedMax;
 
-        public WatermarkHighWaterTracker(string? watermarkColumn, string? initialWatermark)
+        public WatermarkHighWaterTracker(
+            string? watermarkColumn,
+            Core.Enums.CanonicalDataType? watermarkType,
+            string? initialWatermark)
         {
             _watermarkColumn = string.IsNullOrWhiteSpace(watermarkColumn) ? null : watermarkColumn;
-            _formattedMax = initialWatermark;
+            _formattedMax = string.IsNullOrWhiteSpace(initialWatermark) ? null : initialWatermark;
+
+            if (!string.IsNullOrWhiteSpace(initialWatermark))
+            {
+                _maxComparable = TryParseInitialWatermark(initialWatermark, watermarkType);
+            }
         }
 
         public string? CurrentFormattedWatermark => _formattedMax;
@@ -334,11 +350,33 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
             }
         }
 
+        private static object TryParseInitialWatermark(string initialWatermark, Core.Enums.CanonicalDataType? watermarkType)
+        {
+            if (watermarkType.HasValue)
+            {
+                try
+                {
+                    return SqlDialectHelper.ParseWatermarkValue(initialWatermark, watermarkType.Value);
+                }
+                catch
+                {
+                    // 若历史水位线格式与列类型不完全匹配，安全回退保留原始字符串以便后续按数值或时间尝试比对
+                }
+            }
+
+            return initialWatermark;
+        }
+
         private static int CompareWatermarkValues(object left, object right)
         {
             if (left.GetType() == right.GetType() && left is IComparable sameTyped)
             {
                 return sameTyped.CompareTo(right);
+            }
+
+            if (TryToInt128(left, out Int128 i128Left) && TryToInt128(right, out Int128 i128Right))
+            {
+                return i128Left.CompareTo(i128Right);
             }
 
             if (TryToDecimal(left, out decimal decLeft) && TryToDecimal(right, out decimal decRight))
@@ -352,6 +390,34 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
             }
 
             return string.CompareOrdinal(FormatWatermarkValue(left), FormatWatermarkValue(right));
+        }
+
+        private static bool TryToInt128(object val, out Int128 result)
+        {
+            switch (val)
+            {
+                case Int128 i128:
+                    result = i128;
+                    return true;
+                case long l:
+                    result = l;
+                    return true;
+                case int i:
+                    result = i;
+                    return true;
+                case short s:
+                    result = s;
+                    return true;
+                case byte b:
+                    result = b;
+                    return true;
+                case string str when Int128.TryParse(str.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out Int128 parsed):
+                    result = parsed;
+                    return true;
+                default:
+                    result = default;
+                    return false;
+            }
         }
 
         private static bool TryToDecimal(object val, out decimal result)
@@ -394,6 +460,9 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
                     return true;
                 case DateOnly d:
                     utcTicks = d.ToDateTime(TimeOnly.MinValue).Ticks;
+                    return true;
+                case string str when DateTimeOffset.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset dtoParsed):
+                    utcTicks = dtoParsed.UtcTicks;
                     return true;
                 default:
                     utcTicks = 0;

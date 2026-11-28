@@ -52,13 +52,17 @@
     SELECT "id", "col_a" FROM "pg_temp"."stg_xxx"
     ON CONFLICT ("id") DO UPDATE SET "col_a" = EXCLUDED."col_a";
     ```
-- **提交后序列校准**（**必须使用三参数 `setval`**，空表时第三参数 `is_called = false`，防止二参数 `setval(seq, 0)` 抛出 `22023: value 0 is out of bounds`）：
+- **提交后序列校准**（**必须使用三参数 `setval` 且保护 `MAX(id) >= 1`**，空表或仅含 `ID <= 0` 时走 `setval(seq, 1, false)`，防止 `ID = 0` 或空表触发 `MINVALUE 1` 的 `22023: value 0 is out of bounds`）：
   ```sql
-  SELECT setval(
-      pg_get_serial_sequence('"schema"."target"', 'id'),
-      COALESCE((SELECT MAX("id") FROM "schema"."target"), 1),
-      (SELECT MAX("id") IS NOT NULL FROM "schema"."target")
-  );
+  SELECT
+      CASE WHEN MAX("id") IS NOT NULL AND MAX("id") >= 1 THEN setval(seq.seq_name, MAX("id")::bigint, true)
+           ELSE setval(seq.seq_name, 1, false)
+      END,
+      MAX("id")::bigint
+  FROM (SELECT pg_get_serial_sequence('"schema"."target"', 'id') AS seq_name) seq
+  LEFT JOIN "schema"."target" ON TRUE
+  WHERE seq.seq_name IS NOT NULL
+  GROUP BY seq.seq_name;
   ```
 
 ### 2.3 Oracle
@@ -145,7 +149,7 @@
 
 | 同步模式 | 适用场景 | 关系型目标库 (SQL Server / MySQL / Oracle / Postgres) | Apache Doris 目标库 |
 | :--- | :--- | :--- | :--- |
-| **`FullOverwrite`** | 全量快照覆盖（**严禁先 `TRUNCATE` 生产表**） | 1. 克隆表结构创建临时影子表 `{tbl}__stg_{runShortId}`；<br>2. 全量批次写入影子表并校准序列；<br>3. 在元数据事务中原子重命名置换上线并删除旧表（失败时仅删除影子表）。 | 1. 创建同库影子表 `{tbl}__stg_{runShortId}`；<br>2. Stream Load 写入全部微批次；<br>3. 执行原子表置换 `ALTER TABLE {tbl} REPLACE WITH TABLE {stg} PROPERTIES('swap' = 'false');`。 |
+| **`FullOverwrite`** | 全量快照覆盖（**严禁先 `TRUNCATE` 生产表**） | • **SQL Server**：先检查外键引用防 Error 3726，写入影子表后补齐 PK、`DEFAULT` 约束与非主键二级索引，再在事务内原子置换；<br>• **MySQL**：克隆影子表写入后单步原子 `RENAME TABLE live TO old, stg TO live`；<br>• **PostgreSQL**：在事务 DDL 内转移 `SERIAL` 序列归属并原子重命名上线；<br>• **Oracle**：采用**两阶段重命名**（`live -> backup`，`staging -> live`；第二步失败时立即回滚 `backup -> live` 且绝不删除 `staging`；成功后以 `CancellationToken.None` 静默清理 `backup`）。 | 1. 创建同库影子表 `{tbl}__stg_{runShortId}`；<br>2. Stream Load 写入全部微批次（若启用 `TwoPhaseCommit`，先完成全部 `_stream_load_2pc` 事务提交）；<br>3. 执行原子表置换 `ALTER TABLE {tbl} REPLACE WITH TABLE {stg} PROPERTIES('swap' = 'false');`。 |
 | **`IncrementalAppend`** | 仅追加日志/流水表（按水位线增量拉取） | 直接批量追加写入目标表，全部批次完成后校准序列并推进 `LastWatermarkValue`。 | 直接通过确定性 `label` 执行 Stream Load (`APPEND`)，完成后推进 `LastWatermarkValue`。 |
 | **`IncrementalUpsert`** | 按主键/逻辑键增量合并更新（要求有主键或 `LogicalKeyColumns`） | • **SQL Server / Postgres**：批量写入会话级临时表（`#stg` / `TEMP TABLE`），再执行单条集合式 `MERGE` / `INSERT ... ON CONFLICT DO UPDATE`；<br>• **MySQL**：多行参数化 `INSERT ... ON DUPLICATE KEY UPDATE`（或临时表合并）；<br>• **Oracle**：`ArrayBindCount` 参数化 `MERGE INTO`。 | 目标表为 `UNIQUE KEY` 模型，优先通过 Stream Load 发送 `merge_type: APPEND`（Doris 仅支持 `APPEND`/`DELETE`/`MERGE`，`UNIQUE KEY` 下 `APPEND` 即天然按主键幂等 Upsert）；若 BE `:8040` 被防火墙隔离，自动降级至 FE `:9030` 大批量多行 `INSERT INTO ... WITH LABEL ... VALUES`。 |
 
@@ -164,12 +168,17 @@
 #### 标准实现步骤
 1. **复用内存载荷**：将单批 `RowBatch` 通过 `Utf8JsonWriter` 序列化为 NDJSON UTF-8 字节块，使用 **`ReadOnlyMemoryContent`** 包装，确保跨 `307` 跳转与网络重试可零拷贝安全重发，永不触发流关闭异常。
 2. **拦截 `307` 跳转**：使用命名客户端 `"DorisStreamLoad"`（`AllowAutoRedirect = false`），向 `http://{feHost}:{feHttpPort}/api/{db}/{table}/_stream_load` 发送带 `Expect: 100-continue`、`Authorization: Basic ...`、`format: json`、`read_json_by_line: true`、`fuzzy_parse: true` 及确定性 `label: etlkit_{taskId:N}_{runId:N}_{batchSequence}` 的请求。
-3. **四阶主机解析与快速探测回退**（按 `DataSourceId` 缓存探测结果于 `ConcurrentDictionary`，TTL `10 分钟`）：
+3. **四阶主机解析、TCP 独立探测与快速回退**（按 `DataSourceId` 缓存探测结果于 `ConcurrentDictionary`，TTL `10 分钟`）：
+   - **SSRF 安全校验**：拦截非 `http/https` 协议、云元数据地址（`169.254.169.254`、`100.100.100.200`、`metadata.google.internal`）、IPv4-mapped IPv6（先 `MapToIPv4()` 还原再判）、未指定地址（`0.0.0.0` / `::`）与远端环回地址；解析 `BeHostMap` 显式端口时完整保留 `:80` / `:443`。
    - **Step A（显式映射优先）**：若 `DorisDriverOptions.BeHostMap` 命中重定向返回的 `beHost`，立即替换为映射目标并校验非 SSRF 危险地址。
-   - **Step B（直连 BE / 远端回环改写探测）**：若远端 FE 重定向至 `127.0.0.1:8040`（单机部署 `priority_networks=127.0.0.1`），绝不向客户端本机回环发送凭据，直接安全改写为 `http://{feHost}:{bePort}/...` 探测；否则使用 `1.5s` 超时探测 `http://{beHost}:{bePort}/...`（重挂 `Authorization` 与同一 `label`）。
-   - **Step C（自动回退 `feHost:bePort`）**：若 Step B 发生连接超时或 `SocketException`（内网容器 IP 不可达），立即将主机名重写为 `http://{feHost}:{bePort}/...` 并携带**同一确定性 `label`** 重发，成功后缓存 `RewriteToFeHost` 策略 10 分钟。
+   - **Step B（TCP 端口探测与大载荷 PUT 解耦）**：若远端 FE 重定向至 `127.0.0.1:8040`（单机部署 `priority_networks=127.0.0.1`），直接安全改写为 `http://{feHost}:{bePort}/...`；未命中路由缓存时先以 `TcpClient.ConnectAsync`（默认 `1.5s`）独立探测目标端口连通性，确认可达后再使用完整的 `StreamLoadTimeoutSeconds`（默认 `600s`）执行大微批 PUT，杜绝健康集群大微批耗时 >1.5s 被误判降级。
+   - **Step C（自动回退 `feHost:bePort`）**：若 Step B 的 TCP 探测或连接失败（内网容器 IP 不可达），立即将主机名重写为 `http://{feHost}:{bePort}/...` 并先验证端口可达，随后携带**同一确定性 `label`** 以完整 `600s` 超时重发，成功后缓存 `RewriteToFeHost` 策略 10 分钟。
    - **Step D（防火墙隔离 BE `:8040` 的 FE SQL 批量回退）**：若直连与 `feHost:bePort` 均因防火墙隔离不可达，抛出 `DorisBeUnreachableException`，由 `DorisTargetWriter` 缓存 10 分钟并无缝切换至 FE MySQL 协议（`:9030`）大块多行 `INSERT INTO ... WITH LABEL ... VALUES`（每条最多 5,000 行且 ≤ 2 MiB，与 Stream Load 保持相近的低 Rowset 版本数与确定性标签幂等）。
-4. **响应 JSON 严格判据**：解析返回 JSON：
+4. **两阶段提交 (`TwoPhaseCommit = true`)**：
+   - 各微批次携带 `two_phase_commit: true` 写入并收集响应 JSON 中的 `TxnId`；
+   - 整表全部批次落盘后（`FullOverwrite` 须在 `REPLACE WITH TABLE` 之前），依次向 FE 发送 `PUT /api/{db}/{table}/_stream_load_2pc`（携带 `txn_id`、`txn_operation: commit` 及 Basic Auth，遇到 `307` 重定向同样复用 SSRF 校验）；
+   - 任意批次写入或事务提交失败时，自动对所有尚未提交的 `TxnId` 发送 `txn_operation: abort` 清理服务端预提交资源。
+5. **响应 JSON 严格判据**：解析返回 JSON：
    - `Status == "Success"`（且过滤比例未超 `MaxFilterRatio`）-> 成功；
    - `Status == "Label Already Exists"` 且 `ExistingJobStatus == "FINISHED"` -> 幂等重试成功；
    - 其余状态（`"Fail"`、`"Publish Timeout"` 等）-> 若含 `ErrorURL`（且通过主机安全校验），自动拉取前 `8 KB` 错误明细存入 `DiagnosticExcerpt`，抛出明确异常。

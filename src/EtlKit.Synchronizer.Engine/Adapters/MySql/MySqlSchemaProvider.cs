@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -476,7 +477,7 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
 
         var desiredPks = desiredTargetSchema.PrimaryKeyColumns.Select(c => c.Name).ToList();
         var existingPks = existingTargetSchema.PrimaryKeyColumns.Select(c => c.Name).ToList();
-        if (!desiredPks.SequenceEqual(existingPks, StringComparer.OrdinalIgnoreCase))
+        if (desiredPks.Count > 0 && !desiredPks.SequenceEqual(existingPks, StringComparer.OrdinalIgnoreCase))
         {
             diffs.Add(new SchemaDiffItem
             {
@@ -494,15 +495,15 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
             if (!existingMap.TryGetValue(desired.Name, out var existing))
             {
                 string sqlType = MapCanonicalToMySqlType(desired);
-                // 新增列统一放宽为 NULL 或携带安全默认值，确保非空存量表执行 ADD COLUMN 不报错
-                string nullability = desired.IsNullable || string.IsNullOrWhiteSpace(desired.DefaultExpression) ? "NULL" : "NOT NULL";
+                // 新增列统一放宽为 NULL 或附带安全字面量 DEFAULT，绝不生成无 DEFAULT 的 NOT NULL 以免非空存量表执行 ADD COLUMN 报错
+                string nullabilityAndDefault = BuildAddColumnNullabilityAndDefault(desired, sqlType);
                 diffs.Add(new SchemaDiffItem
                 {
                     DiffType = SchemaDiffType.AddColumn,
                     ColumnName = desired.Name,
                     IsDestructive = false,
                     Description = $"新增缺失列 '{desired.Name}' ({sqlType})。",
-                    SqlStatement = $"ALTER TABLE {formattedTable} ADD COLUMN {QuoteIdentifier(desired.Name)} {sqlType} {nullability};"
+                    SqlStatement = $"ALTER TABLE {formattedTable} ADD COLUMN {QuoteIdentifier(desired.Name)} {sqlType} {nullabilityAndDefault};"
                 });
                 continue;
             }
@@ -527,25 +528,69 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
         return diffs;
     }
 
-    private void EvaluateColumnDiff(string formattedTable, ColumnSchema desired, ColumnSchema existing, List<SchemaDiffItem> diffs)
+    private static string BuildAddColumnNullabilityAndDefault(ColumnSchema desired, string sqlType)
     {
-        if (desired.CanonicalType != existing.CanonicalType)
+        if (desired.IsNullable || string.IsNullOrWhiteSpace(desired.DefaultExpression))
         {
-            diffs.Add(new SchemaDiffItem
-            {
-                DiffType = existing.IsPrimaryKey ? SchemaDiffType.KeyColumnAlteration : SchemaDiffType.TypeNarrowingOrMismatch,
-                ColumnName = desired.Name,
-                IsDestructive = true,
-                Description = $"列 '{desired.Name}' 类型不兼容（期望 {desired.CanonicalType}，现有 {existing.CanonicalType}）。"
-            });
-            return;
+            return "NULL";
         }
 
-        if (desired.CanonicalType == CanonicalDataType.String)
+        // MySQL 对 TEXT/BLOB/JSON 列限制非表达式字面量 DEFAULT，安全退化为 NULL
+        if (sqlType.Equals("LONGTEXT", StringComparison.OrdinalIgnoreCase) ||
+            sqlType.Equals("LONGBLOB", StringComparison.OrdinalIgnoreCase) ||
+            sqlType.Equals("JSON", StringComparison.OrdinalIgnoreCase))
+        {
+            return "NULL";
+        }
+
+        string trimmed = desired.DefaultExpression.Trim();
+        if (trimmed.Contains(';') ||
+            trimmed.Contains('#') ||
+            trimmed.Contains("--", StringComparison.Ordinal) ||
+            trimmed.Contains("/*", StringComparison.Ordinal) ||
+            trimmed.Contains("*/", StringComparison.Ordinal) ||
+            trimmed.Contains('\0'))
+        {
+            return "NULL";
+        }
+
+        if (desired.CanonicalType is CanonicalDataType.Boolean or CanonicalDataType.Int16 or CanonicalDataType.Int32
+            or CanonicalDataType.Int64 or CanonicalDataType.Int128 or CanonicalDataType.Float
+            or CanonicalDataType.Double or CanonicalDataType.Decimal)
+        {
+            if (decimal.TryParse(trimmed, NumberStyles.Number, CultureInfo.InvariantCulture, out _))
+            {
+                return $"NOT NULL DEFAULT {trimmed}";
+            }
+
+            return "NULL";
+        }
+
+        if (desired.CanonicalType is CanonicalDataType.DateTimeUnspecified or CanonicalDataType.DateTimeUtc &&
+            Regex.IsMatch(trimmed, @"^CURRENT_TIMESTAMP(?:\(\d\))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        {
+            return $"NOT NULL DEFAULT {trimmed}";
+        }
+
+        if (desired.CanonicalType is CanonicalDataType.String or CanonicalDataType.Guid or CanonicalDataType.TimeOnly or CanonicalDataType.DateOnly)
+        {
+            string literal = trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\''
+                ? trimmed
+                : $"'{trimmed.Replace("'", "''", StringComparison.Ordinal)}'";
+            return $"NOT NULL DEFAULT {literal}";
+        }
+
+        return "NULL";
+    }
+
+    private void EvaluateColumnDiff(string formattedTable, ColumnSchema desired, ColumnSchema existing, List<SchemaDiffItem> diffs)
+    {
+        if (desired.CanonicalType == CanonicalDataType.String && existing.CanonicalType == CanonicalDataType.String)
         {
             int desiredLen = desired.MaxLength is null or <= 0 ? int.MaxValue : desired.MaxLength.Value;
             int existingLen = existing.MaxLength is null or <= 0 ? int.MaxValue : existing.MaxLength.Value;
 
+            // 仅当目标字符串列长度窄于源端期望长度时才需扩宽或拦截；目标列更宽（desiredLen < existingLen）完全安全，绝不误判为缩窄
             if (desiredLen > existingLen)
             {
                 if (existing.IsPrimaryKey)
@@ -572,16 +617,20 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
                     });
                 }
             }
-            else if (desiredLen < existingLen)
+
+            return;
+        }
+
+        // 统一复用 5x5 类型兼容性与 Decimal(p, s) 精度缩窄校验（兼容 DateTimeUtc->DateTimeUnspecified、Guid->CHAR(36)、Int128->DECIMAL(38,0)）
+        if (!SqlDialectHelper.AreColumnsCompatibleWithoutNarrowing(desired, existing, DbEngine.MySql))
+        {
+            diffs.Add(new SchemaDiffItem
             {
-                diffs.Add(new SchemaDiffItem
-                {
-                    DiffType = SchemaDiffType.TypeNarrowingOrMismatch,
-                    ColumnName = desired.Name,
-                    IsDestructive = true,
-                    Description = $"目标列 '{desired.Name}' 长度大于期望定义（潜在缩窄截断已拦截）。"
-                });
-            }
+                DiffType = existing.IsPrimaryKey ? SchemaDiffType.KeyColumnAlteration : SchemaDiffType.TypeNarrowingOrMismatch,
+                ColumnName = desired.Name,
+                IsDestructive = true,
+                Description = $"列 '{desired.Name}' 类型不兼容或目标精度窄于源端（期望 {desired.CanonicalType}，现有 {existing.NativeType}）。"
+            });
         }
     }
 

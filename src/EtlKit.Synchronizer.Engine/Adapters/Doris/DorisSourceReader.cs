@@ -2,10 +2,10 @@ using System.Data;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -17,10 +17,6 @@ namespace EtlKit.Synchronizer.Engine.Adapters.Doris;
 /// </summary>
 public sealed class DorisSourceReader : IDbSourceReader
 {
-    private static readonly Regex ForbiddenFilterPattern = new(
-        @"(;|--|/\*|\*/|\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|INTO\s+OUTFILE)\b)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
     private readonly IConnectionStringGuard _connectionStringGuard;
     private readonly ILogger<DorisSourceReader> _logger;
 
@@ -150,13 +146,9 @@ public sealed class DorisSourceReader : IDbSourceReader
         var cmd = new MySqlCommand { Connection = conn, CommandTimeout = source.EffectiveCommandTimeoutSeconds };
         var predicates = new List<string>(2);
 
-        if (!string.IsNullOrWhiteSpace(task.ParameterizedFilterSql))
+        if (SqlDialectHelper.ValidateParameterizedFilterSql(task.ParameterizedFilterSql) is { } safeFilter)
         {
-            if (ForbiddenFilterPattern.IsMatch(task.ParameterizedFilterSql))
-            {
-                throw new ArgumentException("ParameterizedFilterSql 含有非法分号、注释或 DDL/DML 关键字。", nameof(task));
-            }
-            predicates.Add($"({task.ParameterizedFilterSql})");
+            predicates.Add($"({safeFilter})");
         }
 
         ColumnSchema? watermarkCol = null;
@@ -234,17 +226,16 @@ public sealed class DorisSourceReader : IDbSourceReader
         return selected;
     }
 
-    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType) => canonicalType switch
+    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType)
     {
-        CanonicalDataType.Int16 => short.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Int32 => int.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Int64 => long.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Decimal => decimal.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.DateOnly => DateOnly.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.DateTimeUnspecified or CanonicalDataType.DateTimeUtc =>
-            DateTime.Parse(rawValue, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-        _ => rawValue
-    };
+        object parsed = SqlDialectHelper.ParseWatermarkValue(rawValue, canonicalType);
+        return parsed switch
+        {
+            DateTimeOffset dto => dto.UtcDateTime,
+            Int128 i128 => i128.ToString(CultureInfo.InvariantCulture),
+            _ => parsed
+        };
+    }
 
     private static string QuoteDorisIdentifier(string identifier)
     {

@@ -60,6 +60,7 @@ public sealed class RowNormalizer
         return new TableSchema
         {
             Engine = targetEngine,
+            SourceEngine = sourceSchema.Engine,
             SchemaName = targetSchemaName,
             TableName = task.TargetTable,
             Comment = sourceSchema.Comment,
@@ -242,6 +243,12 @@ public sealed class RowNormalizer
             }
         }
 
+        // MySQL 专属防御：将来自 SQL Server DATETIMEOFFSET / Oracle TIMESTAMP WITH TIME ZONE 的 DateTimeOffset 统一转为 UTC DateTime，防止 MySqlBulkCopy 强转崩溃
+        if (targetEngine == DbEngine.MySql && rawValue is DateTimeOffset mysqlDto)
+        {
+            rawValue = mysqlDto.UtcDateTime;
+        }
+
         // Oracle 专属防御：按策略处理非空目标列中的空字符串 ""
         if (targetEngine == DbEngine.Oracle && rawValue is string { Length: 0 } oraStr && !targetCol.IsNullable)
         {
@@ -277,7 +284,9 @@ public sealed class RowNormalizer
             _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "0"
         };
 
+        // 必须同时校验有效数字 <= 28 且非零小数位 <= 28，否则 decimal.TryParse 会对 scale > 28 的极小数静默归零，导致 FailOnOverflow 失效
         if (CountSignificantDigits(numericText) <= MaxDecimalSignificantDigits &&
+            CountEffectiveFractionalDigits(numericText) <= MaxDecimalSignificantDigits &&
             decimal.TryParse(numericText, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal exactDecimal))
         {
             return exactDecimal;
@@ -286,7 +295,7 @@ public sealed class RowNormalizer
         return policy switch
         {
             HighPrecisionNumericPolicy.FailOnOverflow => throw new OverflowException(
-                $"列 '{targetCol.Name}' 的高精度数值 '{numericText}' 超出 .NET decimal 28 位有效数字精度上限。"),
+                $"列 '{targetCol.Name}' 的高精度数值 '{numericText}' 超出 .NET decimal 28 位有效数字或小数位精度上限。"),
             HighPrecisionNumericPolicy.RoundToDecimal28 => RoundNumericTextToDecimal28(numericText, targetCol.Name),
             HighPrecisionNumericPolicy.PassThroughAsStringOrRound =>
                 targetEngine is DbEngine.Doris or DbEngine.Oracle or DbEngine.MySql
@@ -322,8 +331,8 @@ public sealed class RowNormalizer
             throw new OverflowException($"列 '{columnName}' 的数值 '{text}' 整数部分超出 .NET decimal 最大表示范围。");
         }
 
-        // 采用 AwayFromZero 逐位裁剪多余小数位，确保总有效位数不超过 28 位且不超过 decimal 96-bit 上限
-        while (scale > 0 && (unscaled > MaxDecimalUnscaled || CountDigits(unscaled) > MaxDecimalSignificantDigits))
+        // 采用 AwayFromZero 逐位裁剪多余小数位：同时约束 scale <= 28、有效位数 <= 28 及 96-bit 上限，防止高小数位极小数漏出循环误抛 OverflowException
+        while (scale > 0 && (scale > 28 || unscaled > MaxDecimalUnscaled || CountDigits(unscaled) > MaxDecimalSignificantDigits))
         {
             BigInteger quotient = BigInteger.DivRem(unscaled, 10, out BigInteger remainder);
             unscaled = remainder >= 5 ? quotient + BigInteger.One : quotient;
@@ -341,6 +350,32 @@ public sealed class RowNormalizer
             (int)((unscaled >> 64) & 0xFFFFFFFF),
             isNegative && unscaled != BigInteger.Zero,
             (byte)scale);
+    }
+
+    private static int CountEffectiveFractionalDigits(string numericText)
+    {
+        if (numericText.IndexOfAny(['e', 'E']) >= 0)
+        {
+            return MaxDecimalSignificantDigits + 1;
+        }
+
+        int dotIndex = numericText.IndexOf('.');
+        if (dotIndex < 0)
+        {
+            return 0;
+        }
+
+        ReadOnlySpan<char> frac = numericText.AsSpan(dotIndex + 1).TrimEnd('0');
+        int count = 0;
+        foreach (char ch in frac)
+        {
+            if (char.IsAsciiDigit(ch))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     private static int CountDigits(BigInteger nonNegative) =>

@@ -88,7 +88,9 @@ public sealed class SqlServerSourceReader : IDbSourceReader
 
         if (watermarkValue is not null)
         {
-            cmd.Parameters.AddWithValue("@watermark", watermarkValue);
+            var wmCol = sourceSchema.Columns.First(c =>
+                string.Equals(c.Name, task.WatermarkColumn, StringComparison.OrdinalIgnoreCase));
+            BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
         _logger.LogDebug("开始流式读取 SQL Server 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
@@ -103,6 +105,57 @@ public sealed class SqlServerSourceReader : IDbSourceReader
             ct).ConfigureAwait(false))
         {
             yield return batch;
+        }
+    }
+
+    /// <summary>
+    /// 按源列精确类型显式绑定 SQL Server <c>@watermark</c> 参数：
+    /// 严禁对 <c>DATETIME2</c>/<c>DATETIMEOFFSET</c>/<c>DATE</c> 使用 <c>AddWithValue(DateTime)</c>（其默认推断为 3.33ms 精度的 <see cref="SqlDbType.DateTime"/>，会引发重复拉取或永久漏数）。
+    /// </summary>
+    internal static void BindWatermarkParameter(SqlCommand cmd, object watermarkValue, ColumnSchema watermarkColumn)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentNullException.ThrowIfNull(watermarkValue);
+        ArgumentNullException.ThrowIfNull(watermarkColumn);
+
+        string native = watermarkColumn.NativeType.ToLowerInvariant();
+        switch (watermarkColumn.CanonicalType)
+        {
+            case CanonicalDataType.DateTimeUtc:
+                DateTimeOffset dtoVal = watermarkValue switch
+                {
+                    DateTimeOffset dto => dto,
+                    DateTime dt => new DateTimeOffset(dt.Kind == DateTimeKind.Local ? dt.ToUniversalTime() : DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
+                    _ => DateTimeOffset.Parse(Convert.ToString(watermarkValue, System.Globalization.CultureInfo.InvariantCulture)!, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal)
+                };
+                cmd.Parameters.Add("@watermark", SqlDbType.DateTimeOffset).Value = dtoVal;
+                break;
+
+            case CanonicalDataType.DateTimeUnspecified:
+                SqlDbType dtType = native == "smalldatetime"
+                    ? SqlDbType.SmallDateTime
+                    : (native == "datetime" ? SqlDbType.DateTime : SqlDbType.DateTime2);
+                cmd.Parameters.Add("@watermark", dtType).Value = watermarkValue is DateTimeOffset uDto ? uDto.UtcDateTime : watermarkValue;
+                break;
+
+            case CanonicalDataType.DateOnly:
+                cmd.Parameters.Add("@watermark", SqlDbType.Date).Value = watermarkValue is DateOnly dOnly
+                    ? dOnly.ToDateTime(TimeOnly.MinValue)
+                    : watermarkValue;
+                break;
+
+            case CanonicalDataType.Int128:
+                cmd.Parameters.Add("@watermark", SqlDbType.Decimal).Value = SqlDecimal.Parse(
+                    Convert.ToString(watermarkValue, System.Globalization.CultureInfo.InvariantCulture)!.Trim());
+                break;
+
+            case CanonicalDataType.Decimal when watermarkValue is string decStr:
+                cmd.Parameters.Add("@watermark", SqlDbType.Decimal).Value = SqlDecimal.Parse(decStr.Trim());
+                break;
+
+            default:
+                cmd.Parameters.AddWithValue("@watermark", watermarkValue);
+                break;
         }
     }
 

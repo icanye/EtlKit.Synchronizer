@@ -2,10 +2,10 @@ using System.Data;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
@@ -18,10 +18,6 @@ namespace EtlKit.Synchronizer.Engine.Adapters.MySql;
 /// </summary>
 public sealed class MySqlSourceReader : IDbSourceReader
 {
-    private static readonly Regex ForbiddenFilterPattern = new(
-        @"(;|--|/\*|\*/|\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|INTO\s+OUTFILE|LOAD_FILE)\b)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
     private readonly IConnectionStringGuard _connectionStringGuard;
     private readonly ILogger<MySqlSourceReader> _logger;
 
@@ -156,10 +152,9 @@ public sealed class MySqlSourceReader : IDbSourceReader
         var cmd = new MySqlCommand { Connection = conn, CommandTimeout = source.EffectiveCommandTimeoutSeconds };
         var predicates = new List<string>(2);
 
-        if (!string.IsNullOrWhiteSpace(task.ParameterizedFilterSql))
+        if (SqlDialectHelper.ValidateParameterizedFilterSql(task.ParameterizedFilterSql) is { } safeFilter)
         {
-            ValidateFilterSql(task.ParameterizedFilterSql);
-            predicates.Add($"({task.ParameterizedFilterSql})");
+            predicates.Add($"({safeFilter})");
         }
 
         ColumnSchema? watermarkCol = null;
@@ -242,24 +237,15 @@ public sealed class MySqlSourceReader : IDbSourceReader
         return selected;
     }
 
-    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType) => canonicalType switch
+    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType)
     {
-        CanonicalDataType.Int16 => short.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Int32 => int.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Int64 => long.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.Decimal => decimal.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.DateOnly => DateOnly.Parse(rawValue, CultureInfo.InvariantCulture),
-        CanonicalDataType.DateTimeUnspecified or CanonicalDataType.DateTimeUtc =>
-            DateTime.Parse(rawValue, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-        _ => rawValue
-    };
-
-    private static void ValidateFilterSql(string filterSql)
-    {
-        if (ForbiddenFilterPattern.IsMatch(filterSql))
+        object parsed = SqlDialectHelper.ParseWatermarkValue(rawValue, canonicalType);
+        return parsed switch
         {
-            throw new ArgumentException("ParameterizedFilterSql 包含多语句分号、注释符号或高危 DDL/DML 关键字，已被安全护栏拦截。", nameof(filterSql));
-        }
+            DateTimeOffset dto => dto.UtcDateTime,
+            Int128 i128 => i128.ToString(CultureInfo.InvariantCulture),
+            _ => parsed
+        };
     }
 
     private static string QuoteMySqlIdentifier(string identifier)

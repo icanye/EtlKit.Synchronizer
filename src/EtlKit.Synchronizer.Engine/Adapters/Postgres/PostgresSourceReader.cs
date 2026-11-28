@@ -1,5 +1,7 @@
 using System.Data;
 using System.Data.Common;
+using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
@@ -7,6 +9,7 @@ using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace EtlKit.Synchronizer.Engine.Adapters.Postgres;
 
@@ -87,7 +90,9 @@ public sealed class PostgresSourceReader : IDbSourceReader
 
         if (watermarkValue is not null)
         {
-            cmd.Parameters.AddWithValue("@watermark", watermarkValue);
+            var wmCol = sourceSchema.Columns.First(c =>
+                string.Equals(c.Name, task.WatermarkColumn, StringComparison.OrdinalIgnoreCase));
+            BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
         _logger.LogDebug("开始流式读取 PostgreSQL 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
@@ -105,9 +110,43 @@ public sealed class PostgresSourceReader : IDbSourceReader
         }
     }
 
+    internal static void BindWatermarkParameter(NpgsqlCommand cmd, object watermarkValue, ColumnSchema watermarkColumn)
+    {
+        switch (watermarkColumn.CanonicalType)
+        {
+            case CanonicalDataType.DateTimeUtc:
+                DateTime utcDt = watermarkValue switch
+                {
+                    DateTimeOffset dto => dto.UtcDateTime,
+                    DateTime dt => dt.Kind == DateTimeKind.Local ? dt.ToUniversalTime() : DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+                    _ => DateTimeOffset.Parse(Convert.ToString(watermarkValue, CultureInfo.InvariantCulture)!, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal).UtcDateTime
+                };
+                cmd.Parameters.Add("@watermark", NpgsqlDbType.TimestampTz).Value = utcDt;
+                break;
+
+            case CanonicalDataType.Int128:
+                BigInteger bigInt = watermarkValue switch
+                {
+                    Int128 i128 => BigInteger.Parse(i128.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture),
+                    BigInteger bi => bi,
+                    _ => BigInteger.Parse(Convert.ToString(watermarkValue, CultureInfo.InvariantCulture)!.Trim(), CultureInfo.InvariantCulture)
+                };
+                cmd.Parameters.Add("@watermark", NpgsqlDbType.Numeric).Value = bigInt;
+                break;
+
+            default:
+                cmd.Parameters.AddWithValue("@watermark", watermarkValue);
+                break;
+        }
+    }
+
     private static bool RequiresTextNumericCast(ColumnSchema col) =>
         col.CanonicalType == CanonicalDataType.Int128 ||
         (col.CanonicalType == CanonicalDataType.Decimal && (col.Precision is null or > 28));
+
+    internal static bool IsTimeWithTimeZone(ColumnSchema column) =>
+        column.NativeType.StartsWith("timetz", StringComparison.OrdinalIgnoreCase) ||
+        column.NativeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase);
 
     private static async ValueTask<object?> ReadPostgresCellAsync(
         DbDataReader baseReader,
@@ -124,6 +163,12 @@ public sealed class PostgresSourceReader : IDbSourceReader
         if (RequiresTextNumericCast(column))
         {
             return pgReader.GetString(ordinal);
+        }
+
+        // PostgreSQL timetz（time with time zone）在 Npgsql 中不支持 GetFieldValue<TimeOnly>，必须以 DateTimeOffset 读取
+        if (column.CanonicalType == CanonicalDataType.TimeOnly && IsTimeWithTimeZone(column))
+        {
+            return pgReader.GetFieldValue<DateTimeOffset>(ordinal);
         }
 
         return column.CanonicalType switch

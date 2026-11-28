@@ -45,6 +45,13 @@ public sealed class TableSchema
     /// <summary>探查或生成该表结构所对应的数据库引擎。</summary>
     public DbEngine Engine { get; set; }
 
+    /// <summary>
+    /// 可选的原始源表数据库引擎（由 <c>RowNormalizer.ProjectTargetSchema</c> 在跨库/同构投影时记录）。
+    /// 用于区分目标期望结构中的长度单位（例如 Apache Doris 同构同步时 <c>MaxLength</c> 已为 UTF-8 字节数，不应重复 ×3 膨胀）。
+    /// </summary>
+    [JsonIgnore]
+    public DbEngine? SourceEngine { get; set; }
+
     /// <summary>所属 Schema / 属主名（如 <c>dbo</c>、<c>public</c> 或 MySQL/Doris 库名）。</summary>
     public string? SchemaName { get; set; }
 

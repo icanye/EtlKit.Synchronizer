@@ -208,9 +208,16 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
 
             if (!tempInitialized)
             {
-                await ExecuteSqlAsync(conn, tx, $"CREATE TEMP TABLE {quotedTemp} (LIKE {qualifiedLive}) ON COMMIT DROP;", target.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
                 var exactMap = targetSchema.Columns.ToDictionary(c => c.Name, c => c.Name, StringComparer.OrdinalIgnoreCase);
                 var batchColNames = batch.Columns.Select(c => exactMap.TryGetValue(c.Name, out string? actual) ? actual : c.Name).ToList();
+
+                // 仅按映射列构造临时表（严禁使用 LIKE live 复制全部非空约束而遗漏 INCLUDING DEFAULTS，导致裁剪列时报错）
+                await ExecuteSqlAsync(
+                    conn,
+                    tx,
+                    BuildUpsertTempTableSql(qualifiedLive, quotedTemp, batchColNames),
+                    target.EffectiveCommandTimeoutSeconds,
+                    ct).ConfigureAwait(false);
 
                 if (targetSchema.HasPrimaryKey)
                 {
@@ -289,13 +296,53 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
         NpgsqlDbType.Real => importer.WriteAsync(value is float f ? f : Convert.ToSingle(value, CultureInfo.InvariantCulture), dbType, ct),
         NpgsqlDbType.Double => importer.WriteAsync(value is double d ? d : Convert.ToDouble(value, CultureInfo.InvariantCulture), dbType, ct),
         NpgsqlDbType.Numeric => importer.WriteAsync(value is decimal dec ? dec : Convert.ToDecimal(value, CultureInfo.InvariantCulture), dbType, ct),
-        NpgsqlDbType.Bytea => importer.WriteAsync((byte[])value, dbType, ct),
+        NpgsqlDbType.Bytea => importer.WriteAsync(CoerceToByteArray(value), dbType, ct),
         NpgsqlDbType.Date => importer.WriteAsync(value is DateOnly dtOnly ? dtOnly : DateOnly.FromDateTime(Convert.ToDateTime(value, CultureInfo.InvariantCulture)), dbType, ct),
-        NpgsqlDbType.Time => importer.WriteAsync(value is TimeOnly tmOnly ? tmOnly : TimeOnly.FromTimeSpan((TimeSpan)value), dbType, ct),
+        NpgsqlDbType.Time => importer.WriteAsync(CoerceToTimeOnly(value), dbType, ct),
+        NpgsqlDbType.TimeTz => importer.WriteAsync(CoerceToTimeTz(value), dbType, ct),
         NpgsqlDbType.Timestamp => importer.WriteAsync(EnsureDateTimeKind(value, DateTimeKind.Unspecified), dbType, ct),
         NpgsqlDbType.TimestampTz => importer.WriteAsync(EnsureDateTimeKind(value, DateTimeKind.Utc), dbType, ct),
         NpgsqlDbType.Uuid => importer.WriteAsync(value is Guid g ? g : Guid.Parse(Convert.ToString(value, CultureInfo.InvariantCulture)!), dbType, ct),
         _ => importer.WriteAsync(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty, dbType, ct)
+    };
+
+    /// <summary>
+    /// 兼容二进制数组及来自 Doris/Oracle 文本通道的 Base64 / 十六进制字符串，转换为 PostgreSQL <c>BYTEA</c> 所需的 <see cref="byte"/>[]。
+    /// </summary>
+    internal static byte[] CoerceToByteArray(object value) => value switch
+    {
+        byte[] bytes => bytes,
+        ReadOnlyMemory<byte> memory => memory.ToArray(),
+        string s when s.Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) => Convert.FromHexString(s.Trim()[2..]),
+        string s => Convert.FromBase64String(s.Trim()),
+        _ => throw new InvalidCastException($"无法将类型 '{value.GetType().Name}' 转换为 PostgreSQL BYTEA 字节数组。")
+    };
+
+    /// <summary>
+    /// 兼容 <see cref="TimeOnly"/>、<see cref="TimeSpan"/>、<see cref="DateTimeOffset"/> 及跨库文本时间格式，转换为 PostgreSQL <c>TIME</c> 所需的 <see cref="TimeOnly"/>。
+    /// </summary>
+    internal static TimeOnly CoerceToTimeOnly(object value) => value switch
+    {
+        TimeOnly tmOnly => tmOnly,
+        TimeSpan ts => TimeOnly.FromTimeSpan(ts),
+        DateTime dt => TimeOnly.FromDateTime(dt),
+        DateTimeOffset dto => TimeOnly.FromDateTime(dto.UtcDateTime),
+        string s => TimeOnly.TryParse(s.Trim(), CultureInfo.InvariantCulture, out TimeOnly parsed)
+            ? parsed
+            : TimeOnly.FromTimeSpan(TimeSpan.Parse(s.Trim(), CultureInfo.InvariantCulture)),
+        _ => TimeOnly.FromTimeSpan((TimeSpan)value)
+    };
+
+    /// <summary>
+    /// 兼容 <see cref="DateTimeOffset"/>、<see cref="TimeOnly"/>、<see cref="TimeSpan"/> 及字符串，转换为 PostgreSQL <c>TIMETZ</c> 所需的 <see cref="DateTimeOffset"/>。
+    /// </summary>
+    internal static DateTimeOffset CoerceToTimeTz(object value) => value switch
+    {
+        DateTimeOffset dto => dto,
+        TimeOnly tmOnly => new DateTimeOffset(DateOnly.MinValue.ToDateTime(tmOnly, DateTimeKind.Utc)),
+        TimeSpan ts => new DateTimeOffset(DateOnly.MinValue.ToDateTime(TimeOnly.FromTimeSpan(ts), DateTimeKind.Utc)),
+        string s => DateTimeOffset.Parse(s.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal),
+        _ => new DateTimeOffset(EnsureDateTimeKind(value, DateTimeKind.Utc))
     };
 
     private static DateTime EnsureDateTimeKind(object value, DateTimeKind requiredKind)
@@ -317,6 +364,7 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
         string native = col.NativeType.ToLowerInvariant();
         if (native.Contains("jsonb", StringComparison.Ordinal)) return NpgsqlDbType.Jsonb;
         if (native == "json") return NpgsqlDbType.Json;
+        if (native.StartsWith("timetz", StringComparison.Ordinal) || native.Contains("time with time zone", StringComparison.Ordinal)) return NpgsqlDbType.TimeTz;
         if (native.StartsWith("character(", StringComparison.Ordinal) || native.StartsWith("char(", StringComparison.Ordinal)) return NpgsqlDbType.Char;
         if (native.StartsWith("character varying", StringComparison.Ordinal) || native.StartsWith("varchar", StringComparison.Ordinal)) return NpgsqlDbType.Varchar;
 
@@ -338,6 +386,15 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
             CanonicalDataType.Json => NpgsqlDbType.Jsonb,
             _ => NpgsqlDbType.Text
         };
+    }
+
+    /// <summary>
+    /// 构造仅包含当前映射列的 PostgreSQL Upsert 会话临时表建表语句，避免复制未映射列的 <c>NOT NULL</c> 约束却缺失默认值。
+    /// </summary>
+    internal static string BuildUpsertTempTableSql(string qualifiedLive, string quotedTemp, IReadOnlyList<string> batchColumns)
+    {
+        string projectedCols = string.Join(", ", batchColumns.Select(PostgresSchemaProvider.QuotePostgresIdentifier));
+        return $"CREATE TEMP TABLE {quotedTemp} ON COMMIT DROP AS SELECT {projectedCols} FROM {qualifiedLive} WHERE FALSE;";
     }
 
     private static string BuildOnConflictUpsertSql(string qualifiedLive, string quotedTemp, IReadOnlyList<string> batchColumns, IReadOnlyList<string> keyColumns)
@@ -376,9 +433,22 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
     }
 
     /// <summary>
-    /// 使用三参数 <c>setval(seq, COALESCE(MAX(id), 1), MAX(id) IS NOT NULL)</c> 安全校准序列高水位：
-    /// 空表时第三参数 <c>is_called = false</c>，杜绝二参数 <c>setval(seq, 0)</c> 触发 <c>22023</c> 越界错误。
+    /// 构造三参数 <c>setval</c> 序列校准 SQL：
+    /// 仅当 <c>MAX(id) &gt;= 1</c> 时执行 <c>setval(seq, MAX(id), true)</c>；空表或仅含 <c>ID &lt;= 0</c> 时执行 <c>setval(seq, 1, false)</c>，
+    /// 彻底杜绝 <c>ID = 0</c> 触发 PostgreSQL 默认序列 <c>MINVALUE 1</c> 的 <c>22023</c> 越界异常。
     /// </summary>
+    internal static string BuildCalibrateSequenceSql(string qualifiedLive, string quotedId) => $"""
+            SELECT
+                CASE WHEN MAX({quotedId}) IS NOT NULL AND MAX({quotedId}) >= 1 THEN setval(seq.seq_name, MAX({quotedId})::bigint, true)
+                     ELSE setval(seq.seq_name, 1, false)
+                END,
+                MAX({quotedId})::bigint
+            FROM (SELECT pg_get_serial_sequence(@regTable, @attName) AS seq_name) seq
+            LEFT JOIN {qualifiedLive} ON TRUE
+            WHERE seq.seq_name IS NOT NULL
+            GROUP BY seq.seq_name;
+            """;
+
     private static async Task<long?> CalibrateSequenceAsync(
         NpgsqlConnection conn,
         ResolvedConnectionContext target,
@@ -394,17 +464,7 @@ public sealed class PostgresTargetWriter : IDbTargetWriter
         string qualifiedLive = $"{PostgresSchemaProvider.QuotePostgresIdentifier(schemaName)}.{PostgresSchemaProvider.QuotePostgresIdentifier(targetSchema.TableName)}";
         string quotedId = PostgresSchemaProvider.QuotePostgresIdentifier(idCol.Name);
 
-        string sql = $"""
-            SELECT
-                CASE WHEN MAX({quotedId}) IS NOT NULL THEN setval(seq.seq_name, MAX({quotedId})::bigint, true)
-                     ELSE setval(seq.seq_name, 1, false)
-                END,
-                MAX({quotedId})::bigint
-            FROM (SELECT pg_get_serial_sequence(@regTable, @attName) AS seq_name) seq
-            LEFT JOIN {qualifiedLive} ON TRUE
-            WHERE seq.seq_name IS NOT NULL
-            GROUP BY seq.seq_name;
-            """;
+        string sql = BuildCalibrateSequenceSql(qualifiedLive, quotedId);
 
         await using var cmd = new NpgsqlCommand(sql, conn) { CommandTimeout = target.EffectiveCommandTimeoutSeconds };
         cmd.Parameters.AddWithValue("@regTable", qualifiedLive);

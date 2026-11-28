@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\EtlKit.Synchronizer.Core\EtlKit.Synchronizer.Core.csproj" />
+    <InternalsVisibleTo Include="EtlKit.Synchronizer.Tests" />
   </ItemGroup>
 
   <ItemGroup>
