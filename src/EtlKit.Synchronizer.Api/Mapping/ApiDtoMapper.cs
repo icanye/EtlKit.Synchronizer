@@ -443,6 +443,25 @@ public static class ApiDtoMapper
         };
     }
 
+    /// <summary>
+    /// 将 <see cref="UserAccount"/> 转换为严格脱敏的用户响应 DTO（绝不暴露密码哈希或锁定计数）。
+    /// </summary>
+    public static AuthUserResponse ToResponse(UserAccount entity)
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        return new AuthUserResponse
+        {
+            Id = entity.Id,
+            Username = entity.Username,
+            DisplayName = entity.DisplayName,
+            Role = entity.Role,
+            IsEnabled = entity.IsEnabled,
+            MustChangePassword = entity.MustChangePassword,
+            CreatedAtUtc = entity.CreatedAtUtc,
+            LastLoginAtUtc = entity.LastLoginAtUtc
+        };
+    }
+
     private static string? TrimOrNull(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 }

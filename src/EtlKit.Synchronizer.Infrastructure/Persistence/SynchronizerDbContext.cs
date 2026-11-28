@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 namespace EtlKit.Synchronizer.Infrastructure.Persistence;
 
 /// <summary>
-/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务及运行日志共 6 张核心表。
+/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务、运行日志以及用户认证会话共 8 张核心表。
 /// </summary>
 public sealed class SynchronizerDbContext : DbContext
 {
@@ -48,7 +48,17 @@ public sealed class SynchronizerDbContext : DbContext
     public DbSet<SyncTableRunLog> SyncTableRunLogs => Set<SyncTableRunLog>();
 
     /// <summary>
-    /// 配置 6 张核心元数据表的列约束、枚举可读字符串映射、JSON 值转换器与级联索引。
+    /// 系统用户账号与 RBAC 角色表。
+    /// </summary>
+    public DbSet<UserAccount> UserAccounts => Set<UserAccount>();
+
+    /// <summary>
+    /// 服务端可即时吊销的 Bearer Token 哈希会话表。
+    /// </summary>
+    public DbSet<AuthSession> AuthSessions => Set<AuthSession>();
+
+    /// <summary>
+    /// 配置 8 张核心元数据与认证表的列约束、枚举可读字符串映射、JSON 值转换器与级联索引。
     /// </summary>
     /// <param name="modelBuilder">EF Core 模型构建器。</param>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -61,6 +71,8 @@ public sealed class SynchronizerDbContext : DbContext
         ConfigureSyncTableTasks(modelBuilder);
         ConfigureSyncRuns(modelBuilder);
         ConfigureSyncTableRunLogs(modelBuilder);
+        ConfigureUserAccounts(modelBuilder);
+        ConfigureAuthSessions(modelBuilder);
     }
 
     private static void ConfigureEnvironmentProfiles(ModelBuilder modelBuilder)
@@ -211,5 +223,38 @@ public sealed class SynchronizerDbContext : DbContext
         entity.Property(x => x.SyncMode).HasConversion<string>().IsRequired().HasMaxLength(32);
         entity.Property(x => x.Status).HasConversion<string>().IsRequired().HasMaxLength(32);
         entity.Property(x => x.NewWatermarkValue).HasMaxLength(512);
+    }
+
+    private static void ConfigureUserAccounts(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<UserAccount>();
+        entity.ToTable("UserAccounts");
+        entity.HasKey(x => x.Id);
+
+        entity.Property(x => x.Username).IsRequired().HasMaxLength(64);
+        entity.Property(x => x.NormalizedUsername).IsRequired().HasMaxLength(64);
+        entity.HasIndex(x => x.NormalizedUsername).IsUnique();
+        entity.HasIndex(x => new { x.Role, x.IsEnabled });
+
+        entity.Property(x => x.DisplayName).IsRequired().HasMaxLength(128);
+        entity.Property(x => x.PasswordHash).IsRequired().HasMaxLength(512);
+        entity.Property(x => x.Role).HasConversion<string>().IsRequired().HasMaxLength(32);
+    }
+
+    private static void ConfigureAuthSessions(ModelBuilder modelBuilder)
+    {
+        var entity = modelBuilder.Entity<AuthSession>();
+        entity.ToTable("AuthSessions");
+        entity.HasKey(x => x.Id);
+
+        entity.Property(x => x.TokenHash).IsRequired().HasMaxLength(128);
+        entity.HasIndex(x => x.TokenHash).IsUnique();
+        entity.HasIndex(x => x.UserId);
+        entity.HasIndex(x => x.ExpiresAtUtc);
+
+        entity.HasOne<UserAccount>()
+            .WithMany()
+            .HasForeignKey(x => x.UserId)
+            .OnDelete(DeleteBehavior.Cascade);
     }
 }

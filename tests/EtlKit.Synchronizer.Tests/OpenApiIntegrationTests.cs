@@ -1,6 +1,8 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
@@ -22,11 +24,11 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
     private readonly CustomWebApplicationFactory _factory;
     private readonly HttpClient _client;
 
-    /// <summary>初始化集成测试客户端。</summary>
+    /// <summary>初始化集成测试客户端（通过真实登录接口获取管理员 Bearer 令牌）。</summary>
     public OpenApiIntegrationTests(CustomWebApplicationFactory factory)
     {
         _factory = factory;
-        _client = factory.CreateClient();
+        _client = factory.CreateAuthenticatedAdminClient();
     }
 
     /// <summary>
@@ -331,16 +333,77 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
     }
 
     /// <summary>
-    /// 自定义 WebApplicationFactory，将 SQLite 数据库与数据保护路径隔离至独立的临时目录。
+    /// 自定义 WebApplicationFactory，将 SQLite 数据库与数据保护路径隔离至独立的临时目录，
+    /// 并通过真实配置种子管理员 + <c>POST /api/auth/login</c> 提供带 Bearer 令牌的认证客户端。
     /// </summary>
     public sealed class CustomWebApplicationFactory : WebApplicationFactory<Program>
     {
+        /// <summary>集成测试默认种子管理员用户名。</summary>
+        public const string SeedAdminUsername = "test_admin";
+
+        /// <summary>集成测试默认种子管理员密码。</summary>
+        public const string SeedAdminPassword = "TestAdminPass!2026";
+
         private readonly string _tempDirectory = Path.Combine(
-            "d:\\EtlKit.Synchronizer\\.tmp",
+            Path.GetTempPath(),
+            "etlkit-sync-tests",
             $"test-db-{Guid.NewGuid():N}");
+
+        private readonly object _tokenLock = new();
+        private string? _cachedAdminToken;
 
         /// <summary>临时隔离 SQLite 数据库文件绝对路径。</summary>
         public string TempDatabasePath => Path.Combine(_tempDirectory, "test_synchronizer.db");
+
+        /// <summary>
+        /// 创建一个携带真实管理员 Bearer 令牌的 <see cref="HttpClient"/>（严格走完整认证链路，不在测试中关闭鉴权）。
+        /// </summary>
+        public HttpClient CreateAuthenticatedAdminClient()
+        {
+            string token = GetOrCreateAdminToken();
+            HttpClient client = CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            return client;
+        }
+
+        private static readonly JsonSerializerOptions AuthJsonOptions = new(JsonSerializerDefaults.Web)
+        {
+            Converters = { new JsonStringEnumConverter() }
+        };
+
+        private string GetOrCreateAdminToken()
+        {
+            lock (_tokenLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedAdminToken))
+                {
+                    return _cachedAdminToken;
+                }
+
+                using HttpClient loginClient = CreateClient();
+                HttpResponseMessage resp = loginClient
+                    .PostAsJsonAsync("/api/auth/login", new LoginRequest
+                    {
+                        Username = SeedAdminUsername,
+                        Password = SeedAdminPassword
+                    })
+                    .GetAwaiter()
+                    .GetResult();
+                resp.EnsureSuccessStatusCode();
+
+                AuthLoginResponse? payload = resp.Content
+                    .ReadFromJsonAsync<AuthLoginResponse>(AuthJsonOptions)
+                    .GetAwaiter()
+                    .GetResult();
+                if (payload is null || string.IsNullOrWhiteSpace(payload.AccessToken))
+                {
+                    throw new InvalidOperationException("Failed to acquire Bearer access token for integration test admin.");
+                }
+
+                _cachedAdminToken = payload.AccessToken;
+                return _cachedAdminToken;
+            }
+        }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -351,6 +414,9 @@ public sealed class OpenApiIntegrationTests : IClassFixture<OpenApiIntegrationTe
             // 因此必须通过 UseSetting 提前注入配置键，确保 AddSynchronizerInfrastructure 真正读取独立临时 SQLite 与密钥路径。
             builder.UseSetting("Synchronizer:SqliteConnectionString", $"Data Source={TempDatabasePath}");
             builder.UseSetting("Synchronizer:DataProtectionKeysPath", dpKeysDir);
+            builder.UseSetting("Auth:SeedAdminUsername", SeedAdminUsername);
+            builder.UseSetting("Auth:SeedAdminPassword", SeedAdminPassword);
+            builder.UseSetting("Auth:SeedAdminDisplayName", "集成测试管理员");
         }
 
         protected override void Dispose(bool disposing)

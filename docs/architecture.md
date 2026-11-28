@@ -28,13 +28,14 @@ flowchart TD
 
     subgraph Layer4["Layer 4: EtlKit.Synchronizer.Api"]
         Endpoints["RESTful OpenAPI Endpoints & DTO Validation"]
+        AuthGuard["Native Bearer Auth Handler & RBAC Policies"]
         OpenApiDoc["Microsoft.AspNetCore.OpenApi + Scalar UI"]
     end
 
     subgraph Layer3["Layer 3: EtlKit.Synchronizer.Infrastructure"]
         Orchestrator["NativeSyncJobOrchestrator & SyncSchedulerHostedService (Cronos)"]
-        SqliteDb["EF Core SQLite (WAL Mode, 6 Tables)"]
-        Security["DataProtectionCredentialProtector & ConnectionStringGuard"]
+        SqliteDb["EF Core SQLite (WAL Mode, 8 Tables)"]
+        Security["DataProtection, ConnectionStringGuard & PBKDF2 Auth"]
     end
 
     subgraph Layer2["Layer 2: EtlKit.Synchronizer.Engine"]
@@ -68,19 +69,20 @@ flowchart TD
 
 ### 各层职责明细
 - **`EtlKit.Synchronizer.Core`**：
-  - 定义枚举：`DbEngine`、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`。
-  - 定义领域与传输模型：`EnvironmentProfile`、`DataSourceProfile`、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`、`SyncTableTask`、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`。
-  - 定义核心契约：`ICredentialProtector`、`IEnvironmentInterpolator`、`IConnectionStringGuard`、`IDbDialectSchemaProvider`、`ISchemaSynchronizer`、`IDbSourceReader`、`IDbTargetWriter`、`ISyncPipelineRunner`、`ISyncJobOrchestrator`。
+  - 定义枚举：`DbEngine`、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`、`UserRole`。
+  - 定义领域与传输模型：`EnvironmentProfile`、`DataSourceProfile`、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`、`SyncTableTask`、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`、`UserAccount`、`AuthSession`。
+  - 定义核心契约：`ICredentialProtector`、`IPasswordHasher`、`IEnvironmentInterpolator`、`IConnectionStringGuard`、`IDbDialectSchemaProvider`、`ISchemaSynchronizer`、`IDbSourceReader`、`IDbTargetWriter`、`ISyncPipelineRunner`、`ISyncJobOrchestrator`。
 - **`EtlKit.Synchronizer.Engine`**：
   - 实现 `EtlKitSyncPipelineRunner`（`ISyncPipelineRunner`）：利用 `EtlKit` 2.1.0 的数据流原语（`RowTransformation<RowBatch>` + `CustomDestination<RowBatch>` + 有界背压 `Channel<RowBatch>`）串联 `IDbSourceReader` 与 `IDbTargetWriter`。
   - 实现无状态 `RowNormalizer`：处理列映射重排、PostgreSQL `\0` 字节剥离与 `DateTimeKind` 校准、Oracle 空字符串策略（`OracleEmptyStringPolicy`）、高精度数值（`DECIMAL(38)` / Doris `LARGEINT`）策略（`HighPrecisionNumericPolicy`）。
   - 实现 `SchemaSynchronizer`（`ISchemaSynchronizer`）、`DorisStreamLoadClient` 与 5 个数据库的 `IDbDialectSchemaProvider`、`IDbSourceReader`、`IDbTargetWriter`（含影子临时表切换与序列校准）。
 - **`EtlKit.Synchronizer.Infrastructure`**：
-  - 实现 `SynchronizerDbContext`（SQLite WAL 6 表映射及 JSON 值转换器，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据）。
-  - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`，解密失败抛出带恢复指引的 `CredentialDecryptionException`）、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`，限制扩展键长 `<= 128` 防止栈溢出 DoS）、`FilterSqlGuard`（API 与运行期共享的只读谓词防注入卫士）与 `SecretRedactor`（含连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除）。
+  - 实现 `SynchronizerDbContext`（SQLite WAL 8 表映射：6 张同步元数据表 + `UserAccounts` / `AuthSessions` 认证会话表，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、旧 6 表 SQLite 库幂等补建认证表升级、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据及可选 `Auth:SeedAdminUsername`/`Auth:SeedAdminPassword` 配置初始化）。
+  - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`，解密失败抛出带恢复指引的 `CredentialDecryptionException`）、`Pbkdf2PasswordHasher`（`IPasswordHasher`，PBKDF2-SHA256 100,000 次迭代 + `FixedTimeEquals`）、`OpaqueBearerTokenHelper`（256 位随机不透明令牌与 SHA-256 摘要）、`AuthOptions`、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`，限制扩展键长 `<= 128` 防止栈溢出 DoS）、`FilterSqlGuard`（API 与运行期共享的只读谓词防注入卫士）与 `SecretRedactor`（含连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除）。
   - 实现 `NativeSyncJobOrchestrator`（`ISyncJobOrchestrator`）、`SyncSchedulerHostedService`、`SyncRunExecutor`、`SyncRunStateStore` 与 `CronScheduleParser`：负责 Cron 定时触发、手动触发入队与失败补偿、单所有权 `ActiveRunControl` 取消管理、阶段并发编排与无锁心跳收尾。
 - **`EtlKit.Synchronizer.Api`**：
-  - 按资源域划分端点组（`/api/environments`、`/api/datasources`、`/api/schema`、`/api/jobs`、`/api/runs`），统一输出 RFC 9457 `ProblemDetails` 错误结构，挂载 `/openapi/v1.json` 与 `/scalar/v1`。
+  - 实现原生 `BearerTokenAuthenticationHandler`（方案名 `"Bearer"`，按 SHA-256 哈希实时校验可吊销服务端会话与账号启用态，统一输出 RFC 9457 `401`/`403` `ProblemDetails`）与默认拒绝（Default-Deny）RBAC 策略（`FallbackPolicy` + `RequireOperator` + `RequireAdmin`）。
+  - 按资源域划分端点组（`/api/auth`、`/api/users`、`/api/environments`、`/api/datasources`、`/api/schema`、`/api/jobs`、`/api/runs`），统一输出 RFC 9457 `ProblemDetails` 错误结构，挂载声明 `Bearer` SecurityScheme 的 `/openapi/v1.json` 与 `/scalar/v1`。
 
 ---
 
@@ -145,12 +147,13 @@ flowchart LR
 
 ---
 
-## 5. SQLite (WAL) 元数据存储模型（6 张核心表）
+## 5. SQLite (WAL) 元数据存储模型（8 张核心表：6 业务表 + 2 认证会话表）
 
-元数据持久化采用内嵌 **SQLite**，连接初始化时自动开启 **`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`**，支持后台作业高频更新进度心跳与前端 API 并发读取互不阻塞。
+元数据持久化采用内嵌 **SQLite**，连接初始化时自动开启 **`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`**，并在 `SynchronizerDatabaseInitializer` 中针对既有旧版 6 表 SQLite 库执行幂等 `CREATE TABLE IF NOT EXISTS "UserAccounts" / "AuthSessions"` 及索引建表 SQL，实现免删库平滑升级。
 
 ```mermaid
 erDiagram
+    UserAccounts ||--o{ AuthSessions : "UserId (CASCADE)"
     EnvironmentProfiles ||--o{ DataSourceProfiles : "EnvironmentKey (optional)"
     EnvironmentProfiles ||--o{ SyncJobs : "EnvironmentKey"
     DataSourceProfiles ||--o{ SyncTableTasks : "SourceDataSourceId"
@@ -273,6 +276,32 @@ erDiagram
         string ErrorSummary "Nullable"
         string DiagnosticExcerpt "Nullable (e.g. Doris ErrorURL 8KB)"
     }
+
+    UserAccounts {
+        Guid Id PK
+        string Username
+        string NormalizedUsername UK "Lowercase invariant unique"
+        string DisplayName
+        string PasswordHash "PBKDF2-SHA256 v1$100000$salt$hash"
+        string Role "Admin|Operator|Viewer"
+        bool IsEnabled
+        bool MustChangePassword
+        int FailedLoginAttempts
+        DateTime LockoutEndUtc "Nullable"
+        DateTime CreatedAtUtc
+        DateTime UpdatedAtUtc
+        DateTime LastLoginAtUtc "Nullable"
+    }
+
+    AuthSessions {
+        Guid Id PK
+        Guid UserId FK
+        string TokenHash UK "SHA-256 hex digest (zero plaintext)"
+        DateTime CreatedAtUtc
+        DateTime ExpiresAtUtc
+        DateTime LastUsedAtUtc "Nullable"
+        DateTime RevokedAtUtc "Nullable"
+    }
 ```
 
 ---
@@ -283,6 +312,9 @@ erDiagram
 
 | 服务契约 / 组件 | DI 生命周期 | 注册方式与并发隔离说明 |
 | :--- | :--- | :--- |
+| `AuthOptions` | `Singleton` | 绑定配置节 `Auth`（`SessionHours` 1..720、防爆破阈值与可选种子管理员配置） |
+| `IPasswordHasher` (`Pbkdf2PasswordHasher`) | `Singleton` | 纯无状态 PBKDF2-SHA256（100,000 次迭代）+ `FixedTimeEquals` 密码哈希与校验器 |
+| `BearerTokenAuthenticationHandler` | `Scoped` (Per-Request) | ASP.NET Core 原生认证处理器，内部经 `IDbContextFactory` 创建独立短生命周期上下文校验会话哈希 |
 | `ICredentialProtector` | `Singleton` | 基于线程安全的 `IDataProtectionProvider`（持久化密钥至 `App_Data/keys`） |
 | `IEnvironmentInterpolator` | `Singleton` | 纯函数无状态 `${VAR}` 正则模板解析器 |
 | `IConnectionStringGuard` | `Singleton` | 无状态，每次调用创建全新的 `*ConnectionStringBuilder` 白名单实例 |

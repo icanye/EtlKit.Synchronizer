@@ -31,11 +31,11 @@ public sealed class BackendBugRegressionTests : IClassFixture<OpenApiIntegration
     private readonly OpenApiIntegrationTests.CustomWebApplicationFactory _factory;
     private readonly HttpClient _client;
 
-    /// <summary>初始化回归测试客户端。</summary>
+    /// <summary>初始化回归测试客户端（使用真实登录接口获取管理员 Bearer 令牌）。</summary>
     public BackendBugRegressionTests(OpenApiIntegrationTests.CustomWebApplicationFactory factory)
     {
         _factory = factory;
-        _client = factory.CreateClient();
+        _client = factory.CreateAuthenticatedAdminClient();
     }
 
     /// <summary>

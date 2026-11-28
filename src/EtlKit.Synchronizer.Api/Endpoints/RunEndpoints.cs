@@ -1,5 +1,6 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
@@ -33,6 +34,7 @@ public static class RunEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{runId:guid}/cancel", CancelRunAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("向排队或执行中的同步运行实例发送协作式取消信号")
             .Produces<CancelRunResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);

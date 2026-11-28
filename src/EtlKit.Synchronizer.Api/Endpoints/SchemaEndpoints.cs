@@ -1,5 +1,6 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Models;
@@ -30,6 +31,7 @@ public static class SchemaEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/apply", ApplySchemaAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("在目标库执行经校验的建表或增量 ALTER TABLE 计划")
             .Produces<SchemaPlanResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
