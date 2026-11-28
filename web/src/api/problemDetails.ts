@@ -40,10 +40,16 @@ export function defaultTitleForStatus(status?: number): string {
   switch (status) {
     case 400:
       return '请求参数校验失败';
+    case 401:
+      return '身份认证失败或会话已过期';
+    case 403:
+      return '当前账号无权执行该操作';
     case 404:
       return '请求的资源不存在';
     case 409:
       return '操作存在冲突或被安全策略阻断';
+    case 429:
+      return '登录尝试过于频繁，请稍后重试';
     case 502:
       return '上游数据库连接或执行异常';
     case 504:

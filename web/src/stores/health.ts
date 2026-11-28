@@ -74,13 +74,20 @@ export const useHealthStore = defineStore('health', () => {
     });
   }
 
-  /** 停止周期健康探测 */
+  /** 停止周期健康探测并清理活跃运行计数（登出或卸载壳层时调用） */
   function stopPolling() {
     polling = false;
     if (timerId !== null) {
       window.clearTimeout(timerId);
       timerId = null;
     }
+  }
+
+  /** 登出时停止轮询并重置健康状态缓存 */
+  function reset() {
+    stopPolling();
+    activeRuns.value = 0;
+    lastCheckedAt.value = null;
   }
 
   return {
@@ -92,5 +99,6 @@ export const useHealthStore = defineStore('health', () => {
     refresh,
     startPolling,
     stopPolling,
+    reset,
   };
 });

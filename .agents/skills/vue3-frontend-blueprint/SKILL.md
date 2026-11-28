@@ -41,39 +41,49 @@ web/
     ├── main.ts
     ├── App.vue
     ├── api/
+    │   ├── authToken.ts                     # Bearer Token 本地持久化存取器（etlkit.auth.token）
     │   ├── schema.d.ts                      # 由 npm run api:gen 自动生成（严禁手改）
     │   ├── types.ts                         # 从 schema.d.ts 派生的 DTO/枚举别名（零重复手写类型）
-    │   ├── problemDetails.ts                # RFC 9457 ProblemDetails 解析与分层脱敏错误文案
-    │   └── client.ts                        # openapi-fetch 实例 + GET/POST 动词硬断言 + 全局错误通知
+    │   ├── problemDetails.ts                # RFC 9457 ProblemDetails 解析与分层脱敏错误文案（含 401/403/429）
+    │   └── client.ts                        # openapi-fetch 实例 + GET/POST 动词断言 + Bearer 认证与 401 拦截
     ├── styles/
     │   ├── tokens.css                       # 浅色/暗黑 Design System CSS 令牌与 tabular-nums 等宽规范
     │   └── layout.css                       # 200px 侧边栏、48px 顶栏、全宽防裁切表格与抽屉公共样式
     ├── theme/
     │   └── naiveTheme.ts                    # Naive UI 浅色/暗黑 GlobalThemeOverrides 映射
     ├── constants/
+    │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、安全参数白名单与黑名单
     │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、Oracle/高精度策略与过滤 SQL 预检
+    ├── utils/
+    │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
     ├── composables/
     │   ├── useAdaptivePolling.ts            # 2s 串行轮询 + 页面后台降频 + 终态自动停止
     │   ├── useClipboard.ts                  # 一键复制与反馈封装
     │   └── useFormatters.ts                 # UTC/本地时间、千分位数值、耗时与相对心跳格式化
     ├── router/
-    │   └── index.ts                         # 6 视图路由配置（/ 重定向至 /jobs）
+    │   └── index.ts                         # 路由表与认证/RBAC 全局守卫（/login、/users、requiresAdmin/Write）
     ├── stores/
+    │   ├── auth.ts                          # Bearer 会话、bootstrap-status、三角色派生与跨 Store 清理
     │   ├── health.ts                        # /health 15s 轮询与 activeRuns 计数
     │   ├── environments.ts                  # Dev/Test/Prod 环境列表与全局当前 environmentKey
     │   ├── datasources.ts                   # 数据源缓存与按引擎统计
     │   └── ui.ts                            # 浅色/暗黑主题与表格密度持久化
     ├── layout/
-    │   └── AppShell.vue                     # 200px 4 项纯文字空底侧边栏 + 48px 无头像 4 控件顶栏
+    │   ├── AppRoot.vue                      # standalone 独立路由与认证后壳层分发器（绑定 401 回调）
+    │   └── AppShell.vue                     # 200px 侧边栏（Admin 含用户管理）+ 48px 顶栏（含紧凑用户菜单）
     ├── views/
+    │   ├── LoginView.vue                    # /login 首次部署初始化管理员与账号登录页
     │   ├── EnvironmentsView.vue             # /environments 环境与 ${VAR} 字典管理
     │   ├── DataSourcesView.vue              # /datasources 五库数据源列表与跨环境测通
     │   ├── JobsListView.vue                 # /jobs 同步作业列表（默认首页）
     │   ├── JobEditorView.vue                # /jobs/new & /jobs/:id/edit 多阶段 (ExecutionStage) 编排
     │   ├── RunsMonitorView.vue              # /runs 运行历史分页与状态筛选
-    │   └── RunDetailView.vue                # /runs/:runId 单次运行实时表级进度与取消
+    │   ├── RunDetailView.vue                # /runs/:runId 单次运行实时表级进度与取消
+    │   └── UsersView.vue                    # /users 系统用户与三角色权限管理（仅 Admin）
     └── components/
+        ├── auth/
+        │   └── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
         ├── common/
         │   ├── CodeViewer.vue               # 等宽 SQL DDL / 诊断日志查看器（换行/复制/导出 .log）
         │   ├── EngineBadge.vue              # 5 库统一引擎徽章
@@ -108,9 +118,18 @@ web/
 
 ## 3. 核心交互实现准则
 
-### Step 1: 契约同步与类型生成 (`npm run api:gen`)
-1. 每次后端 OpenAPI 契约更新后，优先运行 `npm run api:gen` 从 `http://localhost:54921/openapi/v1.json` 重新生成 `src/api/schema.d.ts`，并在 `src/api/types.ts` 中维护零重复的派生别名。
-2. 统一在 `src/api/client.ts` 中通过 `methodGuardMiddleware` 断言仅放行 `GET`/`POST`（禁止裸 `fetch`/`axios`），并借助 `src/api/problemDetails.ts` 解析后端返回的 RFC 9457 `ProblemDetails`（展示 `title` 与已脱敏 `detail`）；同时兼容后端 `JsonIgnoreCondition.WhenWritingNull` 省略 `null` 字段的行为。
+### Step 1: 契约同步、Bearer 认证拦截与三角色 RBAC (`client.ts` & `stores/auth.ts` & `LoginView` & `UsersView`)
+1. 每次后端 OpenAPI 契约更新后，优先运行 `npm run api:gen` 从 `http://localhost:54921/openapi/v1.json` 重新生成 `src/api/schema.d.ts`，并在 `src/api/types.ts` 中维护零重复的派生别名（请求体与初始化响应优先从 `paths[...]` 派生以免疫后端 DTO 重命名）。
+2. 统一在 `src/api/client.ts` 中通过 `methodGuardMiddleware` 断言仅放行 `GET`/`POST`，并叠加 `authMiddleware`：自动附加 `Authorization: Bearer <token>`（`localStorage` key `etlkit.auth.token`），并在非认证接口收到 `401` 时去重清空会话与业务缓存、停止健康轮询并重定向至 `/login?redirect=...`。
+3. **启动去重检查与独立登录壳层 (`useAuthStore` & `AppRoot.vue` & `LoginView.vue`)**：
+   - `ensureSessionChecked()` 通过单飞 Promise 去重先调 `GET /api/auth/bootstrap-status`，已初始化且有本地 Token 时再调 `GET /api/auth/me`；
+   - `AppRoot.vue` 在 `route.meta.standalone === true` 时直接渲染 `<RouterView />`，未认证时绝不挂载 `AppShell`，彻底杜绝未授权业务 API 请求；
+   - `LoginView.vue` 自动识别 `isInitialized === false`（首次部署初始化管理员并登录）与 `isInitialized === true`（账号密码登录，区分展示 `401` 与 `429` 提示）；
+   - 登出或会话失效时必须同步调用 `useEnvironmentStore().reset()`、`useDataSourceStore().reset()` 与 `useHealthStore().reset()`，严防切换账号残留上一会话数据。
+4. **强制改密、用户管理与只读角色防呆 (`AppShell` & `ChangePasswordModal` & `UsersView`)**：
+   - `AppShell` 顶栏右侧提供紧凑用户菜单（用户名 + `管理员`/`运维`/`只读` 角色标签 + `修改密码`/`退出登录`）；当 `authStore.mustChangePassword === true` 时弹出不可关闭的 `ChangePasswordModal.vue`；
+   - `/users`（`meta.requiresAdmin: true`）仅对 `Admin` 可见与可访问，提供用户列表、新建、编辑角色/启用状态、重置密码与删除确认，前端禁用当前登录自身账号的删除、禁用与角色变更；
+   - `Viewer`（`!authStore.canWrite`）在所有业务视图（`EnvironmentsView`、`DataSourcesView`、`JobsListView`、`JobEditorView`、`StageTaskCard`、`TaskConfigDrawer`、`SchemaPlanModal`、`RunsMonitorView`、`RunDetailView`）隐藏或禁用全部写操作按钮并给出只读提示，同时保留只读查看、DDL 预览与诊断日志查阅能力。
 
 ### Step 2: 环境与数据源配置体验 (`EnvironmentsView` & `DataSourcesView`)
 1. **`${VAR}` 变量联动提示**：在数据源的 `host`、`databaseName`、`defaultSchema`、`username` 及 `KeyValueTable` 安全扩展参数/映射值中统一复用 `VarInsertInput.vue`，提供当前 `EnvironmentProfile.variables` 快捷插入，严禁提供原始连接字符串输入框。

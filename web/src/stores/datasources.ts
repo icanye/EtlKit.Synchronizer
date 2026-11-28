@@ -59,6 +59,13 @@ export const useDataSourceStore = defineStore('datasources', () => {
     return items.value.find((ds) => ds.id === id);
   }
 
+  /** 登出或会话失效时清空数据源缓存，防止跨账号残留前序会话数据 */
+  function reset() {
+    items.value = [];
+    loading.value = false;
+    loaded.value = false;
+  }
+
   return {
     items,
     loading,
@@ -67,5 +74,6 @@ export const useDataSourceStore = defineStore('datasources', () => {
     refresh,
     ensureLoaded,
     byId,
+    reset,
   };
 });

@@ -8,7 +8,7 @@ import {
   dateZhCN,
   zhCN,
 } from 'naive-ui';
-import AppShell from '@/layout/AppShell.vue';
+import AppRoot from '@/layout/AppRoot.vue';
 import { useUiStore } from '@/stores/ui';
 import { darkThemeOverrides, lightThemeOverrides } from '@/theme/naiveTheme';
 
@@ -29,7 +29,7 @@ const themeOverrides = computed(() =>
   >
     <NMessageProvider>
       <NDialogProvider>
-        <AppShell />
+        <AppRoot />
       </NDialogProvider>
     </NMessageProvider>
   </NConfigProvider>

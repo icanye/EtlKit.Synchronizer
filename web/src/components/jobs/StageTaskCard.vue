@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { NButton, NSpace, NSwitch, NTag, NTooltip } from 'naive-ui';
-import { ArrowDown, ArrowRight, ArrowUp, Copy, FileCode2, Settings2, Trash2 } from 'lucide-vue-next';
+import { ArrowDown, ArrowRight, ArrowUp, Copy, Eye, FileCode2, Settings2, Trash2 } from 'lucide-vue-next';
 import type { DataSourceResponse, UpsertSyncTableTaskRequest } from '@/api/types';
 import { DEFAULT_BATCH_SIZE } from '@/constants/syncPolicies';
 import EngineBadge from '@/components/common/EngineBadge.vue';
@@ -21,6 +21,8 @@ const props = defineProps<{
   sourceDs?: DataSourceResponse;
   /** 目标数据源摘要（用于渲染引擎徽章） */
   targetDs?: DataSourceResponse;
+  /** 只读角色模式（禁用启停并隐藏阶段调整/复制/删除） */
+  readonly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -105,9 +107,10 @@ const canPreviewDdl = computed(
         <NSwitch
           size="small"
           :value="task.isEnabled !== false"
+          :disabled="readonly"
           @update:value="(v) => emit('toggle-enabled', v)"
         />
-        <NTooltip trigger="hover">
+        <NTooltip v-if="!readonly" trigger="hover">
           <template #trigger>
             <NButton
               size="tiny"
@@ -120,7 +123,7 @@ const canPreviewDdl = computed(
           </template>
           移至 Stage {{ Math.max(1, stageNumber - 1) }}
         </NTooltip>
-        <NTooltip trigger="hover">
+        <NTooltip v-if="!readonly" trigger="hover">
           <template #trigger>
             <NButton size="tiny" quaternary @click="emit('move-stage', 1)">
               <template #icon><ArrowDown :size="13" /></template>
@@ -133,10 +136,13 @@ const canPreviewDdl = computed(
           DDL 预览
         </NButton>
         <NButton size="tiny" secondary type="primary" @click="emit('edit')">
-          <template #icon><Settings2 :size="13" /></template>
-          配置
+          <template #icon>
+            <Eye v-if="readonly" :size="13" />
+            <Settings2 v-else :size="13" />
+          </template>
+          {{ readonly ? '查看' : '配置' }}
         </NButton>
-        <NTooltip trigger="hover">
+        <NTooltip v-if="!readonly" trigger="hover">
           <template #trigger>
             <NButton size="tiny" quaternary @click="emit('clone')">
               <template #icon><Copy :size="13" /></template>
@@ -144,7 +150,7 @@ const canPreviewDdl = computed(
           </template>
           复制任务
         </NTooltip>
-        <NButton size="tiny" quaternary type="error" @click="emit('delete')">
+        <NButton v-if="!readonly" size="tiny" quaternary type="error" @click="emit('delete')">
           <template #icon><Trash2 :size="13" /></template>
         </NButton>
       </NSpace>

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue';
 import {
-  NButton, NDataTable, NEmpty, NInput, NPopover, useDialog, useMessage, type DataTableColumns,
+  NAlert, NButton, NDataTable, NEmpty, NInput, NPopover, useDialog, useMessage, type DataTableColumns,
 } from 'naive-ui';
 import { Pencil, PlugZap, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { ConnectionTestResult, DataSourceResponse, DbEngine } from '@/api/types';
 import { DB_ENGINES, ENGINE_META } from '@/constants/engines';
+import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import { useEnvironmentStore } from '@/stores/environments';
 import EngineBadge from '@/components/common/EngineBadge.vue';
@@ -20,8 +21,10 @@ import ConnectionTestResultBar from '@/components/datasources/ConnectionTestResu
  */
 const message = useMessage();
 const dialog = useDialog();
+const authStore = useAuthStore();
 const dsStore = useDataSourceStore();
 const envStore = useEnvironmentStore();
+const canWrite = computed(() => authStore.canWrite);
 
 const selectedEngine = ref<'ALL' | DbEngine>('ALL');
 const keyword = ref('');
@@ -190,17 +193,21 @@ const columns = computed<DataTableColumns<DataSourceResponse>>(() => [
   },
   { title: '环境', key: 'environmentKey', width: 96, render: (row) => h(EnvTag, { envKey: row.environmentKey }) },
   { title: '密码', key: 'hasPassword', width: 74, render: (row) => h('span', { class: 'mono muted-text' }, row.hasPassword ? '******' : '无') },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 186,
-    fixed: 'right',
-    render: (row) => h('div', { class: 'ds-actions' }, [
-      renderTestAction(row),
-      h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row.id) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' }),
-      h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
-    ]),
-  },
+  ...(canWrite.value
+    ? [
+        {
+          title: '操作',
+          key: 'actions',
+          width: 186,
+          fixed: 'right' as const,
+          render: (row: DataSourceResponse) => h('div', { class: 'ds-actions' }, [
+            renderTestAction(row),
+            h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row.id) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' }),
+            h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
+          ]),
+        },
+      ]
+    : []),
 ]);
 
 async function handleRefresh() {
@@ -222,6 +229,10 @@ onMounted(async () => {
 
 <template>
   <div class="page-container">
+    <NAlert v-if="!canWrite" type="info" :bordered="false">
+      当前为只读角色（Viewer），仅支持查看已配置的数据源摘要，无法新建、编辑、删除或执行连通性测试。
+    </NAlert>
+
     <div class="page-toolbar">
       <div class="ds-filter-tabs" role="tablist">
         <button type="button" class="ds-filter-tab" :class="{ 'is-active': selectedEngine === 'ALL' }" @click="selectedEngine = 'ALL'">
@@ -242,7 +253,7 @@ onMounted(async () => {
         <NButton size="small" secondary :loading="dsStore.loading" @click="handleRefresh">
           <template #icon><RefreshCw :size="14" /></template>
         </NButton>
-        <NButton size="small" type="primary" @click="openCreate">
+        <NButton v-if="canWrite" size="small" type="primary" @click="openCreate">
           <template #icon><Plus :size="14" /></template>
           新建数据源
         </NButton>
@@ -259,7 +270,7 @@ onMounted(async () => {
       >
         <template #empty>
           <NEmpty description="暂无匹配的数据源配置" size="small" style="padding: 28px 0">
-            <template #extra><NButton size="small" type="primary" @click="openCreate">新建数据源</NButton></template>
+            <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="openCreate">新建数据源</NButton></template>
           </NEmpty>
         </template>
       </NDataTable>
