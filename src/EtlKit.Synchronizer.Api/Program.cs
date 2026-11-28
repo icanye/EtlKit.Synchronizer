@@ -3,14 +3,19 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using EtlKit.Synchronizer.Api.Endpoints;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
+using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Engine.DependencyInjection;
 using EtlKit.Synchronizer.Infrastructure.DependencyInjection;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.OpenApi.Models;
 using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -44,21 +49,54 @@ builder.Services.AddCors(options =>
     });
 });
 
+// 默认拒绝（Default-Deny）原生认证与 RBAC 授权配置：全站端点除显式 AllowAnonymous 外一律要求有效 Bearer 会话。
+builder.Services
+    .AddAuthentication(AuthPolicies.SchemeName)
+    .AddScheme<AuthenticationSchemeOptions, BearerTokenAuthenticationHandler>(AuthPolicies.SchemeName, _ => { });
+
+builder.Services.AddAuthorization(options =>
+{
+    options.FallbackPolicy = new AuthorizationPolicyBuilder(AuthPolicies.SchemeName)
+        .RequireAuthenticatedUser()
+        .Build();
+
+    options.AddPolicy(AuthPolicies.RequireAdmin, policy =>
+        policy.AddAuthenticationSchemes(AuthPolicies.SchemeName)
+            .RequireRole(nameof(UserRole.Admin)));
+
+    options.AddPolicy(AuthPolicies.RequireOperator, policy =>
+        policy.AddAuthenticationSchemes(AuthPolicies.SchemeName)
+            .RequireRole(nameof(UserRole.Admin), nameof(UserRole.Operator)));
+});
+
 builder.Services.AddSynchronizerEngine();
 builder.Services.AddSynchronizerInfrastructure(builder.Configuration);
 builder.Services.AddOpenApi("v1", options =>
 {
-    // 为默认 OpenAPI v1 文档补充可读的中文标题与简介，方便在 Scalar 预览页直接识别服务能力。
+    // 为默认 OpenAPI v1 文档补充可读的中文标题、简介以及 Bearer HTTP 认证方案，方便在 Scalar 中一键填 Token 调试。
     options.AddDocumentTransformer((document, _, _) =>
     {
         document.Info.Title = "EtlKit.Synchronizer OpenAPI v1";
         document.Info.Version = "v1";
-        document.Info.Description = "基于 EtlKit 2.1.0 与纯原生 Microsoft DI 的 5×5 异构数据库同步后端接口（SQL Server / MySQL / Apache Doris / Oracle / PostgreSQL）。";
+        document.Info.Description = "基于 EtlKit 2.1.0 与纯原生 Microsoft DI 的 5×5 异构数据库同步后端接口（SQL Server / MySQL / Apache Doris / Oracle / PostgreSQL），全站默认启用原生不透明 Bearer Token 认证与三角色 RBAC 授权。";
+
+        document.Components ??= new OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, OpenApiSecurityScheme>();
+        document.Components.SecuritySchemes[AuthPolicies.SchemeName] = new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.Http,
+            Scheme = "bearer",
+            BearerFormat = "Opaque",
+            In = ParameterLocation.Header,
+            Name = "Authorization",
+            Description = "请先调用 POST /api/auth/login（或首次部署调用 POST /api/auth/setup）获取 accessToken，并填入此处。"
+        };
+
         return Task.CompletedTask;
     });
 
     // 统一调整每个端点的 OpenAPI 标题格式为“接口路径 · 中文注释”，同时保留完整中文说明在 Description 中，
-    // 这样在 Scalar 左侧导航栏与搜索框中始终优先展示接口路径名，其次再展示中文功能注释。
+    // 并为所有未声明 AllowAnonymous 的端点附加 Bearer SecurityRequirement。
     options.AddOperationTransformer((operation, context, _) =>
     {
         string trimmedPath = (context.Description.RelativePath ?? string.Empty).Trim('/');
@@ -84,6 +122,26 @@ builder.Services.AddOpenApi("v1", options =>
         else
         {
             operation.Summary = routePath;
+        }
+
+        bool allowAnonymous = context.Description.ActionDescriptor.EndpointMetadata
+            .OfType<IAllowAnonymous>()
+            .Any();
+
+        if (!allowAnonymous)
+        {
+            operation.Security ??= [];
+            operation.Security.Add(new OpenApiSecurityRequirement
+            {
+                [new OpenApiSecurityScheme
+                {
+                    Reference = new OpenApiReference
+                    {
+                        Type = ReferenceType.SecurityScheme,
+                        Id = AuthPolicies.SchemeName
+                    }
+                }] = []
+            });
         }
 
         return Task.CompletedTask;
@@ -142,11 +200,13 @@ app.UseExceptionHandler(exceptionApp =>
 app.UseStatusCodePages();
 
 app.UseCors("FrontendCors");
+app.UseAuthentication();
+app.UseAuthorization();
 
-// 启动时初始化嵌入式 SQLite 元数据库（开启 WAL、清理上次异常停机悬挂任务、注入默认 Dev/Test/Prod 环境）。
+// 启动时初始化嵌入式 SQLite 元数据库（开启 WAL、平滑补建认证表、清理悬挂任务、注入默认环境与可选配置管理员）。
 await app.Services.GetRequiredService<SynchronizerDatabaseInitializer>().InitializeAsync();
 
-app.MapOpenApi("/openapi/{documentName}.json");
+app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
 // 默认开启 Scalar 交互式 API 预览界面，显式注册 v1 为默认文档、默认展开所有分组并适度加宽侧边栏，
 // 让“接口路径 · 中文注释”的层级在导航栏中清晰醒目。
 app.MapScalarApiReference(options =>
@@ -157,12 +217,12 @@ app.MapScalarApiReference(options =>
         .AddDocument("v1", "EtlKit.Synchronizer OpenAPI v1", "/openapi/v1.json", isDefault: true)
         .ExpandAllTags()
         .WithCustomCss(":root { --scalar-sidebar-width: 360px; }")
-        .WithLocalization( new ScalarLocalizationOptions() { Locale="zh-CN"} ); ;
-});
+        .WithLocalization(new ScalarLocalizationOptions { Locale = "zh-CN" });
+}).AllowAnonymous();
 
 // 根路径与 /swagger 兼容路径默认重定向至 Scalar API 预览页，避免直接打开服务根地址时出现 404。
-app.MapGet("/", () => Results.Redirect("/scalar/v1")).ExcludeFromDescription();
-app.MapGet("/swagger", () => Results.Redirect("/scalar/v1")).ExcludeFromDescription();
+app.MapGet("/", () => Results.Redirect("/scalar/v1")).AllowAnonymous().ExcludeFromDescription();
+app.MapGet("/swagger", () => Results.Redirect("/scalar/v1")).AllowAnonymous().ExcludeFromDescription();
 
 app.MapGet("/health", (ISyncJobOrchestrator orchestrator) => Results.Ok(new
 {
@@ -170,9 +230,12 @@ app.MapGet("/health", (ISyncJobOrchestrator orchestrator) => Results.Ok(new
     timestampUtc = DateTime.UtcNow,
     activeRuns = orchestrator.GetActiveRunIds().Count
 }))
+.AllowAnonymous()
 .WithTags("Health")
 .WithSummary("检查同步服务健康状态与当前活跃运行数");
 
+app.MapAuthEndpoints();
+app.MapUserEndpoints();
 app.MapEnvironmentEndpoints();
 app.MapDataSourceEndpoints();
 app.MapSchemaEndpoints();

@@ -1,5 +1,6 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
@@ -35,12 +36,14 @@ public static class JobEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateJobAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("创建多表同步作业并实时热加载 Cron 调度计划")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/update", UpdateJobAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("更新同步作业及子表任务配置（默认保留既有增量水位线）并刷新调度器")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -48,17 +51,20 @@ public static class JobEndpoints
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/enabled", SetJobEnabledAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("快捷开启或暂停同步作业定时调度")
             .Produces<SyncJobSummaryResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/delete", DeleteJobAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("删除无活跃运行实例的同步作业")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/trigger", TriggerJobAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("立即手动触发一次同步作业入队执行（支持可选运行环境覆盖）")
             .Produces<SyncRunSummaryResponse>(StatusCodes.Status202Accepted)
             .ProducesProblem(StatusCodes.Status400BadRequest)

@@ -57,6 +57,12 @@ public static class InfrastructureServiceCollectionExtensions
                 .AddInterceptors(sp.GetRequiredService<SqlitePragmaConnectionInterceptor>());
         });
 
+        var authOptions = new AuthOptions();
+        configuration.GetSection(AuthOptions.SectionName).Bind(authOptions);
+        services.AddSingleton(authOptions);
+        services.AddSingleton<Pbkdf2PasswordHasher>();
+        services.AddSingleton<IPasswordHasher>(sp => sp.GetRequiredService<Pbkdf2PasswordHasher>());
+
         services.AddSingleton<ICredentialProtector, DataProtectionCredentialProtector>();
         services.AddSingleton<IEnvironmentInterpolator, EnvironmentInterpolator>();
         services.AddSingleton<IConnectionStringGuard, ConnectionStringGuard>();

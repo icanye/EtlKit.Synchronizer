@@ -1,5 +1,6 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
@@ -32,17 +33,20 @@ public static class EnvironmentEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateEnvironmentAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("创建新的运行环境配置")
             .Produces<EnvironmentResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{key}/update", UpsertEnvironmentAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("按 Key 创建或更新运行环境变量与默认并发/批次参数")
             .Produces<EnvironmentResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest);
 
         group.MapPost("/{key}/delete", DeleteEnvironmentAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("删除未被数据源或同步作业引用的环境配置")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)

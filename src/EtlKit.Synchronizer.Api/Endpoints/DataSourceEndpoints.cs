@@ -1,5 +1,6 @@
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Mapping;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
@@ -34,12 +35,14 @@ public static class DataSourceEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateDataSourceAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("创建数据源（加密保存密码并预检连接参数白名单）")
             .Produces<DataSourceResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/update", UpdateDataSourceAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("更新数据源配置（密码留空时保留原有加密凭据不变）")
             .Produces<DataSourceResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -47,24 +50,28 @@ public static class DataSourceEndpoints
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{id:guid}/delete", DeleteDataSourceAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("删除未被同步作业引用的数据源")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/test", TestAdHocDataSourceAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("保存前临时测试数据源连接可用性与服务端能力")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/databases", DiscoverDatabasesAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("根据主机与账号凭据检索服务端可见数据库名列表（供新增/编辑数据源下拉选择）")
             .Produces<DiscoverDatabasesResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/test", TestSavedDataSourceAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
             .WithSummary("测试已保存数据源在指定运行环境下的连通性")
             .Produces<ConnectionTestResult>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
