@@ -1,6 +1,7 @@
 import type { SelectOption } from 'naive-ui';
 import type {
   DataSourceResponse,
+  DataSourceShareScope,
   DbEngine,
   DiscoverDatabasesRequest,
   DorisDriverOptions,
@@ -13,6 +14,8 @@ import { DB_ENGINES, ENGINE_META, validateEndpointFieldValue } from '@/constants
 export interface BaseEngineFormModel {
   name: string;
   environmentKey: string | null;
+  /** 共享范围（仅管理员可配置：创建者私有 / 公共只读 / 公共可读写） */
+  shareScope: DataSourceShareScope;
   host: string;
   port: number;
   databaseName: string;
@@ -100,6 +103,7 @@ function createBaseFields(defaultEnvKey: string | null): BaseEngineFormModel {
   return {
     name: '',
     environmentKey: defaultEnvKey,
+    shareScope: 'Private',
     host: '',
     port: 0,
     databaseName: '',
@@ -157,6 +161,7 @@ export function hydrateEngineFormModel(detail: DataSourceResponse): EngineFormMo
   const base: BaseEngineFormModel = {
     name: detail.name ?? '',
     environmentKey: detail.environmentKey ?? null,
+    shareScope: detail.shareScope ?? 'Private',
     host: detail.host ?? '',
     port: detail.port ?? 0,
     databaseName: detail.databaseName ?? '',
@@ -225,8 +230,7 @@ export function validateEngineFormModel(model: EngineFormModel, driverHasErrors:
   return null;
 }
 
-/** 将独立引擎视图模型序列化为后端 UpsertDataSourceRequest（深拷贝防止外部共享引用） */
-export function buildUpsertDataSourcePayload(model: EngineFormModel): UpsertDataSourceRequest {
+function buildConnectionCorePayload(model: EngineFormModel) {
   return {
     name: model.name.trim(),
     engine: model.engine,
@@ -253,6 +257,17 @@ export function buildUpsertDataSourcePayload(model: EngineFormModel): UpsertData
   };
 }
 
+/** 将独立引擎视图模型序列化为后端 UpsertDataSourceRequest（仅 Admin 提交 shareScope，深拷贝防止外部共享引用） */
+export function buildUpsertDataSourcePayload(
+  model: EngineFormModel,
+  includeShareScope = false,
+): UpsertDataSourceRequest {
+  const core = buildConnectionCorePayload(model);
+  return includeShareScope
+    ? { ...core, shareScope: model.shareScope }
+    : { ...core, shareScope: null };
+}
+
 /**
  * 构造保存前临时测通请求载荷（BUG-FE-01）：
  * 编辑态且密码框留空时自动附带 existingDataSourceId，通知后端复用库中加密凭据并执行安全门控；
@@ -263,7 +278,7 @@ export function buildTestAdHocDataSourcePayload(
   existingDataSourceId?: string | null,
 ): TestAdHocDataSourceRequest {
   return {
-    ...buildUpsertDataSourcePayload(model),
+    ...buildConnectionCorePayload(model),
     existingDataSourceId: model.password.length === 0 && existingDataSourceId ? existingDataSourceId : null,
   };
 }
@@ -274,7 +289,7 @@ export function buildDiscoverDatabasesPayload(
   existingDataSourceId?: string | null,
 ): DiscoverDatabasesRequest {
   return {
-    ...buildUpsertDataSourcePayload(model),
+    ...buildConnectionCorePayload(model),
     existingDataSourceId: model.password.length === 0 && existingDataSourceId ? existingDataSourceId : null,
   };
 }

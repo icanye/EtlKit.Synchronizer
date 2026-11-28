@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue';
 import {
-  NAlert, NButton, NDataTable, NEmpty, NInput, NPopover, useDialog, useMessage, type DataTableColumns,
+  NButton, NDataTable, NEmpty, NInput, NPopover, NTag, useDialog, useMessage, type DataTableColumns,
 } from 'naive-ui';
 import { Pencil, PlugZap, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { ConnectionTestResult, DataSourceResponse, DbEngine } from '@/api/types';
+import {
+  DATA_SOURCE_SHARE_SCOPE_META,
+  canEditResource,
+  formatOwnerDisplay,
+} from '@/constants/auth';
 import { DB_ENGINES, ENGINE_META } from '@/constants/engines';
 import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
@@ -26,6 +31,7 @@ const dsStore = useDataSourceStore();
 const envStore = useEnvironmentStore();
 const canWrite = computed(() => authStore.canWrite);
 
+const selectedScope = ref<'ALL' | 'MINE' | 'SHARED'>('ALL');
 const selectedEngine = ref<'ALL' | DbEngine>('ALL');
 const keyword = ref('');
 const drawerVisible = ref(false);
@@ -37,12 +43,46 @@ const openPopoverId = ref<string | null>(null);
 const lastTestTitle = ref('');
 const lastTestResult = ref<ConnectionTestResult | null>(null);
 
+const isPublicDataSource = (item: DataSourceResponse) =>
+  item.shareScope === 'SharedReadOnly' || item.shareScope === 'SharedReadWrite';
+
+const isOwnedByMe = (item: DataSourceResponse) =>
+  Boolean(authStore.user?.id && item.ownerUserId && item.ownerUserId === authStore.user.id);
+
+const scopeFilteredRows = computed(() => {
+  if (selectedScope.value === 'MINE') return dsStore.items.filter(isOwnedByMe);
+  if (selectedScope.value === 'SHARED') return dsStore.items.filter(isPublicDataSource);
+  return dsStore.items;
+});
+
+const scopedEngineCounts = computed<Record<DbEngine, number>>(() => {
+  const counts: Record<DbEngine, number> = {
+    SqlServer: 0,
+    MySql: 0,
+    Doris: 0,
+    Oracle: 0,
+    Postgres: 0,
+  };
+  for (const ds of scopeFilteredRows.value) {
+    if (ds.engine && ds.engine in counts) counts[ds.engine] += 1;
+  }
+  return counts;
+});
+
 const filteredRows = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
-  return dsStore.items.filter((item) => {
+  return scopeFilteredRows.value.filter((item) => {
     if (selectedEngine.value !== 'ALL' && item.engine !== selectedEngine.value) return false;
     if (!kw) return true;
-    return [item.name, item.host, item.databaseName, item.defaultSchema, item.environmentKey]
+    return [
+      item.name,
+      item.host,
+      item.databaseName,
+      item.defaultSchema,
+      item.environmentKey,
+      item.ownerDisplayName,
+      item.ownerUsername,
+    ]
       .filter(Boolean)
       .some((field) => field!.toLowerCase().includes(kw));
   });
@@ -169,45 +209,70 @@ const columns = computed<DataTableColumns<DataSourceResponse>>(() => [
   {
     title: '名称',
     key: 'name',
-    width: 168,
-    ellipsis: { tooltip: true },
-    render: (row) => h('span', { class: 'ds-name' }, row.name ?? '未命名'),
+    minWidth: 210,
+    render: (row) => {
+      const scope = row.shareScope;
+      const scopeMeta =
+        scope === 'SharedReadOnly' || scope === 'SharedReadWrite'
+          ? DATA_SOURCE_SHARE_SCOPE_META[scope]
+          : null;
+      return h('div', { class: 'ds-name-cell' }, [
+        h('span', { class: 'ds-name', title: row.name ?? '未命名' }, row.name ?? '未命名'),
+        scopeMeta
+          ? h(NTag, { size: 'tiny', type: scopeMeta.tagType, bordered: false }, () => scopeMeta.badgeText)
+          : null,
+      ]);
+    },
   },
   { title: '引擎', key: 'engine', width: 118, render: (row) => h(EngineBadge, { engine: row.engine }) },
   {
     title: '连接地址',
     key: 'host',
-    minWidth: 190,
+    minWidth: 180,
     ellipsis: { tooltip: true },
     render: renderEndpointAddress,
   },
   {
     title: '数据库 / Schema',
     key: 'databaseName',
-    minWidth: 150,
+    minWidth: 145,
     ellipsis: { tooltip: true },
     render: (row) => h('div', { class: 'mono ds-ellipsis' }, [
       h('span', row.databaseName ?? '—'),
       row.defaultSchema ? h('span', { class: 'muted-text' }, ` / ${row.defaultSchema}`) : null,
     ]),
   },
-  { title: '环境', key: 'environmentKey', width: 96, render: (row) => h(EnvTag, { envKey: row.environmentKey }) },
-  { title: '密码', key: 'hasPassword', width: 74, render: (row) => h('span', { class: 'mono muted-text' }, row.hasPassword ? '******' : '无') },
-  ...(canWrite.value
-    ? [
-        {
-          title: '操作',
-          key: 'actions',
-          width: 186,
-          fixed: 'right' as const,
-          render: (row: DataSourceResponse) => h('div', { class: 'ds-actions' }, [
-            renderTestAction(row),
-            h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row.id) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' }),
-            h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
-          ]),
-        },
-      ]
-    : []),
+  { title: '环境', key: 'environmentKey', width: 88, render: (row) => h(EnvTag, { envKey: row.environmentKey }) },
+  {
+    title: '归属人',
+    key: 'owner',
+    width: 112,
+    ellipsis: { tooltip: true },
+    render: (row) => {
+      const label = formatOwnerDisplay(row.ownerDisplayName, row.ownerUsername);
+      return h('span', { class: 'muted-text' }, isOwnedByMe(row) ? `${label} (我)` : label);
+    },
+  },
+  { title: '密码', key: 'hasPassword', width: 70, render: (row) => h('span', { class: 'mono muted-text' }, row.hasPassword ? '******' : '无') },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 186,
+    fixed: 'right' as const,
+    render: (row: DataSourceResponse) => {
+      // 严格消费后端下发的 effectiveAccess（Admin / Owner 可编辑与删除；公共数据源对非归属运维仅开放测通）。
+      const allowEdit = canEditResource(row.effectiveAccess);
+      return h('div', { class: 'ds-actions' }, [
+        renderTestAction(row),
+        allowEdit
+          ? h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row.id) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' })
+          : null,
+        allowEdit
+          ? h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' })
+          : null,
+      ]);
+    },
+  },
 ]);
 
 async function handleRefresh() {
@@ -229,25 +294,51 @@ onMounted(async () => {
 
 <template>
   <div class="page-container">
-    <NAlert v-if="!canWrite" type="info" :bordered="false">
-      当前为只读角色（Viewer），仅支持查看已配置的数据源摘要，无法新建、编辑、删除或执行连通性测试。
-    </NAlert>
-
     <div class="page-toolbar">
-      <div class="ds-filter-tabs" role="tablist">
-        <button type="button" class="ds-filter-tab" :class="{ 'is-active': selectedEngine === 'ALL' }" @click="selectedEngine = 'ALL'">
-          全部 <span class="mono tabular-nums">{{ dsStore.items.length }}</span>
-        </button>
-        <button
-          v-for="eng in DB_ENGINES" :key="eng" type="button" class="ds-filter-tab"
-          :class="{ 'is-active': selectedEngine === eng }" @click="selectedEngine = eng"
-        >
-          {{ ENGINE_META[eng].shortName }} <span class="mono tabular-nums">{{ dsStore.countByEngine[eng] }}</span>
-        </button>
+      <div class="ds-toolbar-filters">
+        <!-- 轻量作用域胶囊：全部 | 我的 | 公共 -->
+        <div class="ds-scope-pills" role="group" aria-label="按数据源作用域筛选">
+          <button
+            type="button"
+            class="ds-scope-pill"
+            :class="{ 'is-active': selectedScope === 'ALL' }"
+            @click="selectedScope = 'ALL'"
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            class="ds-scope-pill"
+            :class="{ 'is-active': selectedScope === 'MINE' }"
+            @click="selectedScope = 'MINE'"
+          >
+            我的
+          </button>
+          <button
+            type="button"
+            class="ds-scope-pill"
+            :class="{ 'is-active': selectedScope === 'SHARED' }"
+            @click="selectedScope = 'SHARED'"
+          >
+            公共
+          </button>
+        </div>
+
+        <div class="ds-filter-tabs" role="tablist">
+          <button type="button" class="ds-filter-tab" :class="{ 'is-active': selectedEngine === 'ALL' }" @click="selectedEngine = 'ALL'">
+            全部引擎 <span class="mono tabular-nums">{{ scopeFilteredRows.length }}</span>
+          </button>
+          <button
+            v-for="eng in DB_ENGINES" :key="eng" type="button" class="ds-filter-tab"
+            :class="{ 'is-active': selectedEngine === eng }" @click="selectedEngine = eng"
+          >
+            {{ ENGINE_META[eng].shortName }} <span class="mono tabular-nums">{{ scopedEngineCounts[eng] }}</span>
+          </button>
+        </div>
       </div>
 
       <div class="page-toolbar-group">
-        <NInput v-model:value="keyword" size="small" clearable placeholder="搜索名称 / 主机 / 数据库..." style="width: 220px">
+        <NInput v-model:value="keyword" size="small" clearable placeholder="搜索名称 / 主机 / 数据库 / 归属人..." style="width: 230px">
           <template #prefix><Search :size="14" /></template>
         </NInput>
         <NButton size="small" secondary :loading="dsStore.loading" @click="handleRefresh">
@@ -266,7 +357,7 @@ onMounted(async () => {
       <NDataTable
         :columns="columns" :data="filteredRows" :loading="dsStore.loading"
         :row-key="(row: DataSourceResponse) => row.id ?? row.name ?? ''"
-        :bordered="false" :scroll-x="980" size="small"
+        :bordered="false" :scroll-x="1100" size="small"
       >
         <template #empty>
           <NEmpty description="暂无匹配的数据源配置" size="small" style="padding: 28px 0">
@@ -288,6 +379,14 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.ds-toolbar-filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ds-scope-pills { display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-surface-muted); gap: 2px; }
+.ds-scope-pill {
+  padding: 3px 10px; border: none; border-radius: calc(var(--radius-sm) - 1px);
+  background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.ds-scope-pill:hover { color: var(--text-primary); }
+.ds-scope-pill.is-active { background: var(--bg-surface); color: var(--color-primary); font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06); }
 .ds-filter-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ds-filter-tab {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
@@ -297,7 +396,8 @@ onMounted(async () => {
 .ds-filter-tab:hover { background: var(--bg-hover); }
 .ds-filter-tab.is-active { background: var(--bg-active); border-color: var(--color-primary); color: var(--color-primary); font-weight: 600; }
 .ds-table-card { overflow: hidden; }
-.ds-name { font-weight: 600; color: var(--text-primary); }
+.ds-name-cell { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+.ds-name { font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-endpoint { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-actions { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }

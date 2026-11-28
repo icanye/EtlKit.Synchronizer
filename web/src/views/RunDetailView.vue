@@ -4,7 +4,7 @@ import { RouterLink, useRoute } from 'vue-router';
 import { NButton, NDataTable, NEmpty, NSpin, NTag, NTooltip, useDialog, useMessage, type DataTableColumns } from 'naive-ui';
 import { AlertCircle, Copy, FileText, RefreshCw, XCircle } from 'lucide-vue-next';
 import { ApiProblemError, apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
-import type { SyncRunDetailResponse, SyncRunStatus, SyncTableRunLog } from '@/api/types';
+import type { ResourceAccessLevel, SyncRunDetailResponse, SyncRunStatus, SyncTableRunLog } from '@/api/types';
 import EnvTag from '@/components/common/EnvTag.vue';
 import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
 import SyncModeBadge from '@/components/common/SyncModeBadge.vue';
@@ -12,6 +12,7 @@ import DiagnosticDrawer from '@/components/runs/DiagnosticDrawer.vue';
 import { useAdaptivePolling } from '@/composables/useAdaptivePolling';
 import { useClipboard } from '@/composables/useClipboard';
 import { useFormatters } from '@/composables/useFormatters';
+import { canOperateResource } from '@/constants/auth';
 import { RUN_STATUS_META, isActiveRunStatus, isTerminalRunStatus } from '@/constants/syncPolicies';
 import { useAuthStore } from '@/stores/auth';
 import { useHealthStore } from '@/stores/health';
@@ -29,7 +30,12 @@ const message = useMessage();
 const uiStore = useUiStore();
 const authStore = useAuthStore();
 const healthStore = useHealthStore();
-const canWrite = computed(() => authStore.canWrite);
+const parentJobAccess = ref<ResourceAccessLevel | null>(null);
+const canCancelRun = computed(() => {
+  if (authStore.isAdmin) return true;
+  if (!authStore.canWrite) return false;
+  return canOperateResource(parentJobAccess.value);
+});
 const { copyText } = useClipboard();
 const { formatDateTime, formatDuration, formatNumber, formatTimeOnly } = useFormatters();
 
@@ -77,6 +83,22 @@ const { start: startPolling, stop: stopPolling } = useAdaptivePolling(async () =
 /** 递增请求序号与卸载标记（BUG-FE-03）：丢弃离开页面或切换 runId 后的过期响应，严防复活轮询与脏写 */
 let requestSeq = 0;
 let disposed = false;
+let resolvedAccessJobId: string | null = null;
+
+async function ensureParentJobAccess(syncJobId?: string | null, seq?: number) {
+  if (authStore.isAdmin || !authStore.canWrite || !syncJobId || resolvedAccessJobId === syncJobId) {
+    return;
+  }
+  resolvedAccessJobId = syncJobId;
+  try {
+    const jobRes = await apiClient.GET('/api/jobs/{id}', { params: { path: { id: syncJobId } } });
+    if (disposed || (seq !== undefined && seq !== requestSeq)) return;
+    const job = unwrapApiResponse(jobRes);
+    parentJobAccess.value = job.effectiveAccess ?? 'ReadOnly';
+  } catch {
+    if (!disposed) parentJobAccess.value = 'ReadOnly';
+  }
+}
 
 async function fetchRunDetail(isInitial: boolean) {
   const targetRunId = runId.value;
@@ -91,6 +113,9 @@ async function fetchRunDetail(isInitial: boolean) {
     run.value = detail;
     nowTick.value = Date.now();
     loadError.value = null;
+    if (detail.syncJobId) {
+      void ensureParentJobAccess(detail.syncJobId, seq);
+    }
     // 严格终态停表：活跃态维持 2s 轮询，任一终态立即停表并同步刷新顶栏活跃计数。
     if (isActiveRunStatus(detail.status)) { startPolling(); } else { stopPolling(); if (wasActive) void healthStore.refresh(); }
   } catch (err) {
@@ -140,6 +165,8 @@ function confirmCancelRun() {
 
 watch(runId, (nextId) => {
   requestSeq += 1;
+  resolvedAccessJobId = null;
+  parentJobAccess.value = null;
   stopPolling();
   drawer.value.show = false;
   run.value = null;
@@ -222,7 +249,7 @@ const tableColumns = computed<DataTableColumns<SyncTableRunLog>>(() => [
             <div class="summary-controls">
               <template v-if="isActive">
                 <span class="polling-pill"><span class="polling-pill__dot" aria-hidden="true" /><span>2s 轮询</span></span>
-                <NButton v-if="canWrite" size="small" type="error" secondary :loading="cancelling" @click="confirmCancelRun">
+                <NButton v-if="canCancelRun" size="small" type="error" secondary :loading="cancelling" @click="confirmCancelRun">
                   <template #icon><XCircle :size="14" /></template>取消运行
                 </NButton>
                 <NTag v-else size="small" :bordered="false">只读模式 · 不可取消</NTag>

@@ -2,9 +2,17 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NAlert, NButton, NEmpty, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
-import { ArrowLeft, Play, Plus, Save } from 'lucide-vue-next';
+import { ArrowLeft, Play, Plus, Save, Share2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
-import type { SchemaPlanRequest, SyncJobDetailResponse, SyncTableTask, UpsertSyncJobRequest, UpsertSyncTableTaskRequest } from '@/api/types';
+import type {
+  ResourceAccessLevel, SchemaPlanRequest, SyncJobDetailResponse, SyncTableTaskResponse,
+  UpsertSyncJobRequest, UpsertSyncTableTaskRequest,
+} from '@/api/types';
+import {
+  canEditResource,
+  canOperateResource,
+  canShareResource,
+} from '@/constants/auth';
 import { CRON_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES, TIMEZONE_OPTIONS } from '@/constants/syncPolicies';
 import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
@@ -12,13 +20,15 @@ import { useEnvironmentStore } from '@/stores/environments';
 import { useHealthStore } from '@/stores/health';
 import { useUiStore } from '@/stores/ui';
 import StageTaskCard from '@/components/jobs/StageTaskCard.vue';
-import TaskConfigDrawer from '@/components/jobs/TaskConfigDrawer.vue';
+import TaskConfigDrawer, { type TaskDataSourceSnapshot } from '@/components/jobs/TaskConfigDrawer.vue';
 import SchemaPlanModal from '@/components/jobs/SchemaPlanModal.vue';
+import JobShareModal from '@/components/jobs/JobShareModal.vue';
 
-/** 编辑器本地表任务包装：附加稳定 clientKey 供列表渲染，提交后端时仅传递 UpsertSyncTableTaskRequest */
+/** 编辑器本地表任务包装：附加稳定 clientKey 与数据源内联只读快照，提交后端时仅传递 UpsertSyncTableTaskRequest */
 interface EditorTaskEntry {
   clientKey: string;
   data: UpsertSyncTableTaskRequest;
+  snapshot?: TaskDataSourceSnapshot;
 }
 
 const route = useRoute();
@@ -29,16 +39,28 @@ const envStore = useEnvironmentStore();
 const dsStore = useDataSourceStore();
 const healthStore = useHealthStore();
 const uiStore = useUiStore();
-const canWrite = computed(() => authStore.canWrite);
 
 const timezoneOptions = [...TIMEZONE_OPTIONS];
 const jobId = computed(() => (typeof route.params.id === 'string' ? route.params.id : null));
 const isEditMode = computed(() => Boolean(jobId.value));
+const jobDetail = ref<SyncJobDetailResponse | null>(null);
+
+/** 统一消费后端详情下发的 effectiveAccess（新建态按当前角色赋予编辑权） */
+const effectiveAccess = computed<ResourceAccessLevel>(() => {
+  if (!isEditMode.value) {
+    return authStore.isAdmin ? 'Admin' : 'Owner';
+  }
+  return jobDetail.value?.effectiveAccess ?? 'ReadOnly';
+});
+const canEdit = computed(() => (!isEditMode.value ? authStore.canWrite : canEditResource(effectiveAccess.value)));
+const canOperate = computed(() => (!isEditMode.value ? authStore.canWrite : canOperateResource(effectiveAccess.value)));
+const canShare = computed(() => isEditMode.value && !loadError.value && canShareResource(effectiveAccess.value));
 
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 const saving = ref(false);
 const triggering = ref(false);
+const togglingEnabled = ref(false);
 const manualParallelOverride = ref(false);
 const extraStages = ref<number[]>([1]);
 const tasks = ref<EditorTaskEntry[]>([]);
@@ -48,10 +70,14 @@ const drawerMounted = ref(false);
 const drawerSessionKey = ref(0);
 const editingClientKey = ref<string | null>(null);
 const drawerTaskDraft = ref<UpsertSyncTableTaskRequest | null>(null);
+const drawerTaskSnapshot = ref<TaskDataSourceSnapshot | null>(null);
 const schemaModalShow = ref(false);
 const schemaModalMounted = ref(false);
 const schemaModalKey = ref(0);
 const schemaPlanReq = ref<SchemaPlanRequest | null>(null);
+const shareModalShow = ref(false);
+const shareModalMounted = ref(false);
+const shareModalKey = ref(0);
 
 /** 递增加载序号、卸载守卫与新建保存切编辑态跳过冗余重载标记（BUG-FE-05 / BUG-FE-08 / BUG-FE-09） */
 let loadSeq = 0;
@@ -65,7 +91,14 @@ const form = reactive({
 
 let keySeq = 0;
 const nextClientKey = () => `task-${Date.now()}-${++keySeq}`;
-const envOptions = computed(() => envStore.items.map((e) => ({ label: `${e.key} · ${e.name ?? ''}`, value: e.key ?? '' })));
+const envOptions = computed(() => {
+  const list = envStore.items.map((e) => ({ label: `${e.key} · ${e.name ?? ''}`, value: e.key ?? '' }));
+  // Viewer / 非编辑态不拉取 /api/environments，确保当前环境 Key 仍正常回显。
+  if (form.environmentKey && !list.some((item) => item.value === form.environmentKey)) {
+    list.unshift({ label: form.environmentKey, value: form.environmentKey });
+  }
+  return list;
+});
 const currentEnvBatchSize = computed(() => envStore.byKey(form.environmentKey)?.defaultBatchSize ?? DEFAULT_BATCH_SIZE);
 const stageNumbers = computed(() => {
   const set = new Set<number>([1, ...extraStages.value]);
@@ -75,7 +108,7 @@ const stageNumbers = computed(() => {
 const tasksInStage = (stage: number) => tasks.value.filter((e) => (e.data.executionStage ?? 1) === stage);
 
 /** 统一构造 UpsertSyncTableTaskRequest，确保字段默认值一致并可控保留/剥离 id 与水位线 */
-function normalizeTask(src: Partial<SyncTableTask | UpsertSyncTableTaskRequest>, preserveIdentity: boolean): UpsertSyncTableTaskRequest {
+function normalizeTask(src: Partial<SyncTableTaskResponse | UpsertSyncTableTaskRequest>, preserveIdentity: boolean): UpsertSyncTableTaskRequest {
   return {
     id: preserveIdentity ? (src.id ?? null) : null, executionStage: src.executionStage ?? 1, isEnabled: src.isEnabled ?? true,
     sourceDataSourceId: src.sourceDataSourceId ?? '', sourceSchema: src.sourceSchema ?? null, sourceTable: src.sourceTable ?? '',
@@ -91,6 +124,20 @@ function normalizeTask(src: Partial<SyncTableTask | UpsertSyncTableTaskRequest>,
   };
 }
 
+function buildSnapshotFromTask(
+  src: Partial<SyncTableTaskResponse> | Partial<UpsertSyncTableTaskRequest>,
+): TaskDataSourceSnapshot {
+  const srcDs = dsStore.byId(src.sourceDataSourceId);
+  const tgtDs = dsStore.byId(src.targetDataSourceId);
+  const typed = src as Partial<SyncTableTaskResponse>;
+  return {
+    sourceDataSourceName: typed.sourceDataSourceName ?? srcDs?.name ?? null,
+    sourceEngine: typed.sourceEngine ?? srcDs?.engine ?? null,
+    targetDataSourceName: typed.targetDataSourceName ?? tgtDs?.name ?? null,
+    targetEngine: typed.targetEngine ?? tgtDs?.engine ?? null,
+  };
+}
+
 /** 新建态切换环境时自动继承 maxParallelTables，用户手工修改后不再覆盖 */
 watch(() => form.environmentKey, (nextKey) => {
   if (!isEditMode.value && !manualParallelOverride.value && nextKey) {
@@ -101,6 +148,7 @@ watch(() => form.environmentKey, (nextKey) => {
 
 /** 切换作业或返回新建态前彻底重置表单、表任务与浮层状态，防止复用路由组件实例残留旧作业配置（BUG-FE-05） */
 function resetEditorState() {
+  jobDetail.value = null;
   Object.assign(form, {
     name: '', description: null, environmentKey: '', cronExpression: null,
     timeZoneId: 'UTC', maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
@@ -113,20 +161,28 @@ function resetEditorState() {
   drawerMounted.value = false;
   editingClientKey.value = null;
   drawerTaskDraft.value = null;
+  drawerTaskSnapshot.value = null;
   schemaModalShow.value = false;
   schemaModalMounted.value = false;
   schemaPlanReq.value = null;
+  shareModalShow.value = false;
+  shareModalMounted.value = false;
 }
 
 function hydrateFromDetail(detail: SyncJobDetailResponse) {
+  jobDetail.value = detail;
   Object.assign(form, {
     name: detail.name ?? '', description: detail.description ?? null, environmentKey: detail.environmentKey ?? '',
     cronExpression: detail.cronExpression ?? null, timeZoneId: detail.timeZoneId ?? 'UTC',
     maxParallelTables: detail.maxParallelTables ?? 4, maxRetryAttempts: detail.maxRetryAttempts ?? 2,
     isEnabled: detail.isEnabled ?? true, continueOnStageFailure: detail.continueOnStageFailure ?? false,
   });
-  // 关键水位线保护：preserveIdentity=true 原样保留每个既有任务的 id 与 lastWatermarkValue
-  tasks.value = (detail.tasks ?? []).map((t) => ({ clientKey: t.id ?? nextClientKey(), data: normalizeTask(t, true) }));
+  // 关键水位线保护：preserveIdentity=true 原样保留每个既有任务的 id 与 lastWatermarkValue，同时缓存数据源只读快照。
+  tasks.value = (detail.tasks ?? []).map((t) => ({
+    clientKey: t.id ?? nextClientKey(),
+    data: normalizeTask(t, true),
+    snapshot: buildSnapshotFromTask(t),
+  }));
   extraStages.value = [1];
   manualParallelOverride.value = false;
   loadError.value = null;
@@ -139,13 +195,21 @@ async function initPage() {
   resetEditorState();
   loading.value = true;
   try {
-    await Promise.all([envStore.ensureLoaded(), dsStore.ensureLoaded()]);
-    if (disposed || seq !== loadSeq) return;
     if (targetJobId) {
+      // 先拉取作业详情，仅当当前用户具备编辑权（Admin / Owner）时才按需加载环境与数据源，
+      // 保证 Viewer 与非 Owner 的 Operate/ReadOnly 零 /api/datasources、零 /api/environments 请求。
       const detail = unwrapApiResponse(await apiClient.GET('/api/jobs/{id}', { params: { path: { id: targetJobId } } }));
       if (disposed || seq !== loadSeq) return;
       hydrateFromDetail(detail);
+      if (canEditResource(detail.effectiveAccess)) {
+        await Promise.all([
+          envStore.ensureLoaded().catch(() => undefined),
+          dsStore.ensureLoaded().catch(() => undefined),
+        ]);
+      }
     } else {
+      await Promise.all([envStore.ensureLoaded(), dsStore.ensureLoaded()]);
+      if (disposed || seq !== loadSeq) return;
       const defaultKey = envStore.currentEnvironmentKey || envStore.items[0]?.key || '';
       form.environmentKey = defaultKey;
       form.maxParallelTables = envStore.byKey(defaultKey)?.maxParallelTables ?? 4;
@@ -164,6 +228,7 @@ async function initPage() {
 function openNewTask(stage: number) {
   editingClientKey.value = null;
   drawerTaskDraft.value = normalizeTask({ executionStage: stage }, false);
+  drawerTaskSnapshot.value = null;
   drawerSessionKey.value += 1;
   drawerMounted.value = true;
   drawerShow.value = true;
@@ -172,6 +237,7 @@ function openNewTask(stage: number) {
 function openEditTask(entry: EditorTaskEntry) {
   editingClientKey.value = entry.clientKey;
   drawerTaskDraft.value = normalizeTask(entry.data, true);
+  drawerTaskSnapshot.value = entry.snapshot ?? null;
   drawerSessionKey.value += 1;
   drawerMounted.value = true;
   drawerShow.value = true;
@@ -181,6 +247,55 @@ function handleTaskDrawerAfterLeave() {
   if (!drawerShow.value) {
     drawerMounted.value = false;
     drawerTaskDraft.value = null;
+    drawerTaskSnapshot.value = null;
+  }
+}
+
+function openShareModal() {
+  if (!jobId.value || !canShare.value) return;
+  shareModalKey.value += 1;
+  shareModalMounted.value = true;
+  shareModalShow.value = true;
+}
+
+function handleShareModalAfterLeave() {
+  if (!shareModalShow.value) shareModalMounted.value = false;
+}
+
+async function handleOperateToggleEnabled(nextVal: boolean) {
+  if (!jobId.value || !canOperate.value) return;
+  togglingEnabled.value = true;
+  try {
+    const updated = unwrapApiResponse(
+      await apiClient.POST('/api/jobs/{id}/enabled', {
+        params: { path: { id: jobId.value } },
+        body: { isEnabled: nextVal },
+      }),
+    );
+    form.isEnabled = Boolean(updated.isEnabled);
+    if (jobDetail.value) jobDetail.value.isEnabled = updated.isEnabled;
+    message.success(nextVal ? '已启用定时调度' : '已暂停定时调度');
+  } catch (err) {
+    message.error(extractErrorMessage(err, '切换作业启停状态失败'));
+  } finally {
+    togglingEnabled.value = false;
+  }
+}
+
+async function handleOperateTriggerOnly() {
+  if (!jobId.value || !canOperate.value) return;
+  triggering.value = true;
+  try {
+    const run = unwrapApiResponse(
+      await apiClient.POST('/api/jobs/{id}/trigger', { params: { path: { id: jobId.value } } }),
+    );
+    message.success('已触发作业运行');
+    void healthStore.refresh();
+    if (run.id) await router.push(`/runs/${run.id}`);
+  } catch (err) {
+    message.error(extractErrorMessage(err, '触发同步作业失败'));
+  } finally {
+    triggering.value = false;
   }
 }
 
@@ -204,11 +319,12 @@ function handleSchemaApplied() {
 }
 
 function handleDrawerSave(updated: UpsertSyncTableTaskRequest) {
+  const snapshot = buildSnapshotFromTask(updated);
   if (editingClientKey.value) {
     const idx = tasks.value.findIndex((t) => t.clientKey === editingClientKey.value);
-    if (idx >= 0) tasks.value[idx] = { clientKey: editingClientKey.value, data: updated };
+    if (idx >= 0) tasks.value[idx] = { clientKey: editingClientKey.value, data: updated, snapshot };
   } else {
-    tasks.value.push({ clientKey: nextClientKey(), data: updated });
+    tasks.value.push({ clientKey: nextClientKey(), data: updated, snapshot });
   }
 }
 
@@ -224,7 +340,11 @@ function moveTaskStage(entry: EditorTaskEntry, delta: -1 | 1) {
 
 /** 复制任务时剥离既有 id 与 lastWatermarkValue，避免误共享源任务的水位线状态 */
 function cloneTask(entry: EditorTaskEntry) {
-  tasks.value.push({ clientKey: nextClientKey(), data: normalizeTask(entry.data, false) });
+  tasks.value.push({
+    clientKey: nextClientKey(),
+    data: normalizeTask(entry.data, false),
+    snapshot: entry.snapshot ? { ...entry.snapshot } : undefined,
+  });
   message.success('已复制表任务');
 }
 
@@ -332,18 +452,42 @@ onUnmounted(() => {
 
 <template>
   <div class="page-container">
-    <NAlert v-if="!canWrite" type="info" :bordered="false">
-      当前为只读角色（Viewer），仅可查看作业编排、表任务详情与预览目标表 DDL，无法保存修改或触发运行。
+    <NAlert v-if="isEditMode && !loading && !loadError && !canEdit" type="info" :bordered="false">
+      {{
+        canOperate
+          ? '您对该作业拥有「协作运维」权限，可只读查看配置，并执行启停调度与手动触发运行（不可保存修改、删除或共享）。'
+          : '当前为只读查看模式，仅可浏览作业配置与表任务快照，不可修改配置、预览 DDL 或触发运行。'
+      }}
     </NAlert>
 
     <div class="page-toolbar">
       <div class="page-toolbar-group">
         <NButton size="small" quaternary @click="router.push('/jobs')"><template #icon><ArrowLeft :size="15" /></template>返回列表</NButton>
-        <h2 class="editor-title">{{ isEditMode ? (canWrite ? '编辑作业' : '作业详情') : '新建同步作业' }}</h2>
+        <h2 class="editor-title">{{ isEditMode ? (canEdit ? '编辑作业' : '作业详情') : '新建同步作业' }}</h2>
       </div>
-      <div v-if="canWrite" class="page-toolbar-group">
-        <NButton size="small" secondary :loading="saving" :disabled="triggering || loading || Boolean(loadError)" @click="saveJob(false)"><template #icon><Save :size="14" /></template>保存</NButton>
-        <NButton size="small" type="primary" :loading="triggering" :disabled="saving || loading || Boolean(loadError)" @click="saveJob(true)"><template #icon><Play :size="14" /></template>保存并触发</NButton>
+      <div class="page-toolbar-group">
+        <NButton v-if="canShare" size="small" secondary :disabled="loading || saving || triggering" @click="openShareModal">
+          <template #icon><Share2 :size="14" /></template>共享
+        </NButton>
+        <template v-if="canEdit">
+          <NButton size="small" secondary :loading="saving" :disabled="triggering || loading || Boolean(loadError)" @click="saveJob(false)"><template #icon><Save :size="14" /></template>保存</NButton>
+          <NButton size="small" type="primary" :loading="triggering" :disabled="saving || loading || Boolean(loadError)" @click="saveJob(true)"><template #icon><Play :size="14" /></template>保存并触发</NButton>
+        </template>
+        <template v-else-if="canOperate && isEditMode && !loadError">
+          <label class="switch-label">
+            <NSwitch
+              size="small"
+              :value="form.isEnabled"
+              :loading="togglingEnabled"
+              :disabled="loading"
+              @update:value="handleOperateToggleEnabled"
+            />
+            <span>{{ form.isEnabled ? '调度已启用' : '调度已暂停' }}</span>
+          </label>
+          <NButton size="small" type="primary" :loading="triggering" :disabled="loading || Boolean(jobDetail?.isRunning)" @click="handleOperateTriggerOnly">
+            <template #icon><Play :size="14" /></template>立即触发
+          </NButton>
+        </template>
       </div>
     </div>
 
@@ -362,24 +506,24 @@ onUnmounted(() => {
       <div v-else class="editor-body">
         <div class="surface-card config-card">
           <div class="config-grid">
-            <div class="field"><label>作业名称 *</label><NInput v-model:value="form.name" size="small" :disabled="!canWrite" placeholder="例如：订单中心 SQLServer → Doris" /></div>
-            <div class="field"><label>运行环境 *</label><NSelect v-model:value="form.environmentKey" size="small" :disabled="!canWrite" :options="envOptions" placeholder="选择环境" /></div>
-            <div class="field config-span-2"><label>作业描述</label><NInput v-model:value="form.description" size="small" :disabled="!canWrite" placeholder="简述同步范围或业务用途（选填）" /></div>
+            <div class="field"><label>作业名称 *</label><NInput v-model:value="form.name" size="small" :disabled="!canEdit" placeholder="例如：订单中心 SQLServer → Doris" /></div>
+            <div class="field"><label>运行环境 *</label><NSelect v-model:value="form.environmentKey" size="small" :disabled="!canEdit" :options="envOptions" placeholder="选择环境" /></div>
+            <div class="field config-span-2"><label>作业描述</label><NInput v-model:value="form.description" size="small" :disabled="!canEdit" placeholder="简述同步范围或业务用途（选填）" /></div>
             <div class="field">
               <label>Cron 表达式（留空手动触发）</label>
-              <NInput v-model:value="form.cronExpression" size="small" :disabled="!canWrite" class="mono" clearable placeholder="5/6 段 Cron，如 */5 * * * *" />
-              <div v-if="canWrite" class="cron-chips">
+              <NInput v-model:value="form.cronExpression" size="small" :disabled="!canEdit" class="mono" clearable placeholder="5/6 段 Cron，如 */5 * * * *" />
+              <div v-if="canEdit" class="cron-chips">
                 <button v-for="p in CRON_PRESETS" :key="p.value" type="button" class="cron-chip mono" @click="form.cronExpression = p.value">{{ p.value }} · {{ p.label }}</button>
               </div>
             </div>
-            <div class="field"><label>调度时区</label><NSelect v-model:value="form.timeZoneId" size="small" :disabled="!canWrite" filterable tag :options="timezoneOptions" /></div>
-            <div class="field"><label>表级最大并发数</label><NInputNumber v-model:value="form.maxParallelTables" size="small" :disabled="!canWrite" :min="1" :max="64" @update:value="manualParallelOverride = true" /></div>
-            <div class="field"><label>单表失败重试次数 (0..10)</label><NInputNumber v-model:value="form.maxRetryAttempts" size="small" :disabled="!canWrite" :min="0" :max="10" /></div>
+            <div class="field"><label>调度时区</label><NSelect v-model:value="form.timeZoneId" size="small" :disabled="!canEdit" filterable tag :options="timezoneOptions" /></div>
+            <div class="field"><label>表级最大并发数</label><NInputNumber v-model:value="form.maxParallelTables" size="small" :disabled="!canEdit" :min="1" :max="64" @update:value="manualParallelOverride = true" /></div>
+            <div class="field"><label>单表失败重试次数 (0..10)</label><NInputNumber v-model:value="form.maxRetryAttempts" size="small" :disabled="!canEdit" :min="0" :max="10" /></div>
           </div>
           <div class="config-switches">
             <NSpace :size="18" align="center">
-              <label class="switch-label"><NSwitch v-model:value="form.isEnabled" size="small" :disabled="!canWrite" /><span>启用定时调度</span></label>
-              <label class="switch-label"><NSwitch v-model:value="form.continueOnStageFailure" size="small" :disabled="!canWrite" /><span>阶段失败后继续执行后续阶段</span></label>
+              <label class="switch-label"><NSwitch v-model:value="form.isEnabled" size="small" :disabled="!canEdit" /><span>启用定时调度</span></label>
+              <label class="switch-label"><NSwitch v-model:value="form.continueOnStageFailure" size="small" :disabled="!canEdit" /><span>阶段失败后继续执行后续阶段</span></label>
             </NSpace>
           </div>
         </div>
@@ -391,23 +535,29 @@ onUnmounted(() => {
                 <NTag size="small" type="info" :bordered="false" class="mono">Stage {{ stage }} · 并行</NTag>
                 <span class="muted-text tabular-nums">{{ tasksInStage(stage).length }} 张表</span>
               </div>
-              <NButton v-if="canWrite" size="tiny" secondary type="primary" @click="openNewTask(stage)"><template #icon><Plus :size="13" /></template>添加表</NButton>
+              <NButton v-if="canEdit" size="tiny" secondary type="primary" @click="openNewTask(stage)"><template #icon><Plus :size="13" /></template>添加表</NButton>
             </div>
             <div class="stage-lane__body">
               <div v-if="tasksInStage(stage).length === 0" class="stage-lane__empty muted-text">
-                {{ canWrite ? '当前阶段暂无表任务，点击右上角「+ 添加表」配置源/目标映射。' : '当前阶段暂无表任务。' }}
+                {{ canEdit ? '当前阶段暂无表任务，点击右上角「+ 添加表」配置源/目标映射。' : '当前阶段暂无表任务。' }}
               </div>
               <StageTaskCard
                 v-for="entry in tasksInStage(stage)" :key="entry.clientKey" :task="entry.data" :stage-number="stage"
-                :source-ds="dsStore.byId(entry.data.sourceDataSourceId)" :target-ds="dsStore.byId(entry.data.targetDataSourceId)"
-                :readonly="!canWrite"
+                :source-ds="canEdit ? dsStore.byId(entry.data.sourceDataSourceId) : undefined"
+                :target-ds="canEdit ? dsStore.byId(entry.data.targetDataSourceId) : undefined"
+                :source-name="entry.snapshot?.sourceDataSourceName"
+                :source-engine="entry.snapshot?.sourceEngine"
+                :target-name="entry.snapshot?.targetDataSourceName"
+                :target-engine="entry.snapshot?.targetEngine"
+                :readonly="!canEdit"
+                :show-preview-ddl="canEdit"
                 @edit="openEditTask(entry)" @preview-ddl="openSchemaPreviewFromTask(entry.data)"
                 @clone="cloneTask(entry)" @delete="tasks = tasks.filter((t) => t.clientKey !== entry.clientKey)"
                 @toggle-enabled="(v) => (entry.data.isEnabled = v)" @move-stage="(d) => moveTaskStage(entry, d)"
               />
             </div>
           </div>
-          <NButton v-if="canWrite" size="small" dashed block @click="addNextStage"><template #icon><Plus :size="14" /></template>新增下一阶段 (Stage {{ (stageNumbers[stageNumbers.length - 1] ?? 1) + 1 }})</NButton>
+          <NButton v-if="canEdit" size="small" dashed block @click="addNextStage"><template #icon><Plus :size="14" /></template>新增下一阶段 (Stage {{ (stageNumbers[stageNumbers.length - 1] ?? 1) + 1 }})</NButton>
         </div>
       </div>
     </NSpin>
@@ -418,9 +568,11 @@ onUnmounted(() => {
       :key="drawerSessionKey"
       v-model:show="drawerShow"
       :task="drawerTaskDraft"
+      :snapshot="drawerTaskSnapshot"
       :environment-key="form.environmentKey"
       :default-batch-size="currentEnvBatchSize"
-      :readonly="!canWrite"
+      :readonly="!canEdit"
+      :show-preview-ddl="canEdit"
       @save="handleDrawerSave"
       @preview-ddl="openSchemaModal"
       @after-leave="handleTaskDrawerAfterLeave"
@@ -432,6 +584,18 @@ onUnmounted(() => {
       :request="schemaPlanReq"
       @applied="handleSchemaApplied"
       @after-leave="handleSchemaModalAfterLeave"
+    />
+    <JobShareModal
+      v-if="shareModalMounted && jobId"
+      :key="shareModalKey"
+      v-model:show="shareModalShow"
+      :job-id="jobId"
+      :job-name="jobDetail?.name ?? form.name"
+      :owner-user-id="jobDetail?.ownerUserId"
+      :owner-display-name="jobDetail?.ownerDisplayName"
+      :owner-username="jobDetail?.ownerUsername"
+      @owner-transferred="() => void initPage()"
+      @after-leave="handleShareModalAfterLeave"
     />
   </div>
 </template>

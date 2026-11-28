@@ -34,18 +34,27 @@ const changePwdModalShow = computed(
   () => authStore.mustChangePassword || manualChangePwdOpen.value,
 );
 
-/** 左侧固定导航栏：基础 4 项对全部登录角色可见，Admin 额外开放「用户管理」 */
+/**
+ * 左侧固定导航栏按角色精准裁剪：
+ * - Viewer 纯净视图仅展示「同步作业」与「运行监控」2 项，完全隐藏数据源/环境配置/用户管理；
+ * - Operator 展示 4 项业务菜单；
+ * - Admin 额外开放「用户管理」。
+ */
 const navItems = computed(() => {
-  const base: { key: string; label: string; to: string }[] = [
+  const items: { key: string; label: string; to: string }[] = [
     { key: 'jobs', label: '同步作业', to: '/jobs' },
     { key: 'runs', label: '运行监控', to: '/runs' },
-    { key: 'datasources', label: '数据源', to: '/datasources' },
-    { key: 'environments', label: '环境配置', to: '/environments' },
   ];
-  if (authStore.isAdmin) {
-    base.push({ key: 'users', label: '用户管理', to: '/users' });
+  if (authStore.canWrite) {
+    items.push(
+      { key: 'datasources', label: '数据源', to: '/datasources' },
+      { key: 'environments', label: '环境配置', to: '/environments' },
+    );
   }
-  return base;
+  if (authStore.isAdmin) {
+    items.push({ key: 'users', label: '用户管理', to: '/users' });
+  }
+  return items;
 });
 
 const activeNavKey = computed(() => route.meta.navKey ?? 'jobs');
@@ -132,9 +141,11 @@ watch(
 
 onMounted(() => {
   healthStore.startPolling();
-  // 后端暂不可达时由顶栏健康点提示，不阻断壳层首屏挂载。
-  void envStore.ensureLoaded().catch(() => undefined);
-  void dataSourceStore.ensureLoaded().catch(() => undefined);
+  // Viewer 仅访问已授权作业与运行监控，严禁首屏预拉 /api/environments 与 /api/datasources，确保零 403。
+  if (authStore.canWrite) {
+    void envStore.ensureLoaded().catch(() => undefined);
+    void dataSourceStore.ensureLoaded().catch(() => undefined);
+  }
 });
 
 onUnmounted(() => {
@@ -181,7 +192,7 @@ onUnmounted(() => {
         </div>
 
         <div class="app-topbar__controls">
-          <NTooltip trigger="hover" placement="bottom">
+          <NTooltip v-if="authStore.canWrite" trigger="hover" placement="bottom">
             <template #trigger>
               <div class="app-env-select-wrap">
                 <NSelect
@@ -211,12 +222,12 @@ onUnmounted(() => {
               </button>
             </template>
             <span v-if="healthStore.isOnline">
-              服务正常 · 当前活跃运行 {{ healthStore.activeRuns }} 个（点击查看运行监控）
+              服务正常 · 可见活跃运行 {{ healthStore.activeRuns }} 个（点击查看运行监控）
             </span>
             <span v-else>无法连接后端 API，请检查服务是否运行在 localhost:54921</span>
           </NTooltip>
 
-          <NButton size="small" quaternary @click="openScalarDocs">
+          <NButton v-if="authStore.canWrite" size="small" quaternary @click="openScalarDocs">
             <template #icon><ExternalLink :size="14" /></template>
             API 文档
           </NButton>
