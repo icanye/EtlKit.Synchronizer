@@ -1,8 +1,20 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, watch } from 'vue';
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
-import { NButton, NSelect, NTooltip, type SelectOption } from 'naive-ui';
-import { ExternalLink, Moon, Sun } from 'lucide-vue-next';
+import {
+  NButton,
+  NDropdown,
+  NSelect,
+  NTag,
+  NTooltip,
+  type DropdownOption,
+  type SelectOption,
+  useMessage,
+} from 'naive-ui';
+import { ChevronDown, ExternalLink, KeyRound, LogOut, Moon, Sun } from 'lucide-vue-next';
+import ChangePasswordModal from '@/components/auth/ChangePasswordModal.vue';
+import { getRoleLabel, getRoleTagType } from '@/constants/auth';
+import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import { useEnvironmentStore } from '@/stores/environments';
 import { useHealthStore } from '@/stores/health';
@@ -10,23 +22,56 @@ import { useUiStore } from '@/stores/ui';
 
 const route = useRoute();
 const router = useRouter();
+const message = useMessage();
 const uiStore = useUiStore();
+const authStore = useAuthStore();
 const healthStore = useHealthStore();
 const envStore = useEnvironmentStore();
 const dataSourceStore = useDataSourceStore();
 
-/** 严格遵循终稿：200px 极简纯文字 4 项侧边栏，底部完全留空 */
-const navItems = [
-  { key: 'jobs', label: '同步作业', to: '/jobs' },
-  { key: 'runs', label: '运行监控', to: '/runs' },
-  { key: 'datasources', label: '数据源', to: '/datasources' },
-  { key: 'environments', label: '环境配置', to: '/environments' },
-] as const;
+const manualChangePwdOpen = ref(false);
+const changePwdModalShow = computed(
+  () => authStore.mustChangePassword || manualChangePwdOpen.value,
+);
+
+/** 左侧固定导航栏：基础 4 项对全部登录角色可见，Admin 额外开放「用户管理」 */
+const navItems = computed(() => {
+  const base: { key: string; label: string; to: string }[] = [
+    { key: 'jobs', label: '同步作业', to: '/jobs' },
+    { key: 'runs', label: '运行监控', to: '/runs' },
+    { key: 'datasources', label: '数据源', to: '/datasources' },
+    { key: 'environments', label: '环境配置', to: '/environments' },
+  ];
+  if (authStore.isAdmin) {
+    base.push({ key: 'users', label: '用户管理', to: '/users' });
+  }
+  return base;
+});
 
 const activeNavKey = computed(() => route.meta.navKey ?? 'jobs');
 const parentTitle = computed(() => route.meta.parentTitle ?? '');
 const parentPath = computed(() => route.meta.parentPath ?? '');
 const currentTitle = computed(() => uiStore.breadcrumbLabel || route.meta.title || '同步作业');
+
+const currentUserLabel = computed(
+  () => authStore.user?.displayName?.trim() || authStore.user?.username || '已登录',
+);
+const currentRoleLabel = computed(() => getRoleLabel(authStore.user?.role));
+const currentRoleTagType = computed(() => getRoleTagType(authStore.user?.role));
+
+const userMenuOptions = computed<DropdownOption[]>(() => [
+  {
+    key: 'change-password',
+    label: '修改密码',
+    icon: () => h(KeyRound, { size: 14 }),
+  },
+  { type: 'divider', key: 'div-1' },
+  {
+    key: 'logout',
+    label: '退出登录',
+    icon: () => h(LogOut, { size: 14 }),
+  },
+]);
 
 const envOptions = computed<SelectOption[]>(() =>
   envStore.items
@@ -61,6 +106,24 @@ function openScalarDocs() {
   window.open('/scalar/v1', '_blank', 'noopener,noreferrer');
 }
 
+async function handleUserMenuSelect(key: string) {
+  if (key === 'change-password') {
+    manualChangePwdOpen.value = true;
+    return;
+  }
+  if (key === 'logout') {
+    await authStore.logout();
+    message.success('已安全退出登录');
+    await router.replace('/login');
+  }
+}
+
+function handleChangePwdModalUpdate(visible: boolean) {
+  if (!visible && !authStore.mustChangePassword) {
+    manualChangePwdOpen.value = false;
+  }
+}
+
 // 切换路由时重置页面动态面包屑，防止上一个详情页标题残留。
 watch(
   () => route.fullPath,
@@ -81,7 +144,7 @@ onUnmounted(() => {
 
 <template>
   <div class="app-shell">
-    <!-- 左侧 200px 固定导航栏：纯文字 4 项，底部留空 -->
+    <!-- 左侧 200px 固定导航栏：纯文字菜单（Admin 额外展示用户管理），底部留空 -->
     <aside class="app-sidebar">
       <div class="app-brand">
         <RouterLink to="/jobs" class="app-brand__link">EtlKit.Synchronizer</RouterLink>
@@ -106,7 +169,7 @@ onUnmounted(() => {
       </nav>
     </aside>
 
-    <!-- 右侧主视口：48px 顶栏（严格 4 个真实控件，无用户头像）+ 路由内容 -->
+    <!-- 右侧主视口：48px 顶栏 + 路由内容 -->
     <div class="app-main">
       <header class="app-topbar">
         <div class="app-breadcrumb">
@@ -175,6 +238,25 @@ onUnmounted(() => {
             </template>
             {{ uiStore.isDark ? '切换为浅色模式' : '切换为暗黑模式' }}
           </NTooltip>
+
+          <NDropdown
+            trigger="click"
+            placement="bottom-end"
+            :options="userMenuOptions"
+            @select="(k) => void handleUserMenuSelect(String(k))"
+          >
+            <button
+              type="button"
+              class="user-menu-btn"
+              :title="`当前账号：${authStore.user?.username ?? ''}（${currentRoleLabel}）`"
+            >
+              <span class="user-menu-btn__name">{{ currentUserLabel }}</span>
+              <NTag size="tiny" :type="currentRoleTagType" :bordered="false">
+                {{ currentRoleLabel }}
+              </NTag>
+              <ChevronDown :size="13" class="muted-text" />
+            </button>
+          </NDropdown>
         </div>
       </header>
 
@@ -182,6 +264,12 @@ onUnmounted(() => {
         <RouterView />
       </main>
     </div>
+
+    <ChangePasswordModal
+      :show="changePwdModalShow"
+      :forced="authStore.mustChangePassword"
+      @update:show="handleChangePwdModalUpdate"
+    />
   </div>
 </template>
 
@@ -211,6 +299,9 @@ onUnmounted(() => {
 .health-pill--online .health-pill__dot { background-color: #16a34a; }
 .health-pill--offline { color: var(--status-error-fg); }
 .health-pill--offline .health-pill__dot { background-color: #dc2626; }
+.user-menu-btn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background-color: var(--bg-surface-muted); color: var(--text-primary); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; max-width: 210px; }
+.user-menu-btn:hover { border-color: var(--border-strong); background-color: var(--bg-hover); }
+.user-menu-btn__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100px; }
 .app-content { flex: 1; overflow: auto; min-height: 0; }
 :deep(.env-option-label) { display: inline-flex; align-items: center; gap: 6px; }
 :deep(.env-option-dot) { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }

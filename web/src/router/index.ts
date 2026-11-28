@@ -1,4 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
+import { useAuthStore } from '@/stores/auth';
+import { notifyWarning } from '@/utils/feedback';
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -9,11 +11,38 @@ declare module 'vue-router' {
     /** 可选父级面包屑跳转路径 */
     parentPath?: string;
     /** 侧边栏高亮的一级导航标识 */
-    navKey: 'jobs' | 'runs' | 'datasources' | 'environments';
+    navKey?: 'jobs' | 'runs' | 'datasources' | 'environments' | 'users';
+    /** 无需身份认证即可访问的公开路由（如 /login） */
+    public?: boolean;
+    /** 独立全屏页面（不挂载 AppShell 侧边栏与顶栏） */
+    standalone?: boolean;
+    /** 仅允许 Admin 角色访问 */
+    requiresAdmin?: boolean;
+    /** 需要写权限（Admin 或 Operator）方可进入 */
+    requiresWrite?: boolean;
   }
 }
 
+/** 校验并归一化登录回跳路径，防止开放重定向与 /login 死循环 */
+export function resolveSafeRedirect(raw: unknown, fallback = '/jobs'): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof first !== 'string') {
+    return fallback;
+  }
+  const trimmed = first.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/login')) {
+    return fallback;
+  }
+  return trimmed;
+}
+
 const routes: RouteRecordRaw[] = [
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/LoginView.vue'),
+    meta: { public: true, standalone: true, title: '登录' },
+  },
   {
     path: '/',
     redirect: '/jobs',
@@ -28,7 +57,13 @@ const routes: RouteRecordRaw[] = [
     path: '/jobs/new',
     name: 'job-create',
     component: () => import('@/views/JobEditorView.vue'),
-    meta: { title: '新建作业', parentTitle: '同步作业', parentPath: '/jobs', navKey: 'jobs' },
+    meta: {
+      title: '新建作业',
+      parentTitle: '同步作业',
+      parentPath: '/jobs',
+      navKey: 'jobs',
+      requiresWrite: true,
+    },
   },
   {
     path: '/jobs/:id/edit',
@@ -61,6 +96,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '环境配置', navKey: 'environments' },
   },
   {
+    path: '/users',
+    name: 'users',
+    component: () => import('@/views/UsersView.vue'),
+    meta: { title: '用户管理', navKey: 'users', requiresAdmin: true },
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: '/jobs',
   },
@@ -69,4 +110,43 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHistory(),
   routes,
+});
+
+/**
+ * 全局身份认证与 RBAC 路由守卫：
+ * 1. 首次导航自动去重执行 ensureSessionChecked()；
+ * 2. 未登录访问任意受保护路由一律跳转 /login?redirect=...；
+ * 3. 已登录访问 /login 自动回跳 redirect 或 /jobs；
+ * 4. 非 Admin 访问 requiresAdmin 路由、只读角色访问 requiresWrite 路由一律拦截回 /jobs 并提示。
+ */
+router.beforeEach(async (to) => {
+  const authStore = useAuthStore();
+  await authStore.ensureSessionChecked();
+
+  if (to.meta.public) {
+    if (authStore.isAuthenticated) {
+      return resolveSafeRedirect(to.query.redirect, '/jobs');
+    }
+    return true;
+  }
+
+  if (!authStore.isAuthenticated) {
+    const query =
+      to.fullPath && to.fullPath !== '/' && !to.fullPath.startsWith('/login')
+        ? { redirect: to.fullPath }
+        : undefined;
+    return { path: '/login', query };
+  }
+
+  if (to.meta.requiresAdmin && !authStore.isAdmin) {
+    notifyWarning('无权访问：仅管理员角色可进入用户管理页面');
+    return '/jobs';
+  }
+
+  if (to.meta.requiresWrite && !authStore.canWrite) {
+    notifyWarning('无权操作：只读角色不可新建同步作业');
+    return '/jobs';
+  }
+
+  return true;
 });

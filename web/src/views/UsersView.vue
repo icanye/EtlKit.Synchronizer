@@ -1,0 +1,549 @@
+<script setup lang="ts">
+import { computed, h, onMounted, reactive, ref } from 'vue';
+import {
+  NAlert,
+  NButton,
+  NDataTable,
+  NEmpty,
+  NInput,
+  NModal,
+  NSelect,
+  NSpace,
+  NSwitch,
+  NTag,
+  NTooltip,
+  type DataTableColumns,
+  useDialog,
+  useMessage,
+} from 'naive-ui';
+import { KeyRound, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
+import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
+import type { AuthUserResponse, UserRole } from '@/api/types';
+import { formatDateTime } from '@/composables/useFormatters';
+import { USER_ROLE_OPTIONS, getRoleLabel, getRoleTagType } from '@/constants/auth';
+import { useAuthStore } from '@/stores/auth';
+
+/**
+ * 系统用户与三角色权限管理页（/users，仅 Admin 可访问）：
+ * 对接 /api/users 全量 5 个 GET/POST 端点，支持用户检索、新建、角色/启用状态编辑、
+ * 强制改密重置密码与安全删除（前端同步禁用对当前登录自身账号的删除、禁用与降级操作）。
+ */
+const message = useMessage();
+const dialog = useDialog();
+const authStore = useAuthStore();
+
+const users = ref<AuthUserResponse[]>([]);
+const loading = ref(false);
+const keyword = ref('');
+const roleFilter = ref<'ALL' | UserRole>('ALL');
+
+const roleOptions = [...USER_ROLE_OPTIONS];
+const roleFilterOptions = [{ label: '全部角色', value: 'ALL' }, ...USER_ROLE_OPTIONS];
+
+// 新建用户弹窗状态
+const createShow = ref(false);
+const creating = ref(false);
+const createErr = ref<string | null>(null);
+const createForm = reactive({
+  username: '',
+  displayName: '',
+  password: '',
+  confirmPassword: '',
+  role: 'Operator' as UserRole,
+  mustChangePassword: true,
+});
+
+// 编辑用户弹窗状态
+const editShow = ref(false);
+const editing = ref(false);
+const editErr = ref<string | null>(null);
+const editingUser = ref<AuthUserResponse | null>(null);
+const editForm = reactive({
+  displayName: '',
+  role: 'Operator' as UserRole,
+  isEnabled: true,
+});
+
+// 重置密码弹窗状态
+const resetShow = ref(false);
+const resetting = ref(false);
+const resetErr = ref<string | null>(null);
+const resettingUser = ref<AuthUserResponse | null>(null);
+const resetForm = reactive({
+  newPassword: '',
+  confirmPassword: '',
+  mustChangePassword: true,
+});
+
+const isSelf = (row?: AuthUserResponse | null) =>
+  Boolean(row?.id && authStore.user?.id && row.id === authStore.user.id);
+
+const filteredUsers = computed(() => {
+  const kw = keyword.value.trim().toLowerCase();
+  return users.value.filter((u) => {
+    if (roleFilter.value !== 'ALL' && u.role !== roleFilter.value) return false;
+    if (!kw) return true;
+    return (
+      (u.username ?? '').toLowerCase().includes(kw) ||
+      (u.displayName ?? '').toLowerCase().includes(kw)
+    );
+  });
+});
+
+async function loadUsers() {
+  loading.value = true;
+  try {
+    users.value = unwrapApiResponse(await apiClient.GET('/api/users')) ?? [];
+  } catch (err) {
+    message.error(extractErrorMessage(err, '加载用户列表失败'));
+  } finally {
+    loading.value = false;
+  }
+}
+
+function openCreateModal() {
+  Object.assign(createForm, {
+    username: '',
+    displayName: '',
+    password: '',
+    confirmPassword: '',
+    role: 'Operator' as UserRole,
+    mustChangePassword: true,
+  });
+  createErr.value = null;
+  createShow.value = true;
+}
+
+async function submitCreate() {
+  createErr.value = null;
+  const username = createForm.username.trim();
+  if (!username) {
+    createErr.value = '请输入用户名';
+    return;
+  }
+  if (createForm.password.length < 8) {
+    createErr.value = '初始密码长度不能少于 8 位';
+    return;
+  }
+  if (createForm.password !== createForm.confirmPassword) {
+    createErr.value = '两次输入的密码不一致';
+    return;
+  }
+
+  creating.value = true;
+  try {
+    await unwrapApiResponse(
+      await apiClient.POST('/api/users', {
+        body: {
+          username,
+          displayName: createForm.displayName.trim() || null,
+          password: createForm.password,
+          role: createForm.role,
+          mustChangePassword: createForm.mustChangePassword,
+        },
+      }),
+    );
+    message.success(`已创建用户「${username}」`);
+    createShow.value = false;
+    await loadUsers();
+  } catch (err) {
+    createErr.value = extractErrorMessage(err, '创建用户失败');
+  } finally {
+    creating.value = false;
+  }
+}
+
+function openEditModal(row: AuthUserResponse) {
+  editingUser.value = row;
+  Object.assign(editForm, {
+    displayName: row.displayName ?? '',
+    role: (row.role ?? 'Viewer') as UserRole,
+    isEnabled: row.isEnabled !== false,
+  });
+  editErr.value = null;
+  editShow.value = true;
+}
+
+async function submitEdit() {
+  const target = editingUser.value;
+  if (!target?.id) return;
+  editErr.value = null;
+  const displayName = editForm.displayName.trim();
+  if (!displayName) {
+    editErr.value = '显示名称不能为空';
+    return;
+  }
+
+  editing.value = true;
+  try {
+    const updated = unwrapApiResponse(
+      await apiClient.POST('/api/users/{id}/update', {
+        params: { path: { id: target.id } },
+        body: {
+          displayName,
+          role: editForm.role,
+          isEnabled: editForm.isEnabled,
+        },
+      }),
+    );
+    if (isSelf(target) && authStore.user) {
+      authStore.user = updated;
+    }
+    message.success(`已更新用户「${target.username ?? displayName}」`);
+    editShow.value = false;
+    await loadUsers();
+  } catch (err) {
+    editErr.value = extractErrorMessage(err, '更新用户信息失败');
+  } finally {
+    editing.value = false;
+  }
+}
+
+function openResetModal(row: AuthUserResponse) {
+  resettingUser.value = row;
+  Object.assign(resetForm, {
+    newPassword: '',
+    confirmPassword: '',
+    mustChangePassword: true,
+  });
+  resetErr.value = null;
+  resetShow.value = true;
+}
+
+async function submitResetPassword() {
+  const target = resettingUser.value;
+  if (!target?.id) return;
+  resetErr.value = null;
+  if (resetForm.newPassword.length < 8) {
+    resetErr.value = '新密码长度不能少于 8 位';
+    return;
+  }
+  if (resetForm.newPassword !== resetForm.confirmPassword) {
+    resetErr.value = '两次输入的新密码不一致';
+    return;
+  }
+
+  resetting.value = true;
+  try {
+    unwrapVoidResponse(
+      await apiClient.POST('/api/users/{id}/reset-password', {
+        params: { path: { id: target.id } },
+        body: {
+          newPassword: resetForm.newPassword,
+          mustChangePassword: resetForm.mustChangePassword,
+        },
+      }),
+    );
+    message.success(`已重置用户「${target.username ?? ''}」的密码`);
+    resetShow.value = false;
+    await loadUsers();
+  } catch (err) {
+    resetErr.value = extractErrorMessage(err, '重置密码失败');
+  } finally {
+    resetting.value = false;
+  }
+}
+
+function confirmDelete(row: AuthUserResponse) {
+  if (!row.id || isSelf(row)) return;
+  const targetId = row.id;
+  dialog.warning({
+    title: `删除用户「${row.username ?? ''}」`,
+    content: '删除后该用户的所有活跃会话将立即失效且不可恢复（后端同样保护系统最后一个管理员账号）。确认删除吗？',
+    positiveText: '确认删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        unwrapVoidResponse(
+          await apiClient.POST('/api/users/{id}/delete', { params: { path: { id: targetId } } }),
+        );
+        message.success(`已删除用户「${row.username ?? ''}」`);
+        await loadUsers();
+      } catch (err) {
+        message.error(extractErrorMessage(err, '删除用户失败'));
+      }
+    },
+  });
+}
+
+const columns = computed<DataTableColumns<AuthUserResponse>>(() => [
+  {
+    title: '用户名',
+    key: 'username',
+    minWidth: 150,
+    render: (row) =>
+      h('div', { class: 'user-cell' }, [
+        h('span', { class: 'mono user-cell__name' }, row.username ?? '—'),
+        isSelf(row)
+          ? h(NTag, { size: 'tiny', type: 'info', bordered: false }, () => '当前账号')
+          : null,
+      ]),
+  },
+  {
+    title: '显示名称',
+    key: 'displayName',
+    minWidth: 140,
+    ellipsis: { tooltip: true },
+    render: (row) => h('span', row.displayName || '—'),
+  },
+  {
+    title: '角色',
+    key: 'role',
+    width: 100,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', type: getRoleTagType(row.role), bordered: false },
+        () => getRoleLabel(row.role),
+      ),
+  },
+  {
+    title: '状态',
+    key: 'isEnabled',
+    width: 148,
+    render: (row) =>
+      h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
+        h(
+          NTag,
+          { size: 'small', type: row.isEnabled !== false ? 'success' : 'error', bordered: false },
+          () => (row.isEnabled !== false ? '已启用' : '已禁用'),
+        ),
+        row.mustChangePassword
+          ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => '待改密')
+          : null,
+      ]),
+  },
+  {
+    title: '上次登录时间',
+    key: 'lastLoginAtUtc',
+    width: 170,
+    render: (row) =>
+      h('span', { class: 'mono tabular-nums muted-text' }, formatDateTime(row.lastLoginAtUtc, '从未登录')),
+  },
+  {
+    title: '创建时间',
+    key: 'createdAtUtc',
+    width: 170,
+    render: (row) =>
+      h('span', { class: 'mono tabular-nums muted-text' }, formatDateTime(row.createdAtUtc)),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 220,
+    fixed: 'right',
+    render: (row) => {
+      const self = isSelf(row);
+      return h(NSpace, { size: 4, align: 'center', wrap: false }, () => [
+        h(
+          NButton,
+          { size: 'tiny', quaternary: true, onClick: () => openEditModal(row) },
+          { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' },
+        ),
+        h(
+          NButton,
+          { size: 'tiny', quaternary: true, onClick: () => openResetModal(row) },
+          { icon: () => h(KeyRound, { size: 12 }), default: () => '重置密码' },
+        ),
+        h(
+          NTooltip,
+          { disabled: !self },
+          {
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  size: 'tiny',
+                  quaternary: true,
+                  type: 'error',
+                  disabled: self,
+                  onClick: () => confirmDelete(row),
+                },
+                { icon: () => h(Trash2, { size: 12 }), default: () => '删除' },
+              ),
+            default: () => '禁止删除当前登录账号',
+          },
+        ),
+      ]);
+    },
+  },
+]);
+
+onMounted(() => void loadUsers());
+</script>
+
+<template>
+  <div class="page-container">
+    <div class="page-toolbar">
+      <div class="page-toolbar-group">
+        <NInput
+          v-model:value="keyword"
+          size="small"
+          clearable
+          placeholder="搜索用户名或显示名称..."
+          style="width: 220px"
+        >
+          <template #prefix><Search :size="14" class="muted-text" /></template>
+        </NInput>
+        <NSelect
+          v-model:value="roleFilter"
+          size="small"
+          :options="roleFilterOptions"
+          style="width: 150px"
+        />
+        <NButton size="small" secondary :loading="loading" @click="loadUsers">
+          <template #icon><RefreshCw :size="14" /></template>
+          刷新
+        </NButton>
+      </div>
+
+      <div class="page-toolbar-group">
+        <NButton size="small" type="primary" @click="openCreateModal">
+          <template #icon><Plus :size="15" /></template>
+          新建用户
+        </NButton>
+      </div>
+    </div>
+
+    <div class="surface-card users-table-card">
+      <NDataTable
+        :columns="columns"
+        :data="filteredUsers"
+        :loading="loading"
+        :row-key="(row: AuthUserResponse) => row.id ?? row.username ?? ''"
+        :bordered="false"
+        :scroll-x="1040"
+        size="small"
+      >
+        <template #empty>
+          <NEmpty description="暂无匹配的系统用户" size="small" style="padding: 28px 0" />
+        </template>
+      </NDataTable>
+    </div>
+
+    <!-- 新建用户弹窗 -->
+    <NModal
+      v-model:show="createShow"
+      preset="card"
+      title="新建系统用户"
+      :mask-closable="false"
+      style="width: 460px; max-width: 92vw"
+    >
+      <form class="modal-form" @submit.prevent="submitCreate">
+        <NAlert v-if="createErr" type="error" :bordered="false">{{ createErr }}</NAlert>
+        <div class="modal-field">
+          <label>用户名 *</label>
+          <NInput v-model:value="createForm.username" class="mono" placeholder="例如：ops_zhang" :disabled="creating" />
+        </div>
+        <div class="modal-field">
+          <label>显示名称</label>
+          <NInput v-model:value="createForm.displayName" placeholder="例如：运维工程师" :disabled="creating" />
+        </div>
+        <div class="modal-field">
+          <label>角色 *</label>
+          <NSelect v-model:value="createForm.role" :options="roleOptions" :disabled="creating" />
+        </div>
+        <div class="modal-field">
+          <label>初始密码 *（至少 8 位）</label>
+          <NInput v-model:value="createForm.password" type="password" show-password-on="click" placeholder="请输入不少于 8 位的密码" :disabled="creating" />
+        </div>
+        <div class="modal-field">
+          <label>确认密码 *</label>
+          <NInput v-model:value="createForm.confirmPassword" type="password" show-password-on="click" placeholder="请再次输入密码" :disabled="creating" />
+        </div>
+        <label class="modal-switch-row">
+          <NSwitch v-model:value="createForm.mustChangePassword" size="small" :disabled="creating" />
+          <span>要求用户首次登录时强制修改密码</span>
+        </label>
+        <div class="drawer-footer">
+          <div class="drawer-footer-actions">
+            <NButton size="small" :disabled="creating" @click="createShow = false">取消</NButton>
+            <NButton size="small" type="primary" attr-type="submit" :loading="creating">创建用户</NButton>
+          </div>
+        </div>
+      </form>
+    </NModal>
+
+    <!-- 编辑用户弹窗 -->
+    <NModal
+      v-model:show="editShow"
+      preset="card"
+      :title="`编辑用户 · ${editingUser?.username ?? ''}`"
+      :mask-closable="false"
+      style="width: 440px; max-width: 92vw"
+    >
+      <form class="modal-form" @submit.prevent="submitEdit">
+        <NAlert v-if="editErr" type="error" :bordered="false">{{ editErr }}</NAlert>
+        <NAlert v-if="isSelf(editingUser)" type="info" :bordered="false">
+          当前正在编辑您自己的账号：为防止误锁系统，禁止禁用自身或变更自身角色。
+        </NAlert>
+        <div class="modal-field">
+          <label>显示名称 *</label>
+          <NInput v-model:value="editForm.displayName" placeholder="请输入显示名称" :disabled="editing" />
+        </div>
+        <div class="modal-field">
+          <label>角色 *</label>
+          <NSelect
+            v-model:value="editForm.role"
+            :options="roleOptions"
+            :disabled="editing || isSelf(editingUser)"
+          />
+        </div>
+        <label class="modal-switch-row">
+          <NSwitch v-model:value="editForm.isEnabled" size="small" :disabled="editing || isSelf(editingUser)" />
+          <span>启用该账号（禁用后将立即阻断其访问）</span>
+        </label>
+        <div class="drawer-footer">
+          <div class="drawer-footer-actions">
+            <NButton size="small" :disabled="editing" @click="editShow = false">取消</NButton>
+            <NButton size="small" type="primary" attr-type="submit" :loading="editing">保存修改</NButton>
+          </div>
+        </div>
+      </form>
+    </NModal>
+
+    <!-- 重置密码弹窗 -->
+    <NModal
+      v-model:show="resetShow"
+      preset="card"
+      :title="`重置密码 · ${resettingUser?.username ?? ''}`"
+      :mask-closable="false"
+      style="width: 440px; max-width: 92vw"
+    >
+      <form class="modal-form" @submit.prevent="submitResetPassword">
+        <NAlert v-if="resetErr" type="error" :bordered="false">{{ resetErr }}</NAlert>
+        <NAlert type="warning" :bordered="false">
+          重置密码后，该用户所有既有活跃会话将被立即吊销，需使用新密码重新登录。
+        </NAlert>
+        <div class="modal-field">
+          <label>新密码 *（至少 8 位）</label>
+          <NInput v-model:value="resetForm.newPassword" type="password" show-password-on="click" placeholder="请输入不少于 8 位的新密码" :disabled="resetting" />
+        </div>
+        <div class="modal-field">
+          <label>确认新密码 *</label>
+          <NInput v-model:value="resetForm.confirmPassword" type="password" show-password-on="click" placeholder="请再次输入新密码" :disabled="resetting" />
+        </div>
+        <label class="modal-switch-row">
+          <NSwitch v-model:value="resetForm.mustChangePassword" size="small" :disabled="resetting" />
+          <span>要求该用户下次登录时强制修改密码</span>
+        </label>
+        <div class="drawer-footer">
+          <div class="drawer-footer-actions">
+            <NButton size="small" :disabled="resetting" @click="resetShow = false">取消</NButton>
+            <NButton size="small" type="primary" attr-type="submit" :loading="resetting">确认重置</NButton>
+          </div>
+        </div>
+      </form>
+    </NModal>
+  </div>
+</template>
+
+<style scoped>
+.users-table-card { overflow: hidden; }
+.user-cell { display: inline-flex; align-items: center; gap: 6px; }
+.user-cell__name { font-weight: 600; color: var(--text-primary); }
+.modal-form { display: flex; flex-direction: column; gap: 14px; }
+.modal-field { display: flex; flex-direction: column; gap: 6px; }
+.modal-field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.modal-switch-row { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-primary); cursor: pointer; }
+</style>

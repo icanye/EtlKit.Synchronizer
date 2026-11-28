@@ -12,6 +12,7 @@ import EnvTag from '@/components/common/EnvTag.vue';
 import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
 import { useFormatters } from '@/composables/useFormatters';
 import { RUN_STATUS_META, RUN_STATUS_OPTIONS, isActiveRunStatus } from '@/constants/syncPolicies';
+import { useAuthStore } from '@/stores/auth';
 import { useHealthStore } from '@/stores/health';
 
 /**
@@ -22,7 +23,9 @@ import { useHealthStore } from '@/stores/health';
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const authStore = useAuthStore();
 const healthStore = useHealthStore();
+const canWrite = computed(() => authStore.canWrite);
 const { formatDateTime, formatDuration, formatNumber } = useFormatters();
 
 const loading = ref(false);
@@ -217,7 +220,7 @@ const columns = computed<DataTableColumns<SyncRunSummaryResponse>>(() => [
     title: '操作', key: 'actions', width: 118, fixed: 'right',
     render(row) {
       const runId = row.id ?? '';
-      const canCancel = Boolean(runId) && isActiveRunStatus(row.status);
+      const canCancel = canWrite.value && Boolean(runId) && isActiveRunStatus(row.status);
       return h(NSpace, { size: 6, align: 'center' }, () => [
         h(NButton, { size: 'tiny', quaternary: true, type: 'primary', disabled: !runId, onClick: () => runId && void router.push(`/runs/${runId}`) }, () => '详情'),
         canCancel

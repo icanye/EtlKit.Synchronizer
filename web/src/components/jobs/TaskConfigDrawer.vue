@@ -27,6 +27,8 @@ const props = defineProps<{
   task: UpsertSyncTableTaskRequest | null;
   environmentKey?: string;
   defaultBatchSize?: number;
+  /** 只读角色模式（仅浏览配置与预览 DDL，禁用修改与确定提交） */
+  readonly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -297,17 +299,20 @@ defineExpose({ refreshTargetMetadata });
 <template>
   <!-- 表单抽屉禁止点击遮罩关闭（mask-closable=false），避免误点空白丢失列映射配置 -->
   <NDrawer :show="show" :width="680" placement="right" :mask-closable="false" :close-on-esc="false" @update:show="(v) => emit('update:show', v)" @after-leave="emit('after-leave')">
-    <NDrawerContent :title="draft.id ? '编辑表同步任务' : '添加表同步任务'" closable>
+    <NDrawerContent :title="readonly ? '查看表同步任务' : (draft.id ? '编辑表同步任务' : '添加表同步任务')" closable>
       <div class="drawer-sections">
-        <section class="drawer-sec">
+        <NAlert v-if="readonly" type="info" :bordered="false">
+          当前为只读模式，可查看表映射详情或点击左下角预览目标表 DDL，无法保存修改。
+        </NAlert>
+        <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">1. 源与目标表</h4>
           <div class="grid-2">
-            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :value="draft.sourceDataSourceId || null" :options="dsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
-            <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="!draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
-            <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
-            <div class="field"><label>目标数据源 *</label><NSelect size="small" filterable :value="draft.targetDataSourceId || null" :options="dsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" /></div>
-            <div class="field"><label>目标 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.targetSchema" size="small" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingTarget" :disabled="!draft.targetDataSourceId" aria-label="刷新目标表列表" @click="refreshTargetMetadata"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
-            <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
+            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="dsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
+            <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="readonly || !draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
+            <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
+            <div class="field"><label>目标数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.targetDataSourceId || null" :options="dsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" /></div>
+            <div class="field"><label>目标 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.targetSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingTarget" :disabled="readonly || !draft.targetDataSourceId" aria-label="刷新目标表列表" @click="refreshTargetMetadata"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
+            <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
           </div>
           <div v-if="sourceSchemaInfo" class="meta-pills">
             <NTag size="small" :bordered="false" :type="sourceSchemaInfo.hasPrimaryKey ? 'info' : 'warning'">{{ sourceSchemaInfo.hasPrimaryKey ? `PK: ${(sourceSchemaInfo.primaryKeyColumnNames ?? []).join(', ')}` : '无物理主键' }}</NTag>
@@ -317,62 +322,64 @@ defineExpose({ refreshTargetMetadata });
           </div>
         </section>
 
-        <section class="drawer-sec">
+        <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">2. 同步策略与批次</h4>
           <NAlert v-if="isNoPkLocked" type="warning" :bordered="false">源表无物理主键且未指定逻辑键，已锁定为「全量覆盖」并禁用增量追加与增量合并；指定逻辑键后可解锁。</NAlert>
           <div class="grid-2">
             <div class="field">
               <label>同步模式</label>
-              <NRadioGroup :value="draft.syncMode ?? 'FullOverwrite'" size="small" @update:value="(v: SyncMode) => (draft.syncMode = v)">
-                <NRadioButton v-for="opt in SYNC_MODE_OPTIONS" :key="opt.value" :value="opt.value" :disabled="isNoPkLocked && opt.value !== 'FullOverwrite'">{{ opt.label }}</NRadioButton>
+              <NRadioGroup :value="draft.syncMode ?? 'FullOverwrite'" size="small" :disabled="readonly" @update:value="(v: SyncMode) => (draft.syncMode = v)">
+                <NRadioButton v-for="opt in SYNC_MODE_OPTIONS" :key="opt.value" :value="opt.value" :disabled="readonly || (isNoPkLocked && opt.value !== 'FullOverwrite')">{{ opt.label }}</NRadioButton>
               </NRadioGroup>
               <span v-if="draft.syncMode === 'FullOverwrite'" class="muted-text">采用影子临时表原子置换，中途失败不损毁生产表</span>
             </div>
-            <div class="field"><label>表结构同步策略</label><NSelect v-model:value="draft.schemaSyncPolicy" size="small" :options="schemaPolicyOptions" /></div>
-            <div class="field"><label>逻辑主键列（无物理主键时解锁增量）</label><NSelect v-model:value="draft.logicalKeyColumns" size="small" multiple filterable clearable :options="sourceColumnOptions" placeholder="可选，替代物理主键" /></div>
-            <div class="field"><label>水位线列 {{ draft.syncMode === 'IncrementalAppend' ? '*（增量追加必填）' : '（可选）' }}</label><NSelect v-model:value="draft.watermarkColumn" size="small" filterable clearable :options="sourceColumnOptions" placeholder="如 updated_at / id" :status="draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn ? 'error' : undefined" /></div>
+            <div class="field"><label>表结构同步策略</label><NSelect v-model:value="draft.schemaSyncPolicy" size="small" :disabled="readonly" :options="schemaPolicyOptions" /></div>
+            <div class="field"><label>逻辑主键列（无物理主键时解锁增量）</label><NSelect v-model:value="draft.logicalKeyColumns" size="small" :disabled="readonly" multiple filterable clearable :options="sourceColumnOptions" placeholder="可选，替代物理主键" /></div>
+            <div class="field"><label>水位线列 {{ draft.syncMode === 'IncrementalAppend' ? '*（增量追加必填）' : '（可选）' }}</label><NSelect v-model:value="draft.watermarkColumn" size="small" :disabled="readonly" filterable clearable :options="sourceColumnOptions" placeholder="如 updated_at / id" :status="draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn ? 'error' : undefined" /></div>
           </div>
           <div v-if="draft.id && draft.lastWatermarkValue" class="watermark-bar">
             <span class="muted-text">当前水位线：<code class="mono">{{ draft.lastWatermarkValue }}</code></span>
-            <NSpace :size="6" align="center"><span class="muted-text">保存时重置</span><NSwitch v-model:value="draft.resetWatermark" size="small" /></NSpace>
+            <NSpace v-if="!readonly" :size="6" align="center"><span class="muted-text">保存时重置</span><NSwitch v-model:value="draft.resetWatermark" size="small" /></NSpace>
           </div>
           <div class="grid-2">
             <div class="field">
               <label>单批行数 (BatchSize)</label>
               <NSpace :size="6" align="center" :wrap="true">
-                <NButton v-for="p in BATCH_SIZE_PRESETS" :key="p" size="tiny" :type="!customBatchMode && draft.batchSize === p ? 'primary' : 'default'" :secondary="customBatchMode || draft.batchSize !== p" @click="() => { customBatchMode = false; draft.batchSize = p; }">{{ p }}</NButton>
-                <NButton size="tiny" :type="customBatchMode ? 'primary' : 'default'" :secondary="!customBatchMode" @click="customBatchMode = true">自定义</NButton>
-                <NInputNumber v-if="customBatchMode" v-model:value="draft.batchSize" size="tiny" :min="1" :max="100000" style="width: 92px" />
+                <NButton v-for="p in BATCH_SIZE_PRESETS" :key="p" size="tiny" :disabled="readonly" :type="!customBatchMode && draft.batchSize === p ? 'primary' : 'default'" :secondary="customBatchMode || draft.batchSize !== p" @click="() => { customBatchMode = false; draft.batchSize = p; }">{{ p }}</NButton>
+                <NButton size="tiny" :disabled="readonly" :type="customBatchMode ? 'primary' : 'default'" :secondary="!customBatchMode" @click="customBatchMode = true">自定义</NButton>
+                <NInputNumber v-if="customBatchMode" v-model:value="draft.batchSize" size="tiny" :disabled="readonly" :min="1" :max="100000" style="width: 92px" />
               </NSpace>
             </div>
-            <div class="field"><label>单批内存上限 (MiB，默认 32)</label><NInputNumber v-model:value="maxBatchMiB" size="small" :min="1" :max="256" /></div>
+            <div class="field"><label>单批内存上限 (MiB，默认 32)</label><NInputNumber v-model:value="maxBatchMiB" size="small" :disabled="readonly" :min="1" :max="256" /></div>
           </div>
           <div class="field">
             <label>源表过滤条件（无需写 WHERE，严禁分号/注释/DDL）</label>
-            <NInput v-model:value="draft.parameterizedFilterSql" size="small" class="mono" clearable placeholder="例如：is_deleted = 0 AND tenant_id = 1001" :status="filterSqlError ? 'error' : undefined" />
+            <NInput v-model:value="draft.parameterizedFilterSql" size="small" :disabled="readonly" class="mono" clearable placeholder="例如：is_deleted = 0 AND tenant_id = 1001" :status="filterSqlError ? 'error' : undefined" />
             <span v-if="filterSqlError" class="err-hint">{{ filterSqlError }}</span>
           </div>
           <NCollapse v-model:expanded-names="expandedAdvanced">
             <NCollapseItem title="高级方言兼容策略（Oracle 空串 / 超长高精度数值）" name="advanced">
               <div class="grid-2">
-                <div class="field"><label>Oracle 空字符串策略</label><NSelect v-model:value="draft.oracleEmptyStringPolicy" size="small" :options="oraclePolicyOptions" /></div>
-                <div class="field"><label>高精度数值策略 (&gt;28 位)</label><NSelect v-model:value="draft.highPrecisionNumericPolicy" size="small" :options="highPrecisionOptions" /></div>
+                <div class="field"><label>Oracle 空字符串策略</label><NSelect v-model:value="draft.oracleEmptyStringPolicy" size="small" :disabled="readonly" :options="oraclePolicyOptions" /></div>
+                <div class="field"><label>高精度数值策略 (&gt;28 位)</label><NSelect v-model:value="draft.highPrecisionNumericPolicy" size="small" :disabled="readonly" :options="highPrecisionOptions" /></div>
               </div>
             </NCollapseItem>
           </NCollapse>
         </section>
 
-        <section class="drawer-sec">
+        <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">3. 字段映射与类型覆盖</h4>
-          <ColumnMappingTable :model-value="draft.columnMappings ?? []" :source-columns="sourceSchemaInfo?.columns ?? []" :target-columns="targetSchemaInfo?.columns ?? []" @update:model-value="(v) => (draft.columnMappings = v)" />
+          <div :class="{ 'mapping-readonly': readonly }">
+            <ColumnMappingTable :model-value="draft.columnMappings ?? []" :source-columns="sourceSchemaInfo?.columns ?? []" :target-columns="targetSchemaInfo?.columns ?? []" @update:model-value="(v) => { if (!readonly) draft.columnMappings = v; }" />
+          </div>
         </section>
       </div>
       <template #footer>
         <div class="drawer-footer">
           <NButton size="small" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl', buildPlanRequest())"><template #icon><FileCode2 :size="14" /></template>预览目标表 DDL</NButton>
           <div class="drawer-footer-actions">
-            <NButton size="small" @click="emit('update:show', false)">取消</NButton>
-            <NButton size="small" type="primary" :disabled="Boolean(filterSqlError)" @click="handleConfirm">确定</NButton>
+            <NButton size="small" @click="emit('update:show', false)">{{ readonly ? '关闭' : '取消' }}</NButton>
+            <NButton v-if="!readonly" size="small" type="primary" :disabled="Boolean(filterSqlError)" @click="handleConfirm">确定</NButton>
           </div>
         </div>
       </template>
@@ -389,4 +396,5 @@ defineExpose({ refreshTargetMetadata });
 .meta-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--bg-surface-muted); border: 1px solid var(--border-color); }
 .watermark-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-radius: var(--radius-md); background-color: var(--status-warning-bg); color: var(--status-warning-fg); font-size: 12px; }
 .err-hint { font-size: 12px; color: var(--status-error-fg); }
+.mapping-readonly { pointer-events: none; opacity: 0.85; }
 </style>

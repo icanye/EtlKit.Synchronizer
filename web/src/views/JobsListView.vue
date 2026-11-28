@@ -2,13 +2,14 @@
 import { computed, h, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
-  NButton, NDataTable, NEmpty, NInput, NPopover, NSelect, NSpace, NSwitch, NTooltip,
+  NAlert, NButton, NDataTable, NEmpty, NInput, NPopover, NSelect, NSpace, NSwitch, NTooltip,
   type DataTableColumns, useDialog, useMessage,
 } from 'naive-ui';
-import { ChevronDown, History, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
+import { ChevronDown, Eye, History, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { SyncJobSummaryResponse } from '@/api/types';
 import { formatDateTime, formatRelativeTime } from '@/composables/useFormatters';
+import { useAuthStore } from '@/stores/auth';
 import { useEnvironmentStore } from '@/stores/environments';
 import { useHealthStore } from '@/stores/health';
 import EnvTag from '@/components/common/EnvTag.vue';
@@ -22,8 +23,10 @@ import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
+const authStore = useAuthStore();
 const envStore = useEnvironmentStore();
 const healthStore = useHealthStore();
+const canWrite = computed(() => authStore.canWrite);
 
 const jobs = ref<SyncJobSummaryResponse[]>([]);
 const loading = ref(false);
@@ -206,24 +209,30 @@ const columns = computed<DataTableColumns<SyncJobSummaryResponse>>(() => [
     key: 'isEnabled',
     width: 62,
     align: 'center',
-    render: (row) => h(NSwitch, { size: 'small', value: Boolean(row.isEnabled), loading: togglingId.value === row.id, onUpdateValue: (v: boolean) => handleToggleEnabled(row, v) }),
+    render: (row) => h(NSwitch, { size: 'small', value: Boolean(row.isEnabled), disabled: !canWrite.value, loading: togglingId.value === row.id, onUpdateValue: (v: boolean) => handleToggleEnabled(row, v) }),
   },
   {
     title: '操作',
     key: 'actions',
-    width: 256,
+    width: canWrite.value ? 256 : 132,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 2, wrap: false, align: 'center', class: 'ops-row' }, {
-        default: () => [
-          renderTriggerAction(row),
-          h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
-          h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' }),
-          h(NTooltip, { disabled: !row.isRunning }, {
-            trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', class: 'op-btn', disabled: Boolean(row.isRunning), onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 12 }), default: () => '删除' }),
-            default: () => '作业运行中，请先取消活跃运行后再删除',
-          }),
-        ],
+        default: () =>
+          canWrite.value
+            ? [
+                renderTriggerAction(row),
+                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
+                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' }),
+                h(NTooltip, { disabled: !row.isRunning }, {
+                  trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', class: 'op-btn', disabled: Boolean(row.isRunning), onClick: () => confirmDelete(row) }, { icon: () => h(Trash2, { size: 12 }), default: () => '删除' }),
+                  default: () => '作业运行中，请先取消活跃运行后再删除',
+                }),
+              ]
+            : [
+                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => router.push({ path: '/runs', query: { jobId: row.id } }) }, { icon: () => h(History, { size: 12 }), default: () => '历史' }),
+                h(NButton, { size: 'tiny', quaternary: true, class: 'op-btn', onClick: () => row.id && router.push(`/jobs/${row.id}/edit`) }, { icon: () => h(Eye, { size: 12 }), default: () => '查看' }),
+              ],
       }),
   },
 ]);
@@ -235,6 +244,10 @@ onMounted(async () => {
 
 <template>
   <div class="page-container">
+    <NAlert v-if="!canWrite" type="info" :bordered="false">
+      当前为只读角色（Viewer），仅支持浏览同步作业配置、预览目标表 DDL 与查看运行历史，无法新建、启停、触发或删除作业。
+    </NAlert>
+
     <div class="page-toolbar">
       <div class="page-toolbar-group">
         <NInput v-model:value="keyword" size="small" clearable placeholder="搜索作业名称或描述..." style="width: 240px">
@@ -246,7 +259,7 @@ onMounted(async () => {
           刷新
         </NButton>
       </div>
-      <div class="page-toolbar-group">
+      <div v-if="canWrite" class="page-toolbar-group">
         <NButton size="small" type="primary" @click="router.push('/jobs/new')">
           <template #icon><Plus :size="15" /></template>
           新建作业
@@ -258,8 +271,8 @@ onMounted(async () => {
       <!-- 7 列总最小宽 ~942px，1440px 桌面端免滚动完整展示，窄屏通过 scroll-x=960 与右侧固定操作列防裁切 -->
       <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''" :bordered="false" size="small" :scroll-x="960">
         <template #empty>
-          <NEmpty description="暂无同步作业，点击右上角创建首个 5×5 数据同步任务">
-            <template #extra><NButton size="small" type="primary" @click="router.push('/jobs/new')">新建作业</NButton></template>
+          <NEmpty :description="canWrite ? '暂无同步作业，点击右上角创建首个 5×5 数据同步任务' : '暂无同步作业'">
+            <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="router.push('/jobs/new')">新建作业</NButton></template>
           </NEmpty>
         </template>
       </NDataTable>

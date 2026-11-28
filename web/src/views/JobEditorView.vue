@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { NButton, NEmpty, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
+import { NAlert, NButton, NEmpty, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
 import { ArrowLeft, Play, Plus, Save } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type { SchemaPlanRequest, SyncJobDetailResponse, SyncTableTask, UpsertSyncJobRequest, UpsertSyncTableTaskRequest } from '@/api/types';
 import { CRON_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES, TIMEZONE_OPTIONS } from '@/constants/syncPolicies';
+import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import { useEnvironmentStore } from '@/stores/environments';
 import { useHealthStore } from '@/stores/health';
@@ -23,10 +24,12 @@ interface EditorTaskEntry {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const authStore = useAuthStore();
 const envStore = useEnvironmentStore();
 const dsStore = useDataSourceStore();
 const healthStore = useHealthStore();
 const uiStore = useUiStore();
+const canWrite = computed(() => authStore.canWrite);
 
 const timezoneOptions = [...TIMEZONE_OPTIONS];
 const jobId = computed(() => (typeof route.params.id === 'string' ? route.params.id : null));
@@ -329,12 +332,16 @@ onUnmounted(() => {
 
 <template>
   <div class="page-container">
+    <NAlert v-if="!canWrite" type="info" :bordered="false">
+      当前为只读角色（Viewer），仅可查看作业编排、表任务详情与预览目标表 DDL，无法保存修改或触发运行。
+    </NAlert>
+
     <div class="page-toolbar">
       <div class="page-toolbar-group">
         <NButton size="small" quaternary @click="router.push('/jobs')"><template #icon><ArrowLeft :size="15" /></template>返回列表</NButton>
-        <h2 class="editor-title">{{ isEditMode ? '编辑作业' : '新建同步作业' }}</h2>
+        <h2 class="editor-title">{{ isEditMode ? (canWrite ? '编辑作业' : '作业详情') : '新建同步作业' }}</h2>
       </div>
-      <div class="page-toolbar-group">
+      <div v-if="canWrite" class="page-toolbar-group">
         <NButton size="small" secondary :loading="saving" :disabled="triggering || loading || Boolean(loadError)" @click="saveJob(false)"><template #icon><Save :size="14" /></template>保存</NButton>
         <NButton size="small" type="primary" :loading="triggering" :disabled="saving || loading || Boolean(loadError)" @click="saveJob(true)"><template #icon><Play :size="14" /></template>保存并触发</NButton>
       </div>
@@ -355,24 +362,24 @@ onUnmounted(() => {
       <div v-else class="editor-body">
         <div class="surface-card config-card">
           <div class="config-grid">
-            <div class="field"><label>作业名称 *</label><NInput v-model:value="form.name" size="small" placeholder="例如：订单中心 SQLServer → Doris" /></div>
-            <div class="field"><label>运行环境 *</label><NSelect v-model:value="form.environmentKey" size="small" :options="envOptions" placeholder="选择环境" /></div>
-            <div class="field config-span-2"><label>作业描述</label><NInput v-model:value="form.description" size="small" placeholder="简述同步范围或业务用途（选填）" /></div>
+            <div class="field"><label>作业名称 *</label><NInput v-model:value="form.name" size="small" :disabled="!canWrite" placeholder="例如：订单中心 SQLServer → Doris" /></div>
+            <div class="field"><label>运行环境 *</label><NSelect v-model:value="form.environmentKey" size="small" :disabled="!canWrite" :options="envOptions" placeholder="选择环境" /></div>
+            <div class="field config-span-2"><label>作业描述</label><NInput v-model:value="form.description" size="small" :disabled="!canWrite" placeholder="简述同步范围或业务用途（选填）" /></div>
             <div class="field">
               <label>Cron 表达式（留空手动触发）</label>
-              <NInput v-model:value="form.cronExpression" size="small" class="mono" clearable placeholder="5/6 段 Cron，如 */5 * * * *" />
-              <div class="cron-chips">
+              <NInput v-model:value="form.cronExpression" size="small" :disabled="!canWrite" class="mono" clearable placeholder="5/6 段 Cron，如 */5 * * * *" />
+              <div v-if="canWrite" class="cron-chips">
                 <button v-for="p in CRON_PRESETS" :key="p.value" type="button" class="cron-chip mono" @click="form.cronExpression = p.value">{{ p.value }} · {{ p.label }}</button>
               </div>
             </div>
-            <div class="field"><label>调度时区</label><NSelect v-model:value="form.timeZoneId" size="small" filterable tag :options="timezoneOptions" /></div>
-            <div class="field"><label>表级最大并发数</label><NInputNumber v-model:value="form.maxParallelTables" size="small" :min="1" :max="64" @update:value="manualParallelOverride = true" /></div>
-            <div class="field"><label>单表失败重试次数 (0..10)</label><NInputNumber v-model:value="form.maxRetryAttempts" size="small" :min="0" :max="10" /></div>
+            <div class="field"><label>调度时区</label><NSelect v-model:value="form.timeZoneId" size="small" :disabled="!canWrite" filterable tag :options="timezoneOptions" /></div>
+            <div class="field"><label>表级最大并发数</label><NInputNumber v-model:value="form.maxParallelTables" size="small" :disabled="!canWrite" :min="1" :max="64" @update:value="manualParallelOverride = true" /></div>
+            <div class="field"><label>单表失败重试次数 (0..10)</label><NInputNumber v-model:value="form.maxRetryAttempts" size="small" :disabled="!canWrite" :min="0" :max="10" /></div>
           </div>
           <div class="config-switches">
             <NSpace :size="18" align="center">
-              <label class="switch-label"><NSwitch v-model:value="form.isEnabled" size="small" /><span>启用定时调度</span></label>
-              <label class="switch-label"><NSwitch v-model:value="form.continueOnStageFailure" size="small" /><span>阶段失败后继续执行后续阶段</span></label>
+              <label class="switch-label"><NSwitch v-model:value="form.isEnabled" size="small" :disabled="!canWrite" /><span>启用定时调度</span></label>
+              <label class="switch-label"><NSwitch v-model:value="form.continueOnStageFailure" size="small" :disabled="!canWrite" /><span>阶段失败后继续执行后续阶段</span></label>
             </NSpace>
           </div>
         </div>
@@ -384,20 +391,23 @@ onUnmounted(() => {
                 <NTag size="small" type="info" :bordered="false" class="mono">Stage {{ stage }} · 并行</NTag>
                 <span class="muted-text tabular-nums">{{ tasksInStage(stage).length }} 张表</span>
               </div>
-              <NButton size="tiny" secondary type="primary" @click="openNewTask(stage)"><template #icon><Plus :size="13" /></template>添加表</NButton>
+              <NButton v-if="canWrite" size="tiny" secondary type="primary" @click="openNewTask(stage)"><template #icon><Plus :size="13" /></template>添加表</NButton>
             </div>
             <div class="stage-lane__body">
-              <div v-if="tasksInStage(stage).length === 0" class="stage-lane__empty muted-text">当前阶段暂无表任务，点击右上角「+ 添加表」配置源/目标映射。</div>
+              <div v-if="tasksInStage(stage).length === 0" class="stage-lane__empty muted-text">
+                {{ canWrite ? '当前阶段暂无表任务，点击右上角「+ 添加表」配置源/目标映射。' : '当前阶段暂无表任务。' }}
+              </div>
               <StageTaskCard
                 v-for="entry in tasksInStage(stage)" :key="entry.clientKey" :task="entry.data" :stage-number="stage"
                 :source-ds="dsStore.byId(entry.data.sourceDataSourceId)" :target-ds="dsStore.byId(entry.data.targetDataSourceId)"
+                :readonly="!canWrite"
                 @edit="openEditTask(entry)" @preview-ddl="openSchemaPreviewFromTask(entry.data)"
                 @clone="cloneTask(entry)" @delete="tasks = tasks.filter((t) => t.clientKey !== entry.clientKey)"
                 @toggle-enabled="(v) => (entry.data.isEnabled = v)" @move-stage="(d) => moveTaskStage(entry, d)"
               />
             </div>
           </div>
-          <NButton size="small" dashed block @click="addNextStage"><template #icon><Plus :size="14" /></template>新增下一阶段 (Stage {{ (stageNumbers[stageNumbers.length - 1] ?? 1) + 1 }})</NButton>
+          <NButton v-if="canWrite" size="small" dashed block @click="addNextStage"><template #icon><Plus :size="14" /></template>新增下一阶段 (Stage {{ (stageNumbers[stageNumbers.length - 1] ?? 1) + 1 }})</NButton>
         </div>
       </div>
     </NSpin>
@@ -410,6 +420,7 @@ onUnmounted(() => {
       :task="drawerTaskDraft"
       :environment-key="form.environmentKey"
       :default-batch-size="currentEnvBatchSize"
+      :readonly="!canWrite"
       @save="handleDrawerSave"
       @preview-ddl="openSchemaModal"
       @after-leave="handleTaskDrawerAfterLeave"

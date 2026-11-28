@@ -16,13 +16,14 @@
 | **UI 组件库 (D1)** | **`Naive UI`** | 原生 TypeScript，`NDataTable` / `NDrawer` / `NModal` / `NCode` / `NLog` 与原生 Light/Dark 令牌完美契合 |
 | **默认主题 (D2)** | **浅色默认 + 顶栏一键暗黑切换** | 1px 清晰网格线，技术数值统一 `JetBrains Mono` + `tabular-nums` |
 | **原型流程 (D3)** | **Google Stitch MCP 6 屏终稿确认后再编码** | 完整覆盖所有唯一页面与浮层模式，零冗余 |
-| **轻量化边界 (D4)** | **纯轻量纯中文、零衍生虚构功能** | 无 ECharts、无重型 Cron 插件、无自由连线画布、无虚假登录/用户头像 |
+| **轻量化边界 (D4)** | **纯轻量纯中文 + 原生 Bearer 认证与三角色 RBAC** | 无 ECharts、无重型 Cron 插件、无自由连线画布；内置首次部署管理员引导、Bearer 令牌鉴权与 `Admin` / `Operator` / `Viewer` 权限管控 |
 
 ### 后端强约束（客户端层硬性落地）
-1. **HTTP 动词铁律（仅限 `GET` / `POST`）**：`src/api/client.ts` 中间件断言拒绝非 `GET`/`POST` 方法，更新、删除、启停、取消统一调用 `/update`、`/delete`、`/enabled`、`/cancel`（与后端 `FrontendCors` 策略 `GET, POST, OPTIONS` 一致）。
-2. **开发代理与端口对齐**：依据 `launchSettings.json`（`https://localhost:54920;http://localhost:54921`），`vite.config.ts` 将 `/api`、`/openapi`、`/scalar`、`/health` 代理至 `process.env.VITE_API_TARGET ?? 'http://localhost:54921'`；`npm run api:gen` 默认指向 `http://localhost:54921/openapi/v1.json`。
-3. **空值省略兼容 (`JsonIgnoreCondition.WhenWritingNull`)**：后端响应 JSON 会省略所有 `null` 属性，前端统一按 `undefined` 安全读取（使用 `?.` 与 `??`）。
-4. **RFC 9457 `ProblemDetails` 统一错误拦截**：解析 `{ type?, title?, status?, detail? }`，按 `400`（参数/校验/缺 `${VAR}`）、`404`（资源不存在）、`409`（重名/被引用/同作业运行中/破坏性 DDL 阻断）、`502`/`504`（数据库连通或超时，已脱敏）、`500`（简洁错误摘要）分层提示，严禁展示原始堆栈。
+1. **HTTP 动词铁律（仅限 `GET` / `POST`）**：`src/api/client.ts` 中间件断言拒绝非 `GET`/`POST` 方法，更新、删除、启停、取消、重置密码统一调用 `/update`、`/delete`、`/enabled`、`/cancel`、`/reset-password`（与后端 `FrontendCors` 策略 `GET, POST, OPTIONS` 一致）。
+2. **Bearer 身份认证与 401 去重拦截**：`src/api/client.ts` 的 `authMiddleware` 自动附加 `Authorization: Bearer <token>`（`localStorage` key `etlkit.auth.token`）；遇到非 `/api/auth/login`、`/api/auth/setup`、`/api/auth/change-password`、`/api/auth/logout` 的 `401` 响应时，去重清空本地会话与业务 Store 缓存、停止健康轮询并重定向至 `/login?redirect=<当前路径>`，仅弹出单次过期提示。
+3. **开发代理与端口对齐**：依据 `launchSettings.json`（`https://localhost:54920;http://localhost:54921`），`vite.config.ts` 将 `/api`、`/openapi`、`/scalar`、`/health` 代理至 `process.env.VITE_API_TARGET ?? 'http://localhost:54921'`；`npm run api:gen` 默认指向 `http://localhost:54921/openapi/v1.json`。
+4. **空值省略兼容 (`JsonIgnoreCondition.WhenWritingNull`)**：后端响应 JSON 会省略所有 `null` 属性，前端统一按 `undefined` 安全读取（使用 `?.` 与 `??`）。
+5. **RFC 9457 `ProblemDetails` 统一错误拦截**：解析 `{ type?, title?, status?, detail? }`，按 `400`（参数/校验/缺 `${VAR}`）、`401`（凭据错误或会话过期）、`403`（权限不足）、`404`（资源不存在）、`409`（重名/被引用/同作业运行中/破坏性 DDL 阻断/保护最后管理员）、`429`（登录频控锁定）、`502`/`504`（数据库连通或超时，已脱敏）、`500`（简洁错误摘要）分层提示，严禁展示原始堆栈。
 
 ---
 
@@ -48,14 +49,16 @@ flowchart LR
 
 | 路由路径 | 页面组件 | 上游入口 | 下游跳转 / 浮层 |
 | :--- | :--- | :--- | :--- |
+| `/login` | `LoginView.vue` | 未认证拦截重定向 / 退出登录（`public`, `standalone`，不挂载 `AppShell`） | 首次部署管理员初始化或登录后跳转 `redirect` 或 `/jobs` |
 | `/` | 重定向至 `/jobs` | 默认进入控制台 | — |
-| `/jobs` | `JobsListView.vue` | 侧边栏 `同步作业` | `+ 新建` → `/jobs/new`；`编辑` → `/jobs/:id/edit`；`触发(202)` / 点击 `lastRunStatus` → `/runs/:runId`；`历史` → `/runs?jobId=:id` |
-| `/jobs/new` | `JobEditorView.vue` | `/jobs` 新建按钮 | `TaskConfigDrawer`、`SchemaPlanModal`；保存成功 → `/jobs/:id/edit` 或 `/jobs` |
-| `/jobs/:id/edit` | `JobEditorView.vue` | `/jobs` 编辑、`/runs/:runId` 作业名链接 | `TaskConfigDrawer`、`SchemaPlanModal`、`立即触发` → `/runs/:runId` |
-| `/runs` | `RunsMonitorView.vue` | 侧边栏 `运行监控`、`/jobs` 历史按钮、顶栏健康点 | 点击行 / `详情` → `/runs/:runId` |
-| `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit` |
-| `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源` | `DataSourceFormDrawer`（新建 / 编辑 / 保存前测通）、已保存环境测通弹窗 |
-| `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置` | 左主右从内联编辑（无多余二级页面） |
+| `/jobs` | `JobsListView.vue` | 侧边栏 `同步作业` | `+ 新建`（需写权限）→ `/jobs/new`；`编辑/查看` → `/jobs/:id/edit`；`触发(202)` / 点击 `lastRunStatus` → `/runs/:runId`；`历史` → `/runs?jobId=:id` |
+| `/jobs/new` | `JobEditorView.vue` | `/jobs` 新建按钮（`requiresWrite`，`Viewer` 拦截回 `/jobs`） | `TaskConfigDrawer`、`SchemaPlanModal`；保存成功 → `/jobs/:id/edit` |
+| `/jobs/:id/edit` | `JobEditorView.vue` | `/jobs` 编辑/查看、`/runs/:runId` 作业名链接 | `TaskConfigDrawer`（`Viewer` 只读查看）、`SchemaPlanModal`（`Viewer` 仅预览 DDL）、`立即触发` → `/runs/:runId` |
+| `/runs` | `RunsMonitorView.vue` | 侧边栏 `运行监控`、`/jobs` 历史按钮、顶栏健康点 | 点击行 / `详情` → `/runs/:runId`（`Viewer` 隐藏取消按钮） |
+| `/runs/:runId` | `RunDetailView.vue` | `/runs` 列表、`/jobs` 触发或最近状态 | `DiagnosticDrawer`（表级或运行级）；点击作业名 → `/jobs/:syncJobId/edit`（`Viewer` 隐藏取消运行按钮） |
+| `/datasources` | `DataSourcesView.vue` | 侧边栏 `数据源` | `DataSourceFormDrawer`（需写权限）、已保存环境测通弹窗（`Viewer` 只读浏览） |
+| `/environments` | `EnvironmentsView.vue` | 侧边栏 `环境配置` | 左主右从内联编辑（`Viewer` 只读浏览与 `${KEY}` 复制） |
+| `/users` | `UsersView.vue` | 侧边栏 `用户管理`（`requiresAdmin`，仅 `Admin` 可见与访问） | 新建用户 / 编辑角色状态 / 重置密码弹窗与删除二次确认 |
 
 ---
 
@@ -63,22 +66,25 @@ flowchart LR
 
 所有 6 个页面与 4 类浮层必须严格执行以下统一规则，消除任何跨页漂移：
 
-### 3.1 全局唯一壳层 (`AppShell.vue`)
+### 3.1 全局唯一壳层 (`AppRoot.vue` + `AppShell.vue`)
+- **未认证零泄漏隔离 (`AppRoot.vue`)**：当 `route.meta.standalone === true`（如 `/login`）时直接渲染 `<RouterView />`；未完成会话验证前仅渲染轻量居中加载态，绝不提前挂载 `AppShell`，彻底杜绝未登录状态下侧边栏闪烁与业务 API（`/health`、`/api/environments`、`/api/datasources`）偷跑请求。
 - **左侧固定导航栏 (`200px`)**：
   - 顶部标识：无衬线加粗 `EtlKit.Synchronizer`（**禁止衬线字体、禁止版本号徽章**）；
-  - 严格 **4 个一级菜单**（顺序固定）：
+  - 基础 **4 个一级菜单** + **`Admin` 专属第 5 项**：
     1. `同步作业` (`/jobs`)
     2. `运行监控` (`/runs`，当 `health.activeRuns > 0` 时右侧显示实心 `#0F62FE` 蓝底白字胶囊数字，为 `0` 时隐藏）
     3. `数据源` (`/datasources`)
     4. `环境配置` (`/environments`)
-  - **底部完全留空**（禁止版本文案、禁止假用户卡片）。
+    5. `用户管理` (`/users`，仅 `authStore.isAdmin === true` 时展示)
+  - **底部完全留空**（禁止版本文案）。
 - **顶部栏 (`48px`)**：
   - 左侧：当前页标题或两级面包屑（如 `环境配置`、`同步作业 / 订单中心 SQLServer → Doris`、`运行监控 / 运行详情 #a84f2c19`）；
-  - 右侧：严格 **4 个真实控件**（**严禁出现用户头像图标**）：
+  - 右侧 **5 个真实控件**：
     1. 全局环境选择器（来自 `GET /api/environments`，如 `Prod` 红点 / `Test` 琥珀点 / `Dev` 蓝点）；
     2. 后端健康状态点（来自 `GET /health` 每 `15s` 探针：绿点 `API 在线` / 红点 `API 离线`，点击跳转 `/runs?status=Running`）；
     3. `API 文档` 外链按钮（新标签页打开 `/scalar/v1`）；
-    4. 浅色 / 暗黑主题切换图标按钮。
+    4. 浅色 / 暗黑主题切换图标按钮；
+    5. 紧凑当前用户菜单（显示名/用户名 + 角色标签 `管理员`/`运维`/`只读`），下拉提供“修改密码”与“退出登录”；若 `authStore.mustChangePassword === true`，自动弹出不可关闭的 `ChangePasswordModal.vue` 强制改密。
 
 ### 3.2 色彩、徽章与文案统一规范
 - **基础色（浅色默认 / 暗黑可选）**：画布 `#F6F8FA` / `#0D1117`、面板 `#FFFFFF` / `#161B22`、表头 `#F0F3F6` / `#1F2630`、边框 `#E2E8F0` / `#30363D`、主色 `#0F62FE` / `#4589FF`、主/次文字 `#0F172A` & `#475569` / `#E6EDF3` & `#8B949E`、SQL 与日志深底 `#0F172A` / `#090D13`。
@@ -134,7 +140,18 @@ flowchart LR
 | | `POST` | `/api/jobs/{id}/trigger` | `?environmentKey=` 或可选 `requestBody` | `JobsListView` / `JobEditorView` 立即触发（返回 `202` + `SyncRunSummaryResponse` 直达 `/runs/:id`） |
 | 运行 (3) | `GET` | `/api/runs` | `?jobId=&status=&page=&pageSize=` | `RunsMonitorView` 分页查询历史（`PagedRunsResponse`，`pageSize` 钳制 `1..200`） |
 | | `GET` | `/api/runs/{runId}` | path `runId` | `RunDetailView` 详情与活跃态 `2s` 串行轮询（含运行级与表级日志） |
-| | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（解析 `CancelRunResponse`） |
+| | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（解析 `CancelRunResponse`，`Viewer` 隐藏） |
+| 认证 (6) | `GET` | `/api/auth/bootstrap-status` | — | `useAuthStore.ensureSessionChecked()` 首次启动探测是否已初始化管理员 |
+| | `POST` | `/api/auth/setup` | `SetupInitialAdminRequest` | `LoginView` 首次部署创建首个 `Admin` 账号并签发 Token（`201`） |
+| | `POST` | `/api/auth/login` | `AuthLoginRequest` | `LoginView` 账号密码登录并签发 Bearer Token（处理 `401` / `429`） |
+| | `POST` | `/api/auth/logout` | — | `AppShell` 退出登录，吊销后端令牌并清空本地环境/数据源缓存与停止健康轮询 |
+| | `GET` | `/api/auth/me` | — | `useAuthStore.ensureSessionChecked()` 校验既有 Token 并恢复当前用户信息与角色 |
+| | `POST` | `/api/auth/change-password` | `ChangePasswordRequest` | `ChangePasswordModal` 主动或强制修改密码并轮换 Bearer 令牌 |
+| 用户 (5) | `GET` | `/api/users` | — | `UsersView`（仅 `Admin`）加载系统用户列表 |
+| | `POST` | `/api/users` | `CreateUserRequest` | `UsersView` 新建系统用户并指定 `UserRole` 与 `mustChangePassword`（`201`） |
+| | `POST` | `/api/users/{id}/update` | `UpdateUserRequest` | `UsersView` 更新显示名称、角色与启用状态（前端禁改当前自身角色/启用状态） |
+| | `POST` | `/api/users/{id}/reset-password` | `ResetUserPasswordRequest` | `UsersView` 重置目标用户密码并强制吊销旧会话（`204`） |
+| | `POST` | `/api/users/{id}/delete` | — | `UsersView` 删除用户（前端禁用当前自身删除，配合后端保护最后一个管理员，`204`） |
 
 ---
 
@@ -222,6 +239,16 @@ flowchart LR
   - **表级明细表 (`tableLogs`)**：全宽不挤压展示 `Stage`、`源表 → 目标表`、`模式`、`状态`、`重试 (attemptCount)`、`读 / 写行数 (batchesProcessed 悬浮)`、`推进水位线 (newWatermarkValue)`、`自增校准 (autoIncrementReseededTo)`、`诊断` 按钮。
   - **诊断日志抽屉 (`DiagnosticDrawer.vue`, `480px` 全视口遮罩)**：仅展示真实 `errorSummary` 与最多 `8 KB` 的 `diagnosticExcerpt`（`#0F172A` 等宽面板 + `自动换行` / `复制` / `导出 .log`）。
 
+### 5.5 身份认证、强制改密与三角色权限管控 (`LoginView.vue` + `ChangePasswordModal.vue` + `UsersView.vue`)
+- **独立认证页 (`/login`)**：不挂载 `AppShell`，提供浅色/暗黑切换按钮；自动探测 `GET /api/auth/bootstrap-status`：
+  - `isInitialized === false`：展示“首次部署 · 初始化管理员账号”表单（默认用户名 `admin`、显示名称、密码 `>= 8` 位、确认密码），提交后自动登录跳转 `/jobs`；
+  - `isInitialized === true`：展示标准登录表单，支持回车提交，清晰呈现 `401` 凭据/禁用提示与 `429` 登录频控锁定提示；
+  - 后端离线时展示错误提示与“重新检测服务状态”按钮。
+- **强制改密弹窗 (`ChangePasswordModal.vue`)**：当 `authStore.mustChangePassword === true` 时以不可关闭模式（禁遮罩、禁 ESC、禁关闭按钮）强制弹出，修改成功后自动轮换 Bearer Token 并解除限制（同步提供“退出登录”以便切换账号）。
+- **用户管理 (`/users`，仅 `Admin`)**：支持用户名/显示名检索、按角色筛选、新建用户、编辑显示名/角色/启用状态、重置密码与删除确认；对当前登录自身账号禁用删除、禁用与角色变更按钮，配合后端保护最后一个管理员。
+- **只读角色 (`Viewer`，`!authStore.canWrite`) 全局防呆**：
+  - `EnvironmentsView`、`DataSourcesView`、`JobsListView`、`JobEditorView`（含 `StageTaskCard`、`TaskConfigDrawer`）、`RunsMonitorView`、`RunDetailView`、`SchemaPlanModal` 统一隐藏或禁用新建/编辑/保存/删除/测通/启停/触发/取消/执行 DDL 等全部写操作按钮，并呈现简洁的只读提示，同时完整保留配置浏览、`${KEY}` 复制、Schema DDL 预览与 8 KB 诊断日志查看能力。
+
 ---
 
 ## 6. 安全与数据一致性护栏对照表 (`AGENTS.md` §3 & §4)
@@ -255,39 +282,49 @@ web/
     ├── main.ts
     ├── App.vue
     ├── api/
+    │   ├── authToken.ts                     # Bearer Token 本地持久化存取器（etlkit.auth.token）
     │   ├── schema.d.ts                      # openapi-typescript 自动生成（严禁手改）
     │   ├── types.ts                         # 从 schema.d.ts 派生的 DTO/枚举别名（零手写重复 DTO）
-    │   ├── problemDetails.ts                # RFC 9457 ProblemDetails 解析与脱敏错误文案
-    │   └── client.ts                        # openapi-fetch + GET/POST 断言 + 全局错误通知
+    │   ├── problemDetails.ts                # RFC 9457 ProblemDetails 解析与脱敏错误文案（含 401/403/429）
+    │   └── client.ts                        # openapi-fetch + GET/POST 断言 + Bearer 认证与 401 拦截中间件
     ├── styles/
     │   ├── tokens.css                       # 浅色/暗黑 Design System CSS 令牌与 tabular-nums 规范
     │   └── layout.css                       # 200px 侧边栏、48px 顶栏、防裁切表格与抽屉布局样式
     ├── theme/
     │   └── naiveTheme.ts                    # Naive UI 浅色/暗黑 GlobalThemeOverrides 映射
     ├── constants/
+    │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、参数白/黑名单
     │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、Oracle/高精度策略与过滤 SQL 预检
+    ├── utils/
+    │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
     ├── composables/
     │   ├── useAdaptivePolling.ts            # 2s 串行轮询 + 后台降频 + 终态自动停止
     │   ├── useClipboard.ts                  # 一键复制与提示封装
     │   └── useFormatters.ts                 # 时间、千分位数值、耗时与相对心跳格式化
     ├── router/
-    │   └── index.ts                         # 6 视图路由（/ 重定向至 /jobs）
+    │   └── index.ts                         # 路由表与认证/RBAC 全局守卫（/login、/users、requiresAdmin/Write）
     ├── stores/
+    │   ├── auth.ts                          # Bearer 会话、bootstrap-status、三角色派生与跨 Store 清理
     │   ├── health.ts                        # /health 15s 轮询与 activeRuns
     │   ├── environments.ts                  # 环境列表与全局当前 environmentKey
     │   ├── datasources.ts                   # 数据源缓存与按引擎统计
     │   └── ui.ts                            # 浅色/暗黑主题与表格密度
     ├── layout/
-    │   └── AppShell.vue                     # 200px 4 项纯文字空底侧边栏 + 48px 无头像顶栏
+    │   ├── AppRoot.vue                      # standalone 独立路由与认证后壳层分发器（含 401 回调绑定）
+    │   └── AppShell.vue                     # 200px 侧边栏（Admin 含用户管理）+ 48px 顶栏（含紧凑用户菜单）
     ├── views/
+    │   ├── LoginView.vue                    # /login 首次部署管理员初始化与账号登录页
     │   ├── EnvironmentsView.vue             # /environments
     │   ├── DataSourcesView.vue              # /datasources
     │   ├── JobsListView.vue                 # /jobs (默认首页)
     │   ├── JobEditorView.vue                # /jobs/new & /jobs/:id/edit
     │   ├── RunsMonitorView.vue              # /runs
-    │   └── RunDetailView.vue                # /runs/:runId
+    │   ├── RunDetailView.vue                # /runs/:runId
+    │   └── UsersView.vue                    # /users 系统用户与三角色权限管理页（仅 Admin）
     └── components/
+        ├── auth/
+        │   └── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
         ├── common/
         │   ├── CodeViewer.vue               # 等宽 SQL / 日志查看器（换行/复制/导出 .log）
         │   ├── EngineBadge.vue              # 5 库统一引擎徽章

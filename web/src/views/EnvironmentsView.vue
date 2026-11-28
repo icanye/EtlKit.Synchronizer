@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
-import { NButton, NEmpty, NInput, NInputNumber, NSpin, useDialog, useMessage } from 'naive-ui';
+import { NAlert, NButton, NEmpty, NInput, NInputNumber, NSpin, useDialog, useMessage } from 'naive-ui';
 import { Plus, Save, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { EnvironmentResponse, UpsertEnvironmentRequest } from '@/api/types';
+import { useAuthStore } from '@/stores/auth';
 import { useEnvironmentStore } from '@/stores/environments';
 import EnvTag from '@/components/common/EnvTag.vue';
 import KeyValueTable from '@/components/common/KeyValueTable.vue';
@@ -18,7 +19,9 @@ const VAR_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const message = useMessage();
 const dialog = useDialog();
+const authStore = useAuthStore();
 const envStore = useEnvironmentStore();
+const canWrite = computed(() => authStore.canWrite);
 
 const mode = ref<'edit' | 'create'>('edit');
 const selectedKey = ref('');
@@ -157,7 +160,7 @@ onMounted(async () => {
     if (disposed) return;
     const preferred = envStore.byKey(envStore.currentEnvironmentKey)?.key ?? envStore.items[0]?.key;
     if (preferred) await selectEnvironment(preferred);
-    else startCreate();
+    else if (canWrite.value) startCreate();
   } catch (e) {
     if (!disposed) message.error(extractErrorMessage(e, '加载运行环境列表失败'));
   }
@@ -171,12 +174,16 @@ onUnmounted(() => {
 
 <template>
   <div class="page-container">
+    <NAlert v-if="!canWrite" type="info" :bordered="false">
+      当前为只读角色（Viewer），仅可浏览运行环境配置与 ${VAR} 变量字典，无法新建、修改或删除环境。
+    </NAlert>
+
     <div class="env-layout">
       <!-- 左侧 280px 环境列表 -->
       <aside class="surface-card env-sidebar">
         <div class="env-sidebar__header">
           <h2 class="section-title">环境列表</h2>
-          <NButton size="small" type="primary" @click="startCreate">
+          <NButton v-if="canWrite" size="small" type="primary" @click="startCreate">
             <template #icon><Plus :size="14" /></template>
             新建
           </NButton>
@@ -185,7 +192,7 @@ onUnmounted(() => {
         <NSpin :show="envStore.loading">
           <div v-if="envStore.items.length === 0 && !envStore.loading" class="env-sidebar__empty">
             <NEmpty description="暂无运行环境" size="small">
-              <template #extra><NButton size="small" type="primary" @click="startCreate">新建环境</NButton></template>
+              <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="startCreate">新建环境</NButton></template>
             </NEmpty>
           </div>
 
@@ -212,10 +219,10 @@ onUnmounted(() => {
       <section class="surface-card env-detail">
         <div class="env-detail__header">
           <div class="env-detail__title-row">
-            <h2 class="section-title">{{ isCreateMode ? '新建运行环境' : '编辑环境' }}</h2>
+            <h2 class="section-title">{{ isCreateMode ? '新建运行环境' : (canWrite ? '编辑环境' : '环境详情') }}</h2>
             <EnvTag v-if="!isCreateMode && selectedKey" :env-key="selectedKey" size="medium" />
           </div>
-          <div class="page-toolbar-group">
+          <div v-if="canWrite" class="page-toolbar-group">
             <NButton v-if="!isCreateMode && selectedKey" size="small" type="error" secondary :loading="deleting" @click="handleDelete">
               <template #icon><Trash2 :size="14" /></template>
               删除
@@ -232,33 +239,33 @@ onUnmounted(() => {
             <div class="env-form__grid-2">
               <div class="env-form__field">
                 <label class="env-form__label">环境标识 (Key) *</label>
-                <NInput v-model:value="form.key" :disabled="!isCreateMode" :status="keyError ? 'error' : undefined" class="mono" placeholder="例如：Prod / Staging / UAT" />
+                <NInput v-model:value="form.key" :disabled="!canWrite || !isCreateMode" :status="keyError ? 'error' : undefined" class="mono" placeholder="例如：Prod / Staging / UAT" />
                 <span v-if="keyError" class="env-form__err">{{ keyError }}</span>
-                <span v-else-if="!isCreateMode" class="muted-text">编辑模式下 Key 锁定只读，防止误创建新环境</span>
+                <span v-else-if="!isCreateMode && canWrite" class="muted-text">编辑模式下 Key 锁定只读，防止误创建新环境</span>
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">显示名称 *</label>
-                <NInput v-model:value="form.name" placeholder="例如：生产环境" />
+                <NInput v-model:value="form.name" :disabled="!canWrite" placeholder="例如：生产环境" />
               </div>
             </div>
 
             <div class="env-form__field">
               <label class="env-form__label">描述说明</label>
-              <NInput v-model:value="form.description" placeholder="可选：说明该环境面向的集群或用途" />
+              <NInput v-model:value="form.description" :disabled="!canWrite" placeholder="可选：说明该环境面向的集群或用途" />
             </div>
 
             <div class="env-form__grid-3">
               <div class="env-form__field">
                 <label class="env-form__label">默认批次大小 (行) *</label>
-                <NInputNumber v-model:value="form.defaultBatchSize" :min="1" :step="500" />
+                <NInputNumber v-model:value="form.defaultBatchSize" :disabled="!canWrite" :min="1" :step="500" />
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">最大并发同步表数 *</label>
-                <NInputNumber v-model:value="form.maxParallelTables" :min="1" :max="64" />
+                <NInputNumber v-model:value="form.maxParallelTables" :disabled="!canWrite" :min="1" :max="64" />
               </div>
               <div class="env-form__field">
                 <label class="env-form__label">默认命令超时 (秒) *</label>
-                <NInputNumber v-model:value="form.defaultCommandTimeoutSeconds" :min="1" :step="30" />
+                <NInputNumber v-model:value="form.defaultCommandTimeoutSeconds" :disabled="!canWrite" :min="1" :step="30" />
               </div>
             </div>
 
@@ -269,10 +276,11 @@ onUnmounted(() => {
               </div>
               <KeyValueTable
                 v-model="form.variables"
+                :disabled="!canWrite"
                 key-placeholder="变量名，如 DORIS_FE_HOST"
                 value-placeholder="变量值，如 10.20.2.30"
                 add-button-text="添加变量"
-                empty-text="暂无环境变量，点击下方按钮添加"
+                empty-text="暂无环境变量"
                 show-var-copy-chip
                 :key-pattern="VAR_KEY_PATTERN"
                 key-pattern-message="变量名须匹配 ^[A-Za-z_][A-Za-z0-9_]*$"

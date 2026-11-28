@@ -103,6 +103,13 @@ export const useEnvironmentStore = defineStore('environments', () => {
     currentEnvironmentKey.value = key;
   }
 
+  /** 登出或会话失效时清空环境缓存，防止切换账号后残留上一个会话数据 */
+  function reset() {
+    items.value = [];
+    loading.value = false;
+    loaded.value = false;
+  }
+
   return {
     items,
     loading,
@@ -114,5 +121,6 @@ export const useEnvironmentStore = defineStore('environments', () => {
     byKey,
     getVariablesByEnv,
     setCurrentEnvironmentKey,
+    reset,
   };
 });

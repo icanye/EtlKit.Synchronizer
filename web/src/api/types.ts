@@ -14,6 +14,26 @@ export type SchemaDiffType = Schemas['SchemaDiffType'];
 export type CanonicalDataType = Schemas['CanonicalDataType'];
 export type OracleEmptyStringPolicy = Schemas['OracleEmptyStringPolicy'];
 export type HighPrecisionNumericPolicy = Schemas['HighPrecisionNumericPolicy'];
+export type UserRole = Schemas['UserRole'];
+
+/* ===================== 身份认证与用户管理 DTO ===================== */
+export type AuthUserResponse = Schemas['AuthUserResponse'];
+export type AuthLoginResponse = Schemas['AuthLoginResponse'];
+/** 从路径契约派生认证/用户请求与初始化响应类型，确保 npm run api:gen 再生时兼容任意 DTO 类名 */
+export type AuthBootstrapStatusResponse =
+  paths['/api/auth/bootstrap-status']['get']['responses'][200]['content']['application/json'];
+export type SetupInitialAdminRequest =
+  paths['/api/auth/setup']['post']['requestBody']['content']['application/json'];
+export type AuthLoginRequest =
+  paths['/api/auth/login']['post']['requestBody']['content']['application/json'];
+export type ChangePasswordRequest =
+  paths['/api/auth/change-password']['post']['requestBody']['content']['application/json'];
+export type CreateUserRequest =
+  paths['/api/users']['post']['requestBody']['content']['application/json'];
+export type UpdateUserRequest =
+  paths['/api/users/{id}/update']['post']['requestBody']['content']['application/json'];
+export type ResetUserPasswordRequest =
+  paths['/api/users/{id}/reset-password']['post']['requestBody']['content']['application/json'];
 
 /* ===================== 环境管理 DTO ===================== */
 export type EnvironmentResponse = Schemas['EnvironmentResponse'];

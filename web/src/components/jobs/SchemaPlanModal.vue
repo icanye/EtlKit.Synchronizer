@@ -21,6 +21,7 @@ import {
   toSchemaDiffItems,
 } from '@/api/types';
 import { SCHEMA_DIFF_TYPE_LABELS, SCHEMA_SYNC_POLICY_OPTIONS } from '@/constants/syncPolicies';
+import { useAuthStore } from '@/stores/auth';
 import EngineBadge from '@/components/common/EngineBadge.vue';
 import CodeViewer from '@/components/common/CodeViewer.vue';
 
@@ -41,6 +42,8 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const authStore = useAuthStore();
+const canWrite = computed(() => authStore.canWrite);
 const loading = ref(false);
 const applying = ref(false);
 const errorMessage = ref<string | null>(null);
@@ -74,8 +77,10 @@ const ddlPreviewText = computed(() => {
     .join('\n\n');
 });
 const effectiveColumns = computed(() => plan.value?.effectiveTargetSchema?.columns ?? []);
-/** 严格双态门控：仅当 canProceed === true 且存在可执行安全动作时允许勾选执行 */
-const canApply = computed(() => Boolean(plan.value?.canProceed && safeActions.value.length > 0));
+/** 严格双态门控：仅当具备写权限、canProceed === true 且存在可执行安全动作时允许勾选执行 */
+const canApply = computed(() =>
+  Boolean(canWrite.value && plan.value?.canProceed && safeActions.value.length > 0),
+);
 
 async function loadPlan(): Promise<SchemaPlanResponse | null> {
   if (!props.request || disposed) return null;
@@ -282,12 +287,13 @@ onUnmounted(() => {
     <template #footer>
       <div class="drawer-footer">
         <div>
-          <NCheckbox v-if="canApply" v-model:checked="confirmed" :disabled="applying">确认执行上述 DDL</NCheckbox>
+          <span v-if="!canWrite" class="muted-text">只读角色仅支持预览目标表 DDL，无法执行变更</span>
+          <NCheckbox v-else-if="canApply" v-model:checked="confirmed" :disabled="applying">确认执行上述 DDL</NCheckbox>
           <span v-else-if="plan && !plan.canProceed" class="plan-blocked-hint">存在阻断差异，已禁用自动执行</span>
         </div>
         <div class="drawer-footer-actions">
           <NButton size="small" :disabled="applying" @click="emit('update:show', false)">关闭</NButton>
-          <NButton size="small" type="primary" :loading="applying" :disabled="!canApply || !confirmed || loading" @click="handleApply">执行变更</NButton>
+          <NButton v-if="canWrite" size="small" type="primary" :loading="applying" :disabled="!canApply || !confirmed || loading" @click="handleApply">执行变更</NButton>
         </div>
       </div>
     </template>

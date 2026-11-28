@@ -13,6 +13,7 @@ import { useAdaptivePolling } from '@/composables/useAdaptivePolling';
 import { useClipboard } from '@/composables/useClipboard';
 import { useFormatters } from '@/composables/useFormatters';
 import { RUN_STATUS_META, isActiveRunStatus, isTerminalRunStatus } from '@/constants/syncPolicies';
+import { useAuthStore } from '@/stores/auth';
 import { useHealthStore } from '@/stores/health';
 import { useUiStore } from '@/stores/ui';
 
@@ -26,7 +27,9 @@ const route = useRoute();
 const dialog = useDialog();
 const message = useMessage();
 const uiStore = useUiStore();
+const authStore = useAuthStore();
 const healthStore = useHealthStore();
+const canWrite = computed(() => authStore.canWrite);
 const { copyText } = useClipboard();
 const { formatDateTime, formatDuration, formatNumber, formatTimeOnly } = useFormatters();
 
@@ -219,9 +222,10 @@ const tableColumns = computed<DataTableColumns<SyncTableRunLog>>(() => [
             <div class="summary-controls">
               <template v-if="isActive">
                 <span class="polling-pill"><span class="polling-pill__dot" aria-hidden="true" /><span>2s 轮询</span></span>
-                <NButton size="small" type="error" secondary :loading="cancelling" @click="confirmCancelRun">
+                <NButton v-if="canWrite" size="small" type="error" secondary :loading="cancelling" @click="confirmCancelRun">
                   <template #icon><XCircle :size="14" /></template>取消运行
                 </NButton>
+                <NTag v-else size="small" :bordered="false">只读模式 · 不可取消</NTag>
               </template>
               <template v-else-if="isTerminal">
                 <span class="terminal-meta mono tabular-nums">已完成 · {{ formatDateTime(run.finishedAtUtc) }} · 总耗时 {{ elapsedDuration }}</span>
