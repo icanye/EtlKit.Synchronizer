@@ -31,6 +31,8 @@ const keyword = ref('');
 const envFilter = ref<string | null>(null);
 const togglingId = ref<string | null>(null);
 const triggeringId = ref<string | null>(null);
+/** 受控记录当前展开环境覆盖触发浮层的作业 ID，点击任意触发项后立即关闭（BUG-FE-10） */
+const openTriggerPopoverId = ref<string | null>(null);
 
 const envFilterOptions = computed(() => [
   { label: '全部环境', value: '__ALL__' },
@@ -78,6 +80,7 @@ async function handleToggleEnabled(row: SyncJobSummaryResponse, nextVal: boolean
 
 async function handleTrigger(row: SyncJobSummaryResponse, overrideEnvKey?: string) {
   if (!row.id) return;
+  openTriggerPopoverId.value = null;
   triggeringId.value = row.id;
   try {
     const res = await apiClient.POST('/api/jobs/{id}/trigger', {
@@ -125,20 +128,33 @@ function confirmDelete(row: SyncJobSummaryResponse) {
 }
 
 function renderTriggerAction(row: SyncJobSummaryResponse) {
-  const isBusy = triggeringId.value === row.id;
+  const rowId = row.id ?? '';
+  const isBusy = triggeringId.value === rowId;
   return h('span', { class: 'trigger-split' }, [
     h(NButton, { size: 'tiny', type: 'primary', secondary: true, loading: isBusy, disabled: Boolean(row.isRunning), onClick: () => handleTrigger(row) }, { icon: () => h(Play, { size: 12 }), default: () => '触发' }),
-    h(NPopover, { trigger: 'click', placement: 'bottom-end', style: 'padding: 6px;' }, {
-      trigger: () => h(NButton, { size: 'tiny', type: 'primary', secondary: true, disabled: isBusy || Boolean(row.isRunning), style: 'padding: 0 4px;' }, { icon: () => h(ChevronDown, { size: 12 }) }),
-      default: () =>
-        h('div', { class: 'env-trigger-menu' }, [
-          h('div', { class: 'env-trigger-menu__title muted-text' }, '选择执行环境触发'),
-          h('button', { type: 'button', class: 'env-trigger-menu__item', onClick: () => handleTrigger(row) }, `默认环境 (${row.environmentKey ?? '—'})`),
-          ...envStore.items
-            .filter((e) => e.key && e.key !== row.environmentKey)
-            .map((env) => h('button', { type: 'button', class: 'env-trigger-menu__item', onClick: () => handleTrigger(row, env.key!) }, `覆盖环境：${env.key} (${env.name ?? ''})`)),
-        ]),
-    }),
+    h(
+      NPopover,
+      {
+        trigger: 'click',
+        placement: 'bottom-end',
+        style: 'padding: 6px;',
+        show: openTriggerPopoverId.value === rowId,
+        'onUpdate:show': (val: boolean) => {
+          openTriggerPopoverId.value = val ? rowId : null;
+        },
+      },
+      {
+        trigger: () => h(NButton, { size: 'tiny', type: 'primary', secondary: true, disabled: isBusy || Boolean(row.isRunning), style: 'padding: 0 4px;' }, { icon: () => h(ChevronDown, { size: 12 }) }),
+        default: () =>
+          h('div', { class: 'env-trigger-menu' }, [
+            h('div', { class: 'env-trigger-menu__title muted-text' }, '选择执行环境触发'),
+            h('button', { type: 'button', class: 'env-trigger-menu__item', onClick: () => handleTrigger(row) }, `默认环境 (${row.environmentKey ?? '—'})`),
+            ...envStore.items
+              .filter((e) => e.key && e.key !== row.environmentKey)
+              .map((env) => h('button', { type: 'button', class: 'env-trigger-menu__item', onClick: () => handleTrigger(row, env.key!) }, `覆盖环境：${env.key} (${env.name ?? ''})`)),
+          ]),
+      },
+    ),
   ]);
 }
 

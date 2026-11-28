@@ -43,6 +43,8 @@ export const useEnvironmentStore = defineStore('environments', () => {
 
   function reconcileSelectedKey() {
     if (items.value.length === 0) {
+      // 删除最后一个环境后同步清空当前环境 Key 与 localStorage，避免顶栏残留已删环境标识（BUG-FE-11）。
+      currentEnvironmentKey.value = '';
       return;
     }
     const exists = items.value.some(

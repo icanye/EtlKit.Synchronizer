@@ -22,6 +22,9 @@ export type UpsertEnvironmentRequest = Schemas['UpsertEnvironmentRequest'];
 /* ===================== 数据源与驱动参数 DTO ===================== */
 export type DataSourceResponse = Schemas['DataSourceResponse'];
 export type UpsertDataSourceRequest = Schemas['UpsertDataSourceRequest'];
+/** 保存前临时测通请求体：从路径契约派生以兼容后端 OpenAPI 重生时的任意 DTO 命名 */
+export type TestAdHocDataSourceRequest =
+  paths['/api/datasources/test']['post']['requestBody']['content']['application/json'];
 export type DiscoverDatabasesRequest = Schemas['DiscoverDatabasesRequest'];
 export type DiscoverDatabasesResponse = Schemas['DiscoverDatabasesResponse'];
 export type DriverProfileOptionsDto = Schemas['DriverProfileOptionsDto'];

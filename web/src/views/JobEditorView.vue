@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { NButton, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
+import { NButton, NEmpty, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
 import { ArrowLeft, Play, Plus, Save } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type { SchemaPlanRequest, SyncJobDetailResponse, SyncTableTask, UpsertSyncJobRequest, UpsertSyncTableTaskRequest } from '@/api/types';
@@ -33,11 +33,13 @@ const jobId = computed(() => (typeof route.params.id === 'string' ? route.params
 const isEditMode = computed(() => Boolean(jobId.value));
 
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const saving = ref(false);
 const triggering = ref(false);
 const manualParallelOverride = ref(false);
 const extraStages = ref<number[]>([1]);
 const tasks = ref<EditorTaskEntry[]>([]);
+const taskDrawerRef = ref<InstanceType<typeof TaskConfigDrawer> | null>(null);
 const drawerShow = ref(false);
 const drawerMounted = ref(false);
 const drawerSessionKey = ref(0);
@@ -47,6 +49,11 @@ const schemaModalShow = ref(false);
 const schemaModalMounted = ref(false);
 const schemaModalKey = ref(0);
 const schemaPlanReq = ref<SchemaPlanRequest | null>(null);
+
+/** 递增加载序号、卸载守卫与新建保存切编辑态跳过冗余重载标记（BUG-FE-05 / BUG-FE-08 / BUG-FE-09） */
+let loadSeq = 0;
+let disposed = false;
+let skipNextLoadForJobId: string | null = null;
 
 const form = reactive({
   name: '', description: '' as string | null, environmentKey: '', cronExpression: '' as string | null,
@@ -89,6 +96,25 @@ watch(() => form.environmentKey, (nextKey) => {
   }
 });
 
+/** 切换作业或返回新建态前彻底重置表单、表任务与浮层状态，防止复用路由组件实例残留旧作业配置（BUG-FE-05） */
+function resetEditorState() {
+  Object.assign(form, {
+    name: '', description: null, environmentKey: '', cronExpression: null,
+    timeZoneId: 'UTC', maxParallelTables: 4, maxRetryAttempts: 2, isEnabled: true, continueOnStageFailure: false,
+  });
+  tasks.value = [];
+  extraStages.value = [1];
+  manualParallelOverride.value = false;
+  loadError.value = null;
+  drawerShow.value = false;
+  drawerMounted.value = false;
+  editingClientKey.value = null;
+  drawerTaskDraft.value = null;
+  schemaModalShow.value = false;
+  schemaModalMounted.value = false;
+  schemaPlanReq.value = null;
+}
+
 function hydrateFromDetail(detail: SyncJobDetailResponse) {
   Object.assign(form, {
     name: detail.name ?? '', description: detail.description ?? null, environmentKey: detail.environmentKey ?? '',
@@ -98,15 +124,24 @@ function hydrateFromDetail(detail: SyncJobDetailResponse) {
   });
   // 关键水位线保护：preserveIdentity=true 原样保留每个既有任务的 id 与 lastWatermarkValue
   tasks.value = (detail.tasks ?? []).map((t) => ({ clientKey: t.id ?? nextClientKey(), data: normalizeTask(t, true) }));
+  extraStages.value = [1];
+  manualParallelOverride.value = false;
+  loadError.value = null;
   uiStore.setBreadcrumbLabel(detail.name ?? null);
 }
 
 async function initPage() {
+  const seq = ++loadSeq;
+  const targetJobId = jobId.value;
+  resetEditorState();
   loading.value = true;
   try {
     await Promise.all([envStore.ensureLoaded(), dsStore.ensureLoaded()]);
-    if (jobId.value) {
-      hydrateFromDetail(unwrapApiResponse(await apiClient.GET('/api/jobs/{id}', { params: { path: { id: jobId.value } } })));
+    if (disposed || seq !== loadSeq) return;
+    if (targetJobId) {
+      const detail = unwrapApiResponse(await apiClient.GET('/api/jobs/{id}', { params: { path: { id: targetJobId } } }));
+      if (disposed || seq !== loadSeq) return;
+      hydrateFromDetail(detail);
     } else {
       const defaultKey = envStore.currentEnvironmentKey || envStore.items[0]?.key || '';
       form.environmentKey = defaultKey;
@@ -114,9 +149,12 @@ async function initPage() {
       uiStore.setBreadcrumbLabel('新建作业');
     }
   } catch (err) {
-    message.error(extractErrorMessage(err, '加载同步作业详情失败'));
+    if (disposed || seq !== loadSeq) return;
+    const msg = extractErrorMessage(err, '加载同步作业详情失败');
+    loadError.value = msg;
+    message.error(msg);
   } finally {
-    loading.value = false;
+    if (!disposed && seq === loadSeq) loading.value = false;
   }
 }
 
@@ -155,6 +193,11 @@ function handleSchemaModalAfterLeave() {
     schemaModalMounted.value = false;
     schemaPlanReq.value = null;
   }
+}
+
+/** 目标表 DDL 执行成功后，若单表配置抽屉仍打开则同步刷新目标表清单与目标列缓存（BUG-FE-06） */
+function handleSchemaApplied() {
+  void taskDrawerRef.value?.refreshTargetMetadata();
 }
 
 function handleDrawerSave(updated: UpsertSyncTableTaskRequest) {
@@ -215,8 +258,10 @@ function buildPayload(): UpsertSyncJobRequest | null {
 }
 
 async function saveJob(triggerAfterSave: boolean) {
+  if (loadError.value) return;
   const payload = buildPayload();
   if (!payload) return;
+  const wasEditMode = isEditMode.value;
   if (triggerAfterSave) triggering.value = true;
   else saving.value = true;
   try {
@@ -225,13 +270,34 @@ async function saveJob(triggerAfterSave: boolean) {
       : await apiClient.POST('/api/jobs', { body: payload });
     const saved = unwrapApiResponse(res);
     hydrateFromDetail(saved);
-    message.success(isEditMode.value ? '同步作业已更新' : '同步作业已创建');
-    if (triggerAfterSave && saved.id) {
-      const run = unwrapApiResponse(await apiClient.POST('/api/jobs/{id}/trigger', { params: { path: { id: saved.id } } }));
-      void healthStore.refresh();
-      if (run.id) return void (await router.push(`/runs/${run.id}`));
+
+    // 新建作业保存成功后、发起 trigger 之前立即切入编辑路由（BUG-FE-08）：
+    // 即使后续触发失败，页面已处于编辑态，用户修正后再次保存会走 /update 而非重复 POST 触发 409 重名。
+    if (!wasEditMode && saved.id) {
+      skipNextLoadForJobId = saved.id;
+      await router.replace(`/jobs/${saved.id}/edit`);
     }
-    if (!isEditMode.value && saved.id) await router.replace(`/jobs/${saved.id}/edit`);
+
+    if (!triggerAfterSave) {
+      message.success(wasEditMode ? '同步作业已更新' : '同步作业已创建');
+      return;
+    }
+
+    if (saved.id) {
+      try {
+        const run = unwrapApiResponse(
+          await apiClient.POST('/api/jobs/{id}/trigger', { params: { path: { id: saved.id } } }),
+        );
+        message.success(wasEditMode ? '同步作业已更新并触发运行' : '同步作业已创建并触发运行');
+        void healthStore.refresh();
+        if (run.id) await router.push(`/runs/${run.id}`);
+      } catch (triggerErr) {
+        message.warning(
+          `作业已保存，但触发失败：${extractErrorMessage(triggerErr, '触发同步作业失败')}`,
+          { duration: 6000 },
+        );
+      }
+    }
   } catch (err) {
     message.error(extractErrorMessage(err, '保存同步作业失败'));
   } finally {
@@ -240,8 +306,25 @@ async function saveJob(triggerAfterSave: boolean) {
   }
 }
 
-onMounted(() => void initPage());
-onUnmounted(() => uiStore.setBreadcrumbLabel(null));
+// 监听路由 jobId 变化（BUG-FE-05）：解决 /jobs/new 与 /jobs/:id/edit 复用组件实例时残留旧数据问题。
+watch(
+  jobId,
+  (nextId) => {
+    if (nextId && nextId === skipNextLoadForJobId) {
+      skipNextLoadForJobId = null;
+      return;
+    }
+    skipNextLoadForJobId = null;
+    void initPage();
+  },
+  { immediate: true },
+);
+
+onUnmounted(() => {
+  disposed = true;
+  loadSeq += 1;
+  uiStore.setBreadcrumbLabel(null);
+});
 </script>
 
 <template>
@@ -252,13 +335,24 @@ onUnmounted(() => uiStore.setBreadcrumbLabel(null));
         <h2 class="editor-title">{{ isEditMode ? '编辑作业' : '新建同步作业' }}</h2>
       </div>
       <div class="page-toolbar-group">
-        <NButton size="small" secondary :loading="saving" :disabled="triggering || loading" @click="saveJob(false)"><template #icon><Save :size="14" /></template>保存</NButton>
-        <NButton size="small" type="primary" :loading="triggering" :disabled="saving || loading" @click="saveJob(true)"><template #icon><Play :size="14" /></template>保存并触发</NButton>
+        <NButton size="small" secondary :loading="saving" :disabled="triggering || loading || Boolean(loadError)" @click="saveJob(false)"><template #icon><Save :size="14" /></template>保存</NButton>
+        <NButton size="small" type="primary" :loading="triggering" :disabled="saving || loading || Boolean(loadError)" @click="saveJob(true)"><template #icon><Play :size="14" /></template>保存并触发</NButton>
       </div>
     </div>
 
     <NSpin :show="loading">
-      <div class="editor-body">
+      <div v-if="loadError" class="surface-card error-fallback">
+        <NEmpty :description="loadError">
+          <template #extra>
+            <NSpace :size="8">
+              <NButton size="small" @click="router.push('/jobs')">返回列表</NButton>
+              <NButton size="small" type="primary" @click="void initPage()">重试加载</NButton>
+            </NSpace>
+          </template>
+        </NEmpty>
+      </div>
+
+      <div v-else class="editor-body">
         <div class="surface-card config-card">
           <div class="config-grid">
             <div class="field"><label>作业名称 *</label><NInput v-model:value="form.name" size="small" placeholder="例如：订单中心 SQLServer → Doris" /></div>
@@ -310,6 +404,7 @@ onUnmounted(() => uiStore.setBreadcrumbLabel(null));
 
     <TaskConfigDrawer
       v-if="drawerMounted"
+      ref="taskDrawerRef"
       :key="drawerSessionKey"
       v-model:show="drawerShow"
       :task="drawerTaskDraft"
@@ -324,12 +419,14 @@ onUnmounted(() => uiStore.setBreadcrumbLabel(null));
       :key="schemaModalKey"
       v-model:show="schemaModalShow"
       :request="schemaPlanReq"
+      @applied="handleSchemaApplied"
       @after-leave="handleSchemaModalAfterLeave"
     />
   </div>
 </template>
 
 <style scoped>
+.error-fallback { padding: 48px 20px; }
 .editor-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--text-primary); }
 .editor-body { display: flex; flex-direction: column; gap: 16px; }
 .config-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }

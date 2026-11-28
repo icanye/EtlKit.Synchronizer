@@ -71,12 +71,19 @@ const triggerLabel = computed(() => {
 
 const { start: startPolling, stop: stopPolling } = useAdaptivePolling(async () => fetchRunDetail(false), { visibleIntervalMs: 2000, hiddenIntervalMs: 6000, immediate: false });
 
+/** 递增请求序号与卸载标记（BUG-FE-03）：丢弃离开页面或切换 runId 后的过期响应，严防复活轮询与脏写 */
+let requestSeq = 0;
+let disposed = false;
+
 async function fetchRunDetail(isInitial: boolean) {
-  if (!runId.value) return;
+  const targetRunId = runId.value;
+  if (!targetRunId || disposed) return;
+  const seq = ++requestSeq;
   if (isInitial) { initialLoading.value = true; loadError.value = null; } else { refreshing.value = true; }
   const wasActive = isActiveRunStatus(run.value?.status);
   try {
-    const res = await apiClient.GET('/api/runs/{runId}', { params: { path: { runId: runId.value } } });
+    const res = await apiClient.GET('/api/runs/{runId}', { params: { path: { runId: targetRunId } } });
+    if (disposed || seq !== requestSeq) return;
     const detail = unwrapApiResponse<SyncRunDetailResponse>(res);
     run.value = detail;
     nowTick.value = Date.now();
@@ -84,11 +91,14 @@ async function fetchRunDetail(isInitial: boolean) {
     // 严格终态停表：活跃态维持 2s 轮询，任一终态立即停表并同步刷新顶栏活跃计数。
     if (isActiveRunStatus(detail.status)) { startPolling(); } else { stopPolling(); if (wasActive) void healthStore.refresh(); }
   } catch (err) {
+    if (disposed || seq !== requestSeq) return;
     const msg = extractErrorMessage(err, '加载运行详情失败');
     if (isInitial || (err instanceof ApiProblemError && err.status === 404)) { loadError.value = msg; stopPolling(); } else { message.error(msg); }
   } finally {
-    initialLoading.value = false;
-    refreshing.value = false;
+    if (!disposed && seq === requestSeq) {
+      initialLoading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
@@ -97,7 +107,8 @@ function openDiag(title: string, status: SyncRunStatus | null | undefined, error
 }
 
 function confirmCancelRun() {
-  if (!runId.value || !isActive.value) return;
+  const targetRunId = runId.value;
+  if (!targetRunId || !isActive.value) return;
   dialog.warning({
     title: '确认取消本次运行',
     content: '将向执行引擎发送协作式取消信号，安全中断读写流并保留生产目标表不受损，是否继续？',
@@ -106,7 +117,8 @@ function confirmCancelRun() {
     onPositiveClick: async () => {
       cancelling.value = true;
       try {
-        const res = await apiClient.POST('/api/runs/{runId}/cancel', { params: { path: { runId: runId.value } } });
+        const res = await apiClient.POST('/api/runs/{runId}/cancel', { params: { path: { runId: targetRunId } } });
+        if (disposed) return;
         const result = unwrapApiResponse(res);
         if (result.cancelSignaled) {
           message.success('取消信号已送达（cancelSignaled = true），等待运行安全收敛');
@@ -115,23 +127,30 @@ function confirmCancelRun() {
         }
         await Promise.all([fetchRunDetail(false), healthStore.refresh()]);
       } catch (err) {
-        message.error(extractErrorMessage(err, '发送取消信号失败'));
+        if (!disposed) message.error(extractErrorMessage(err, '发送取消信号失败'));
       } finally {
-        cancelling.value = false;
+        if (!disposed) cancelling.value = false;
       }
     },
   });
 }
 
 watch(runId, (nextId) => {
+  requestSeq += 1;
   stopPolling();
   drawer.value.show = false;
   run.value = null;
+  loadError.value = null;
   uiStore.setBreadcrumbLabel(nextId ? `运行详情 #${nextId.slice(0, 8)}` : '运行详情');
   if (nextId) void fetchRunDetail(true);
 }, { immediate: true });
 
-onUnmounted(() => { stopPolling(); uiStore.setBreadcrumbLabel(null); });
+onUnmounted(() => {
+  disposed = true;
+  requestSeq += 1;
+  stopPolling();
+  uiStore.setBreadcrumbLabel(null);
+});
 
 const tableColumns = computed<DataTableColumns<SyncTableRunLog>>(() => [
   { title: 'Stage', key: 'executionStage', width: 74, render: (row) => h('span', { class: 'stage-chip mono' }, `S${row.executionStage ?? 1}`) },

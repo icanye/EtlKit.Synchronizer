@@ -26,6 +26,8 @@ export function useAdaptivePolling(
   let timerId: number | null = null;
   let stopped = true;
   let running = false;
+  /** 卸载永久熔断标记（BUG-FE-03）：组件卸载后阻断任何在途回调重新调用 start()/scheduleNext() 造成轮询复活与监听泄漏 */
+  let disposed = false;
 
   function clearTimer() {
     if (timerId !== null) {
@@ -39,7 +41,7 @@ export function useAdaptivePolling(
   }
 
   function scheduleNext() {
-    if (stopped) {
+    if (stopped || disposed) {
       return;
     }
     clearTimer();
@@ -49,7 +51,7 @@ export function useAdaptivePolling(
   }
 
   async function tick() {
-    if (stopped || running) {
+    if (stopped || disposed || running) {
       return;
     }
     running = true;
@@ -57,15 +59,15 @@ export function useAdaptivePolling(
       await task();
     } finally {
       running = false;
-      // 任务执行期间可能已在回调内调用 stop()（例如轮询检测到运行进入终态），此处必须复检 stopped。
-      if (!stopped) {
+      // 任务执行期间可能已在回调内调用 stop() 或组件已卸载，此处必须同时复检 stopped 与 disposed。
+      if (!stopped && !disposed) {
         scheduleNext();
       }
     }
   }
 
   function handleVisibilityChange() {
-    if (stopped) {
+    if (stopped || disposed) {
       return;
     }
     // 用户切回前台时立即加速刷新一次，消除最长 6s 的视觉延迟。
@@ -77,7 +79,7 @@ export function useAdaptivePolling(
 
   /** 启动自适应轮询 */
   function start() {
-    if (!stopped) {
+    if (!stopped || disposed) {
       return;
     }
     stopped = false;
@@ -99,6 +101,7 @@ export function useAdaptivePolling(
   }
 
   onUnmounted(() => {
+    disposed = true;
     stop();
   });
 
