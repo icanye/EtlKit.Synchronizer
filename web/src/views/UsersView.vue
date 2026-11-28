@@ -380,7 +380,7 @@ const columns = computed<DataTableColumns<AuthUserResponse>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 344,
+    width: 396,
     fixed: 'right',
     render: (row) => {
       const self = isSelf(row);
@@ -478,7 +478,7 @@ onMounted(() => void loadUsers());
         :loading="loading"
         :row-key="(row: AuthUserResponse) => row.id ?? row.username ?? ''"
         :bordered="false"
-        :scroll-x="1180"
+        :scroll-x="1240"
         size="small"
       >
         <template #empty>

@@ -94,6 +94,16 @@ function handleShareModalAfterLeave() {
   }
 }
 
+async function handleOwnerTransferred() {
+  const currentId = sharingJob.value?.id;
+  await loadJobs();
+  if (currentId) {
+    // 过户后实时同步弹窗绑定的负责人信息，避免弹窗未关闭前仍显示旧负责人。
+    const refreshed = jobs.value.find((j) => j.id === currentId);
+    if (refreshed) sharingJob.value = refreshed;
+  }
+}
+
 async function loadJobs() {
   loading.value = true;
   try {
@@ -373,7 +383,7 @@ onMounted(async () => {
       :owner-user-id="sharingJob.ownerUserId"
       :owner-display-name="sharingJob.ownerDisplayName"
       :owner-username="sharingJob.ownerUsername"
-      @owner-transferred="() => void loadJobs()"
+      @owner-transferred="() => void handleOwnerTransferred()"
       @after-leave="handleShareModalAfterLeave"
     />
   </div>
@@ -395,8 +405,8 @@ onMounted(async () => {
 .cron-next { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-jump-btn { border: none; background: transparent; padding: 0; cursor: pointer; display: inline-flex; }
 .status-jump-btn:hover { opacity: 0.85; }
-.ops-row, .trigger-split { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
-.ops-row :deep(.op-btn) { padding: 0 5px; }
+:deep(.ops-row), :deep(.trigger-split) { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; flex-wrap: nowrap; }
+:deep(.ops-row .op-btn) { padding: 0 5px; }
 .env-trigger-menu { display: flex; flex-direction: column; gap: 2px; min-width: 170px; }
 .env-trigger-menu__title { padding: 4px 8px; font-size: 11px; }
 .env-trigger-menu__item { border: none; background: transparent; text-align: left; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; color: var(--text-primary); cursor: pointer; }

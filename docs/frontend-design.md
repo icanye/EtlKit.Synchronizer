@@ -1,9 +1,9 @@
 # Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
 
-本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 48 接口 100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 50 入口（48 个 OpenAPI 端点）100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
 
 > [!NOTE]
-> **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 用户管理落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E 及后端 `dotnet test`（146/146）全量回归验证。
+> **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 行级数据权限与作业授权落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E（116/116）及后端 `dotnet test`（152/152）全量回归验证。
 
 ---
 
@@ -105,9 +105,9 @@ flowchart LR
 
 ---
 
-## 4. 后端 48 接口 1:1 覆盖矩阵 (Zero Orphan Endpoints)
+## 4. 后端 50 入口（48 OpenAPI 端点）1:1 覆盖矩阵 (Zero Orphan Endpoints)
 
-全站 48 个后端入口（含 47 个 OpenAPI 端点与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+全站 50 个后端入口（含 48 个 OpenAPI 端点、`/openapi/v1.json` 与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
 
 | 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -119,12 +119,13 @@ flowchart LR
 | | `POST` | `/api/environments` | `UpsertEnvironmentRequest` | `/environments` 新建环境（`201`，重名 `409`） |
 | | `POST` | `/api/environments/{key}/update` | `UpsertEnvironmentRequest` | `/environments` 保存已有环境（编辑态锁定 `key` 只读以防误 Upsert 新环境） |
 | | `POST` | `/api/environments/{key}/delete` | — | `/environments` 删除环境（`204`，被数据源/作业引用时提示 `409`） |
-| 数据源 (9) | `GET` | `/api/datasources` | `?engine=` | `useDataSourceStore` 与 `/datasources` 引擎筛选列表 |
+| 数据源 (10) | `GET` | `/api/datasources` | `?engine=` | `useDataSourceStore` 与 `/datasources` 引擎筛选列表 |
 | | `GET` | `/api/datasources/{id}` | path `id` | `DataSourceFormDrawer` 打开编辑态时拉取最新详情（避免过期缓存） |
 | | `POST` | `/api/datasources` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 新建数据源（`201`，重名 `409`） |
 | | `POST` | `/api/datasources/{id}/update` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 更新数据源（未改密码传 `password: null`） |
 | | `POST` | `/api/datasources/{id}/delete` | — | `/datasources` 删除数据源（`204`，被表任务引用时提示 `409`） |
 | | `POST` | `/api/datasources/test` | `TestAdHocDataSourceRequest` | `DataSourceFormDrawer` 保存前临时测通（编辑态留空密码附带 `existingDataSourceId` 复用原密文；处理 `200` `isSuccess:false` 及 `400/404/502/504`） |
+| | `POST` | `/api/datasources/databases` | `DiscoverDatabasesRequest` | `DataSourceFormDrawer` 检索服务端可见数据库名下拉列表（编辑态留空密码附带 `existingDataSourceId` 同源门控复用密文） |
 | | `POST` | `/api/datasources/{id}/test` | `?environmentKey=` 或可选 `requestBody` | `/datasources` 列表行按选定环境一键测通并展示 `capabilities` |
 | | `GET` | `/api/datasources/{id}/tables` | `?schema=&environmentKey=` | `TaskConfigDrawer` 源表/目标表级联下拉列表（含 `estimatedRowCount`） |
 | | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | `?schema=&environmentKey=` | `TaskConfigDrawer` 探查列、主键、自增列、`isIdentityAlways` 与 `currentMaxAutoIncrementValue` |

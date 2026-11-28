@@ -115,7 +115,7 @@ npm run build        # 类型检查 + Vite 生产构建
 - **系统架构设计**：`docs/architecture.md` — 四层职责边界、`EtlKit` `RowBatch` 流式管道、分阶段并发编排器、SQLite 9 表（6 业务表 + 2 认证表 + 1 作业授权表）ER 图与 `Microsoft DI` 生命周期表。
 - **五库工程矩阵**：`docs/database-matrix.md` — SQL Server / MySQL / Doris / Oracle / PostgreSQL 驱动机制、主键与自增高水位校准 SQL、同构/异构 DDL 规则及 Doris `307` / 云 MySQL 自适应算法。
 - **OpenAPI 接口契约**：`docs/openapi-contract.md` — 认证、用户管理、行级数据所有权隔离、公共数据源共享与作业授权 REST 接口定义、`${VAR}` 环境变量插值、密码只写脱敏与 Phase 2 `Vue 3` 对接规范。
-- **前端控制台设计规格**：`docs/frontend-design.md` — Phase 2 `Vue 3 + Naive UI` 最终前端规格、端到端数据流向、40 端点 1:1 覆盖矩阵（含认证与用户管理）与 Google Stitch 终稿资产清单。
+- **前端控制台设计规格**：`docs/frontend-design.md` — Phase 2 `Vue 3 + Naive UI` 最终前端规格、端到端数据流向、50 入口（48 OpenAPI 端点）1:1 覆盖矩阵（含认证、用户管理、行级数据权限与作业共享）与 Google Stitch 终稿资产清单。
 
 ### 工作区活体技能 (`.agents/skills/`)
 - **`db-adapter-playbook`** (`.agents/skills/db-adapter-playbook/SKILL.md` + `references/five-db-quirks.md`)：新增、修改或排查任意五库 `IDbSourceReader` / `IDbTargetWriter` / `IDbDialectSchemaProvider` 时的标准作业手册与驱动避坑清单。
