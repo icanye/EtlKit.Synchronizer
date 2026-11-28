@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   NAlert, NButton, NCollapse, NCollapseItem, NDrawer, NDrawerContent,
   NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpace, NSwitch, NTag, useMessage,
@@ -49,10 +49,22 @@ const sourceTables = ref<TableSummary[]>([]);
 const targetTables = ref<TableSummary[]>([]);
 const sourceSchemaInfo = ref<TableSchemaResponse | null>(null);
 const targetSchemaInfo = ref<TableSchemaResponse | null>(null);
-const loadingSource = ref(false);
+const loadingSourceTables = ref(false);
+const loadingSourceSchema = ref(false);
+const loadingSource = computed(() => loadingSourceTables.value || loadingSourceSchema.value);
 const loadingTarget = ref(false);
 const customBatchMode = ref(false);
 const expandedAdvanced = ref<string[]>([]);
+
+/**
+ * 源/目标表列表与 Schema 探查的独立递增请求序号与卸载守卫（BUG-FE-04）：
+ * 快速连续切换源/目标库或表名时，丢弃先发后到的慢响应，杜绝过期列表与旧列映射脏写。
+ */
+let sourceTablesSeq = 0;
+let targetTablesSeq = 0;
+let sourceSchemaSeq = 0;
+let targetSchemaSeq = 0;
+let disposed = false;
 
 const dsOptions = computed(() =>
   dsStore.items.map((ds) => ({ label: `[${ds.engine ? ENGINE_META[ds.engine].shortName : '?'}] ${ds.name ?? ds.id}`, value: ds.id ?? '' })),
@@ -90,20 +102,25 @@ function buildAutoMappings(srcCols: TableSchemaResponse['columns'], tgtCols?: Ta
   });
 }
 
-async function fetchTables(dsId: string, schema: string | null | undefined, side: 'source' | 'target') {
-  const flag = side === 'source' ? loadingSource : loadingTarget;
+async function fetchTables(dsId: string, schema: string | null | undefined, side: 'source' | 'target'): Promise<boolean> {
+  const seq = side === 'source' ? ++sourceTablesSeq : ++targetTablesSeq;
+  const isLatest = () => !disposed && seq === (side === 'source' ? sourceTablesSeq : targetTablesSeq);
+  const flag = side === 'source' ? loadingSourceTables : loadingTarget;
   flag.value = true;
   try {
     const res = await apiClient.GET('/api/datasources/{id}/tables', {
       params: { path: { id: dsId }, query: { schema: schema?.trim() || undefined, environmentKey: props.environmentKey || undefined } },
     });
+    if (!isLatest()) return false;
     const list = unwrapApiResponse(res) ?? [];
     if (side === 'source') sourceTables.value = list;
     else targetTables.value = list;
+    return true;
   } catch (err) {
-    message.error(extractErrorMessage(err, `加载${side === 'source' ? '源' : '目标'}表列表失败`));
+    if (isLatest()) message.error(extractErrorMessage(err, `加载${side === 'source' ? '源' : '目标'}表列表失败`));
+    return false;
   } finally {
-    flag.value = false;
+    if (isLatest()) flag.value = false;
   }
 }
 
@@ -115,50 +132,97 @@ async function fetchTableSchema(dsId: string, tableName: string, schema?: string
 }
 
 async function loadSourceSchema(rebuildMappings: boolean) {
-  if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) { sourceSchemaInfo.value = null; return; }
-  loadingSource.value = true;
+  const seq = ++sourceSchemaSeq;
+  const dsId = draft.sourceDataSourceId;
+  const tableName = draft.sourceTable?.trim();
+  if (!dsId || !tableName) {
+    sourceSchemaInfo.value = null;
+    loadingSourceSchema.value = false;
+    return;
+  }
+  loadingSourceSchema.value = true;
   try {
-    const info = await fetchTableSchema(draft.sourceDataSourceId, draft.sourceTable.trim(), draft.sourceSchema);
+    const info = await fetchTableSchema(dsId, tableName, draft.sourceSchema);
+    if (disposed || seq !== sourceSchemaSeq) return;
     sourceSchemaInfo.value = info;
     if (rebuildMappings || !draft.columnMappings?.length) {
       draft.columnMappings = buildAutoMappings(info.columns, targetSchemaInfo.value?.columns);
     }
+    if (isNoPkLocked.value && draft.syncMode !== 'FullOverwrite') {
+      draft.syncMode = 'FullOverwrite';
+    }
   } catch (err) {
+    if (disposed || seq !== sourceSchemaSeq) return;
     sourceSchemaInfo.value = null;
     message.error(extractErrorMessage(err, '探查源表元数据失败'));
   } finally {
-    loadingSource.value = false;
+    if (!disposed && seq === sourceSchemaSeq) loadingSourceSchema.value = false;
   }
 }
 
 async function loadTargetSchemaIfExists() {
+  const seq = ++targetSchemaSeq;
+  const dsId = draft.targetDataSourceId;
   const table = draft.targetTable?.trim();
-  if (!draft.targetDataSourceId || !table || !targetTables.value.some((t) => t.tableName.toLowerCase() === table.toLowerCase())) {
+  if (!dsId || !table || !targetTables.value.some((t) => t.tableName.toLowerCase() === table.toLowerCase())) {
     targetSchemaInfo.value = null;
     return;
   }
   try {
-    targetSchemaInfo.value = await fetchTableSchema(draft.targetDataSourceId, table, draft.targetSchema);
+    const info = await fetchTableSchema(dsId, table, draft.targetSchema);
+    if (disposed || seq !== targetSchemaSeq) return;
+    targetSchemaInfo.value = info;
   } catch {
-    targetSchemaInfo.value = null;
+    if (!disposed && seq === targetSchemaSeq) targetSchemaInfo.value = null;
   }
 }
 
-function handleSourceDsChange(id: string | null) {
-  draft.sourceDataSourceId = id ?? ''; draft.sourceTable = ''; sourceTables.value = []; sourceSchemaInfo.value = null;
-  if (id) { draft.sourceSchema = dsStore.byId(id)?.defaultSchema ?? null; void fetchTables(id, draft.sourceSchema, 'source'); }
+/** 刷新目标库表清单并联动刷新已存在目标表的列元数据（供目标 Schema 刷新按钮与 DDL 应用后回调复用） */
+async function refreshTargetMetadata() {
+  if (!draft.targetDataSourceId) return;
+  const ok = await fetchTables(draft.targetDataSourceId, draft.targetSchema, 'target');
+  if (ok) await loadTargetSchemaIfExists();
 }
+
+function handleSourceDsChange(id: string | null) {
+  sourceTablesSeq += 1;
+  sourceSchemaSeq += 1;
+  draft.sourceDataSourceId = id ?? '';
+  draft.sourceSchema = id ? (dsStore.byId(id)?.defaultSchema ?? null) : null;
+  draft.sourceTable = '';
+  // 切换源库时彻底清空旧表列级配置，防止残留 logicalKeyColumns 绕过无主键防呆护栏（BUG-FE-04）。
+  draft.logicalKeyColumns = [];
+  draft.watermarkColumn = null;
+  draft.columnMappings = [];
+  sourceTables.value = [];
+  sourceSchemaInfo.value = null;
+  if (id) void fetchTables(id, draft.sourceSchema, 'source');
+}
+
 function handleSourceTableChange(tableName: string | null) {
+  sourceSchemaSeq += 1;
   draft.sourceTable = tableName ?? '';
+  // 切换源表时清空旧表逻辑主键、水位线列与列映射，待新表元数据返回后再重建并重新评估无主键锁定。
+  draft.logicalKeyColumns = [];
+  draft.watermarkColumn = null;
+  draft.columnMappings = [];
+  sourceSchemaInfo.value = null;
   const match = sourceTables.value.find((t) => t.tableName === tableName);
   if (match?.schemaName) draft.sourceSchema = match.schemaName;
   if (tableName && !draft.targetTable) draft.targetTable = tableName;
   void loadSourceSchema(true);
 }
+
 function handleTargetDsChange(id: string | null) {
-  draft.targetDataSourceId = id ?? ''; targetTables.value = []; targetSchemaInfo.value = null;
-  if (id) { draft.targetSchema = dsStore.byId(id)?.defaultSchema ?? null; void fetchTables(id, draft.targetSchema, 'target').then(() => loadTargetSchemaIfExists()); }
+  targetTablesSeq += 1;
+  targetSchemaSeq += 1;
+  draft.targetDataSourceId = id ?? '';
+  draft.targetSchema = id ? (dsStore.byId(id)?.defaultSchema ?? null) : null;
+  targetTables.value = [];
+  targetSchemaInfo.value = null;
+  if (id) void refreshTargetMetadata();
 }
+
 const buildPlanRequest = (): SchemaPlanRequest => ({
   sourceDataSourceId: draft.sourceDataSourceId, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable?.trim() ?? '',
   targetDataSourceId: draft.targetDataSourceId, targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable?.trim() ?? '',
@@ -166,21 +230,39 @@ const buildPlanRequest = (): SchemaPlanRequest => ({
   logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])], columnMappings: (draft.columnMappings ?? []).map((m) => ({ ...m })),
   oracleEmptyStringPolicy: draft.oracleEmptyStringPolicy ?? 'RelaxColumnNullability', highPrecisionNumericPolicy: draft.highPrecisionNumericPolicy ?? 'PassThroughAsStringOrRound',
 });
+
 function handleConfirm() {
   if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) return message.warning('请选择源数据源和源表');
   if (!draft.targetDataSourceId || !draft.targetTable?.trim()) return message.warning('请选择目标数据源并填写目标表名');
   if (draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn?.trim()) return message.warning('增量追加模式必须指定水位线列');
   if (filterSqlError.value) return message.warning(filterSqlError.value);
   if (!draft.batchSize || draft.batchSize < 1) return message.warning('批次大小必须大于 0');
+
+  const mappings = draft.columnMappings ?? [];
+  if (mappings.length > 0) {
+    const includedMappings = mappings.filter((m) => m.isIncluded !== false);
+    if (includedMappings.length === 0) return message.warning('请至少保留 1 个纳入同步的列');
+    const missingTarget = includedMappings.find((m) => !m.targetColumn?.trim());
+    if (missingTarget) {
+      return message.warning(`源列「${missingTarget.sourceColumn || '未命名'}」已纳入同步，目标列名不能为空`);
+    }
+  }
+
   emit('save', {
     ...draft, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable.trim(),
     targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable.trim(),
     parameterizedFilterSql: draft.parameterizedFilterSql?.trim() || null, watermarkColumn: draft.watermarkColumn?.trim() || null,
-    logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])], columnMappings: (draft.columnMappings ?? []).map((m) => ({ ...m })),
+    logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])],
+    columnMappings: mappings.map((m) => ({ ...m, targetColumn: m.targetColumn?.trim() ?? '' })),
   });
   emit('update:show', false);
 }
+
 watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
+  sourceTablesSeq += 1;
+  targetTablesSeq += 1;
+  sourceSchemaSeq += 1;
+  targetSchemaSeq += 1;
   if (!visible || !incoming) return;
   Object.assign(draft, {
     id: incoming.id ?? null, executionStage: incoming.executionStage ?? 1, isEnabled: incoming.isEnabled ?? true,
@@ -195,10 +277,21 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
   });
   customBatchMode.value = !BATCH_SIZE_PRESETS.includes((draft.batchSize ?? DEFAULT_BATCH_SIZE) as 1000 | 2000 | 5000 | 10000);
   expandedAdvanced.value = dsStore.byId(draft.sourceDataSourceId)?.engine === 'Oracle' || dsStore.byId(draft.targetDataSourceId)?.engine === 'Oracle' ? ['advanced'] : [];
+  sourceTables.value = []; targetTables.value = [];
   sourceSchemaInfo.value = null; targetSchemaInfo.value = null;
   if (draft.sourceDataSourceId) { void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source'); if (draft.sourceTable) void loadSourceSchema(false); }
-  if (draft.targetDataSourceId) void fetchTables(draft.targetDataSourceId, draft.targetSchema, 'target').then(() => loadTargetSchemaIfExists());
+  if (draft.targetDataSourceId) void refreshTargetMetadata();
 }, { immediate: true });
+
+onUnmounted(() => {
+  disposed = true;
+  sourceTablesSeq += 1;
+  targetTablesSeq += 1;
+  sourceSchemaSeq += 1;
+  targetSchemaSeq += 1;
+});
+
+defineExpose({ refreshTargetMetadata });
 </script>
 
 <template>
@@ -213,7 +306,7 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
             <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="!draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
             <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
             <div class="field"><label>目标数据源 *</label><NSelect size="small" filterable :value="draft.targetDataSourceId || null" :options="dsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" /></div>
-            <div class="field"><label>目标 Schema</label><NInput v-model:value="draft.targetSchema" size="small" class="mono" placeholder="留空默认" /></div>
+            <div class="field"><label>目标 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.targetSchema" size="small" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingTarget" :disabled="!draft.targetDataSourceId" aria-label="刷新目标表列表" @click="refreshTargetMetadata"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
             <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
           </div>
           <div v-if="sourceSchemaInfo" class="meta-pills">

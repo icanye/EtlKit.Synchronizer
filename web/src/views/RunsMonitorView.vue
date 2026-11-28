@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from 'vue';
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router';
 import {
   NButton, NDataTable, NEmpty, NPopconfirm, NSelect, NSpace, NTag, useMessage,
@@ -34,6 +34,9 @@ const page = ref(1);
 const pageSize = ref(20);
 const selectedJobId = ref<string | null>(null);
 const selectedStatus = ref<SyncRunStatus | null>(null);
+/** 列表分页/筛选防竞态序号与卸载守卫（BUG-FE-10） */
+let loadSeq = 0;
+let disposed = false;
 
 const validStatuses = new Set<string>(RUN_STATUS_OPTIONS.map((o) => o.value));
 const readQuery = (val: unknown): string | null => {
@@ -66,6 +69,7 @@ async function loadJobs() {
 }
 
 async function loadRuns() {
+  const seq = ++loadSeq;
   loading.value = true;
   try {
     const res = await apiClient.GET('/api/runs', {
@@ -78,13 +82,16 @@ async function loadRuns() {
         },
       },
     });
+    // 丢弃快速切页或切换状态胶囊后才返回的过期响应，避免旧数据覆盖当前页。
+    if (disposed || seq !== loadSeq) return;
     const data = unwrapApiResponse<PagedRunsResponse>(res);
     runs.value = data.items ?? [];
     totalCount.value = data.totalCount ?? 0;
   } catch (err) {
+    if (disposed || seq !== loadSeq) return;
     message.error(extractErrorMessage(err, '加载运行历史失败'));
   } finally {
-    loading.value = false;
+    if (!disposed && seq === loadSeq) loading.value = false;
   }
 }
 
@@ -160,6 +167,10 @@ watch(
 );
 
 onMounted(() => void loadJobs());
+onUnmounted(() => {
+  disposed = true;
+  loadSeq += 1;
+});
 
 const columns = computed<DataTableColumns<SyncRunSummaryResponse>>(() => [
   {

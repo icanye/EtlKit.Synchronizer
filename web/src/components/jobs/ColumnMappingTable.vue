@@ -151,7 +151,15 @@ function formatSourceType(col?: ColumnSchema): string {
               {{ formatSourceType(lookupSourceCol(row.sourceColumn)) }}
             </td>
             <td>
-              <NInput size="tiny" class="mono" :value="row.targetColumn ?? ''" :disabled="disabled || row.isIncluded === false" placeholder="目标列名" @update:value="(v) => updateRow(idx, { targetColumn: v })" />
+              <NInput
+                size="tiny"
+                class="mono"
+                :value="row.targetColumn ?? ''"
+                :status="row.isIncluded !== false && !row.targetColumn?.trim() ? 'error' : undefined"
+                :disabled="disabled || row.isIncluded === false"
+                placeholder="目标列名"
+                @update:value="(v) => updateRow(idx, { targetColumn: v })"
+              />
             </td>
             <td>
               <NSelect size="tiny" clearable placeholder="自动映射" :value="row.targetTypeOverride ?? null" :options="typeOverrideOptions" :disabled="disabled || row.isIncluded === false" @update:value="(v: CanonicalDataType | null) => updateRow(idx, { targetTypeOverride: v })" />

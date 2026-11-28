@@ -11,6 +11,7 @@ import { useEnvironmentStore } from '@/stores/environments';
 import ConnectionTestResultBar from './ConnectionTestResultBar.vue';
 import {
   ENGINE_SELECT_OPTIONS,
+  buildTestAdHocDataSourcePayload,
   buildUpsertDataSourcePayload,
   createEngineFormModel,
   filterEngineOption,
@@ -106,12 +107,19 @@ async function handleTestConnection() {
   testing.value = true;
   testResult.value = null;
   try {
+    // 编辑态且密码留空时透传 existingDataSourceId，后端按安全门控复用既有加密凭据（严禁回填 "******"）。
+    const payload = buildTestAdHocDataSourcePayload(model, isEditMode.value ? props.dataSourceId : null);
     const result = unwrapApiResponse(
-      await apiClient.POST('/api/datasources/test', { body: buildUpsertDataSourcePayload(model) }),
+      await apiClient.POST('/api/datasources/test', { body: payload }),
     );
     if (!disposed) testResult.value = result;
   } catch (e) {
-    if (!disposed) message.error(extractErrorMessage(e, '测试连接请求失败'));
+    if (!disposed) {
+      const errMsg = extractErrorMessage(e, '测试连接请求失败');
+      // 将后端 400 安全校验（如留空密码但修改主机/端口/用户名或降级 SSL）同步呈现在抽屉内结果条与 Toast 中。
+      testResult.value = { isSuccess: false, errorMessage: errMsg };
+      message.error(errMsg, { duration: 6000 });
+    }
   } finally {
     if (!disposed) testing.value = false;
   }
@@ -141,13 +149,21 @@ async function handleSave() {
 }
 
 onMounted(async () => {
-  await envStore.ensureLoaded();
+  // 将环境预加载纳入 try/catch，避免后端暂不可达时产生未捕获拒绝并导致编辑态 loadingDetail 永久卡死。
+  try {
+    await envStore.ensureLoaded();
+  } catch (e) {
+    if (!disposed) {
+      message.warning(extractErrorMessage(e, '加载运行环境列表失败，环境选择项暂不可用'));
+    }
+  }
   if (disposed) return;
 
   if (!props.dataSourceId) {
     if (activeModel.value && !activeModel.value.environmentKey && envStore.currentEnvironmentKey) {
       activeModel.value.environmentKey = envStore.currentEnvironmentKey;
     }
+    loadingDetail.value = false;
     return;
   }
 

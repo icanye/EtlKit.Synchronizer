@@ -4,6 +4,7 @@ import type {
   DbEngine,
   DiscoverDatabasesRequest,
   DorisDriverOptions,
+  TestAdHocDataSourceRequest,
   UpsertDataSourceRequest,
 } from '@/api/types';
 import { DB_ENGINES, ENGINE_META, validateEndpointFieldValue } from '@/constants/engines';
@@ -252,6 +253,21 @@ export function buildUpsertDataSourcePayload(model: EngineFormModel): UpsertData
   };
 }
 
+/**
+ * 构造保存前临时测通请求载荷（BUG-FE-01）：
+ * 编辑态且密码框留空时自动附带 existingDataSourceId，通知后端复用库中加密凭据并执行安全门控；
+ * 若用户已输入新密码，则不附带 existingDataSourceId，直接使用新密码测试连接。
+ */
+export function buildTestAdHocDataSourcePayload(
+  model: EngineFormModel,
+  existingDataSourceId?: string | null,
+): TestAdHocDataSourceRequest {
+  return {
+    ...buildUpsertDataSourcePayload(model),
+    existingDataSourceId: model.password.length === 0 && existingDataSourceId ? existingDataSourceId : null,
+  };
+}
+
 /** 构造服务端数据库名探查请求（允许 databaseName 为空，编辑态留空密码时附带 existingDataSourceId 复用原密文） */
 export function buildDiscoverDatabasesPayload(
   model: EngineFormModel,
@@ -259,6 +275,6 @@ export function buildDiscoverDatabasesPayload(
 ): DiscoverDatabasesRequest {
   return {
     ...buildUpsertDataSourcePayload(model),
-    existingDataSourceId: existingDataSourceId ?? null,
+    existingDataSourceId: model.password.length === 0 && existingDataSourceId ? existingDataSourceId : null,
   };
 }

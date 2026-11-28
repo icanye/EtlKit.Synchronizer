@@ -573,7 +573,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["UpsertDataSourceRequest"];
+                    "application/json": components["schemas"]["TestAdHocDataSourceRequest"];
                 };
             };
             responses: {
@@ -588,6 +588,15 @@ export interface paths {
                 };
                 /** @description Bad Request */
                 400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -688,7 +697,11 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["EnvironmentOverrideRequest"];
+                };
+            };
             responses: {
                 /** @description OK */
                 200: {
@@ -1322,7 +1335,11 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["EnvironmentOverrideRequest"];
+                };
+            };
             responses: {
                 /** @description Accepted */
                 202: {
@@ -1650,6 +1667,9 @@ export interface components {
             };
             doris?: components["schemas"]["DorisDriverOptionsDto"];
         } | null;
+        EnvironmentOverrideRequest: {
+            environmentKey?: string | null;
+        };
         EnvironmentResponse: {
             /** Format: uuid */
             id?: string;
@@ -1990,6 +2010,21 @@ export interface components {
              * @default null
              */
             estimatedRowCount: number | null;
+        };
+        TestAdHocDataSourceRequest: {
+            /** Format: uuid */
+            existingDataSourceId?: string | null;
+            name?: string;
+            engine?: components["schemas"]["DbEngine"];
+            host?: string;
+            /** Format: int32 */
+            port?: number;
+            databaseName?: string;
+            defaultSchema?: string | null;
+            username?: string;
+            password?: string | null;
+            environmentKey?: string | null;
+            options?: components["schemas"]["DriverProfileOptionsDto2"];
         };
         UpsertDataSourceRequest: {
             name?: string;

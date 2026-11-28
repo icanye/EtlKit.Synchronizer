@@ -114,30 +114,38 @@ web/
 
 ### Step 2: 环境与数据源配置体验 (`EnvironmentsView` & `DataSourcesView`)
 1. **`${VAR}` 变量联动提示**：在数据源的 `host`、`databaseName`、`defaultSchema`、`username` 及 `KeyValueTable` 安全扩展参数/映射值中统一复用 `VarInsertInput.vue`，提供当前 `EnvironmentProfile.variables` 快捷插入，严禁提供原始连接字符串输入框。
-2. **密码只写与留空保留逻辑**：
+2. **密码只写、留空复用与环境防竞态**：
    - 新建数据源时推荐填写 `password`（支持无密码本地开发库留空）；
-   - 编辑已有数据源且 `hasPassword === true` 时，密码框保持空白并显示 placeholder `"已加密，留空不修改"`，未改动时提交 `POST /api/datasources/{id}/update` 传 `password: null`，绝不回填 `"******"`。
+   - 编辑已有数据源且 `hasPassword === true` 时，密码框保持空白并显示 placeholder `"已加密，留空不修改"`，未改动时提交 `POST /api/datasources/{id}/update` 传 `password: null`，绝不回填 `"******"`；
+   - **编辑态留空密码测通**：点击“测试连接”调用 `POST /api/datasources/test` 时，若处于编辑态且密码框留空，透传 `existingDataSourceId`（与 `/api/datasources/databases` 一致）由后端按安全门控校验后复用既有加密凭据；遇 `400` 安全门控拒绝时在抽屉内 `ConnectionTestResultBar` 与 Toast 同步展示原因；
+   - **环境切换与删除一致性**：`EnvironmentsView` 使用递增 `detailSeq` + 卸载守卫防止快速切换环境或切至新建时慢响应串写表单；`useEnvironmentStore.reconcileSelectedKey()` 在删除最后一个环境后必须同步清空 `currentEnvironmentKey` 与 `localStorage`；
    - **HTTP 动词铁律**：前端所有接口调用均只使用 `GET` 与 `POST`（更新、删除、启停、取消分别调用 `/update`、`/delete`、`/enabled`、`/cancel`）。
-3. **按引擎独立视图与视图模型 (`engineFormModel.ts` & `engines/*FormView.vue`)**：
+3. **按引擎独立视图、键值双独立校验与视图模型 (`engineFormModel.ts` & `engines/*FormView.vue`)**：
    - 数据库类型采用支持 AutoComplete 过滤检索的 `NSelect`（匹配引擎名与别名如 `mssql`/`pg`/`doris`），**编辑模式严格锁定不可修改数据库类型**；
-   - 切换数据库类型或重新打开抽屉时，均通过 `createEngineFormModel` / `hydrateEngineFormModel` 创建全新独立的 ViewModel 实例并按 `ENGINE_FORM_VIEWS` 销毁重建对应引擎视图，严禁跨引擎共享同一表单实例；
+   - 切换数据库类型或重新打开抽屉时，均通过 `createEngineFormModel` / `hydrateEngineFormModel` 创建全新独立的 ViewModel 实例并按 `ENGINE_FORM_VIEWS` 销毁重建对应引擎视图，严禁跨引擎共享同一表单实例；`DataSourceFormDrawer` 的 `envStore.ensureLoaded()` 必须置于 `try/catch` 中防止后端不可达时卡死 `loadingDetail`；
+   - `KeyValueTable.vue` 必须对 `validateKey` 与 `validateValue` 独立求值（严禁用 `else if` 短路值校验），分别为键输入框与值输入框绑定独立 `:status`，确保含分号/控制字符的参数值即时标红并阻断保存；
    - `DorisFormView.vue`：展示 `feHttpPort` (`8030`)、`beHttpPort` (`8040`)、`streamLoadTimeoutSeconds` (`600`)、`maxFilterRatio` (`0.0`)、`probeConnectTimeoutMilliseconds` (`1500`)、`twoPhaseCommit` (`false`) 及折叠项 `beHostMap`（默认支持 `1.5s` 自动回退 `feHost`）；彻底不渲染 `trustedForLocalInfile`；
    - `MySqlFormView.vue`：默认折叠并关闭 `trustedForLocalInfile`（开启时弹出安全提示说明仅对可信内网自建 MySQL 启用，云 RDS 保持关闭自动走安全多行 `INSERT`）；
    - `SqlServerFormView.vue` / `PostgresFormView.vue` / `OracleFormView.vue`：复用 `BaseConnectionFields.vue` 与 `CommonDriverCollapse.vue`（通用 SSL、超时、`batchSizeOverride` 与白名单 `extraSafeParameters`）。
 4. **测通与库名自动检索 (`ConnectionTestResultBar.vue` & `BaseConnectionFields.vue`)**：
-   - `POST /api/datasources/test` 与 `POST /api/datasources/{id}/test` 在常规数据库连接失败时返回 `200 OK` + `{ isSuccess: false, errorMessage }`，成功时展示 `serverVersion`、`latencyMs` 与引擎 `capabilities`（Doris `alive_be_count` 等、MySQL `local_infile` 等）；
+   - `POST /api/datasources/test` 与 `POST /api/datasources/{id}/test` 在常规数据库连接失败时返回 `200 OK` + `{ isSuccess: false, errorMessage }`，成功时展示 `serverVersion`、`latencyMs` 与引擎 `capabilities`（Doris `alive_be_count` 等、MySQL `local_infile` 等）；`POST /api/datasources/{id}/test` 与 `POST /api/jobs/{id}/trigger` 兼容 `?environmentKey=` 查询参数与可选 JSON `requestBody`；
    - `POST /api/datasources/databases` 支持在数据源表单中点击“查找”检索服务端可选数据库列表并切换为可搜索、可自由输入的下拉框（未查找或随时点击“手输”可回退至手动输入与 `${VAR}` 模式；编辑态留空密码时自动携带 `existingDataSourceId` 复用已加密凭据）。
-5. **表单抽屉/弹窗独立实例与防误关护栏**：所有编辑型抽屉与确认弹窗（`DataSourceFormDrawer`、`TaskConfigDrawer`、`SchemaPlanModal`）严禁作为常驻单例跨次复用表单状态，必须由父级按独立会话 key（`v-if` + `:key` + `@after-leave` 销毁）在每次打开时挂载全新实例，并配置 `:mask-closable="false"` 防止点击空白遮罩丢失已填配置；保存成功后需先释放 `saving` 锁再显式关闭抽屉。
+5. **表单抽屉/弹窗独立实例与防误关护栏**：所有编辑型抽屉与确认弹窗（`DataSourceFormDrawer`、`TaskConfigDrawer`、`SchemaPlanModal`）严禁作为常驻单例跨次复用表单状态，必须由父级按独立会话 key（`v-if` + `:key` + `@after-leave` 销毁）在每次打开时挂载全新实例，并配置 `:mask-closable="false"` 防止点击空白遮罩丢失已填配置；保存成功后需先释放 `saving` 锁再显式关闭抽屉；`SchemaPlanModal` 在 `applying === true` 期间必须通过 `:closable="!applying"`、`:close-on-esc="!applying"` 与 `@update:show` 阻断所有关闭动作。
 
 ### Step 3: 表结构预览与同步作业编排 (`JobsListView` & `JobEditorView`)
-1. **级联元数据加载与水位线防回退保真**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。
+1. **级联元数据加载、竞态防护与水位线防回退保真**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`。切换源数据源或源表时必须清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步清空 `sourceSchema`），并为源/目标表列表与 Schema 探查维护独立递增序号防止慢响应覆盖；目标 Schema 同样配备刷新按钮，确认保存任务时校验至少保留 1 个有效映射列且已纳入列的目标列名非空。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。
 2. **无主键源表防呆护栏**：当探查发现 `!sourceSchema.hasPrimaryKey` 且未配置 `logicalKeyColumns` 时，前端自动锁定 `syncMode = FullOverwrite`，禁用 `IncrementalUpsert` **与** `IncrementalAppend`（对齐后端 `SyncTableTask.ValidateAgainstSourceSchema`）；当选择 `IncrementalAppend` 时标记 `watermarkColumn` 必填。
-3. **可配置批次大小 (`BatchSize`)**：提供快捷分段 `1000`、`2000`（默认）、`5000`、`10000` 及自定义数值输入，并展示默认 `32 MiB`（`maxBatchBytes`）双阈值说明。
-4. **分阶段拓扑编排 (`executionStage`)**：以 `StageTaskCard.vue` 按阶段分组列表（Stage 1 并行表 -> Stage 2 并行表）呈现父子表同步先后关系，不引入自由连线画布。
-5. **DDL 预览与破坏性变更 409 熔断 (`SchemaPlanModal.vue`)**：调用 `POST /api/schema/plan` 借助 `CodeViewer.vue` 展示同构/异构 DDL 与 `effectiveTargetSchema`；`canProceed === true` 且含安全操作时由用户勾选确认后调用 `POST /api/schema/apply`（`allowDestructive: false`）；当 `canProceed === false`（含破坏性变更或策略阻断）时红框阻断并禁用自动执行（对齐后端 `409 Conflict` 熔断，无法绕过）。
+3. **路由切换重置、保存并触发与 404 兜底 (`JobEditorView.vue` & `JobsListView.vue`)**：
+   - `JobEditorView` 必须 `watch(jobId, ..., { immediate: true })`（配合递增 `loadSeq`）在切换作业或返回 `/jobs/new` 前完整重置表单/任务/阶段状态；
+   - 新建态“保存并触发”在 `POST /api/jobs` 成功并水合后、调用 `trigger` 前立即 `router.replace('/jobs/:id/edit')`，若触发失败明确提示“作业已保存，但触发失败”，防止再次保存触发 `409` 重名冲突；
+   - 编辑态加载 `404`/异常时记录 `loadError`，展示 `<NEmpty>` 兜底与重试/返回按钮并禁用顶部保存与触发按钮；
+   - `JobsListView` 的环境覆盖触发浮层使用受控 `openTriggerPopoverId`，点击任意触发项后立即关闭。
+4. **可配置批次大小 (`BatchSize`)**：提供快捷分段 `1000`、`2000`（默认）、`5000`、`10000` 及自定义数值输入，并展示默认 `32 MiB`（`maxBatchBytes`）双阈值说明。
+5. **分阶段拓扑编排 (`executionStage`)**：以 `StageTaskCard.vue` 按阶段分组列表（Stage 1 并行表 -> Stage 2 并行表）呈现父子表同步先后关系，不引入自由连线画布。
+6. **DDL 预览、应用后重刷与破坏性变更 409 熔断 (`SchemaPlanModal.vue`)**：调用 `POST /api/schema/plan` 借助 `CodeViewer.vue` 展示同构/异构 DDL 与 `effectiveTargetSchema`；`canProceed === true` 且含安全操作时由用户勾选确认后调用 `POST /api/schema/apply`（`allowDestructive: false`），执行成功后立即重新调用 `loadPlan()` 刷新最新结构对比态并通过 `@applied` 联动 `JobEditorView` 刷新已打开 `TaskConfigDrawer` 的目标表缓存；当 `canProceed === false`（含破坏性变更或策略阻断）时红框阻断并禁用自动执行（对齐后端 `409 Conflict` 熔断，无法绕过）。
 
 ### Step 4: 实时运行监控 (`RunsMonitorView` & `RunDetailView`)
-1. **自适应轮询与终态一致性 (`useAdaptivePolling.ts`)**：仅当运行状态为 `Queued` 或 `Running` 时每 `2 秒` 串行轮询 `GET /api/runs/{runId}` 并显示 `2s 轮询` 与 `取消运行`（`POST /api/runs/{runId}/cancel`）；进入终态（`Succeeded` / `Failed` / `Cancelled` / `PartiallyFailed`）后立即停止定时器并隐藏轮询标签与取消按钮。
+1. **自适应轮询、卸载防复活与分页防竞态 (`useAdaptivePolling.ts` & `RunsMonitorView.vue`)**：仅当运行状态为 `Queued` 或 `Running` 时每 `2 秒` 串行轮询 `GET /api/runs/{runId}` 并显示 `2s 轮询` 与 `取消运行`（`POST /api/runs/{runId}/cancel`）；进入终态（`Succeeded` / `Failed` / `Cancelled` / `PartiallyFailed`）后立即停止定时器并隐藏轮询标签与取消按钮。`useAdaptivePolling` 必须维护永久 `disposed` 卸载熔断（卸载后 `start()`/`scheduleNext()` 均为无操作），`RunDetailView` 配合递增 `requestSeq` 与卸载守卫丢弃过期在途响应，杜绝轮询复活与 `visibilitychange` 监听泄漏；`RunsMonitorView` 分页/筛选通过递增 `loadSeq` 丢弃过期响应。
 2. **全宽表格与 8 KB 诊断抽屉 (`DiagnosticDrawer.vue`)**：采用全视口遮罩覆盖（不挤压底层表列），复用 `CodeViewer.vue` 展示真实的 `errorSummary` 与 `diagnosticExcerpt`（支持自动换行、复制与导出 `.log`），表级明细清晰呈现 `newWatermarkValue` 与 `autoIncrementReseededTo`。
 
 ---

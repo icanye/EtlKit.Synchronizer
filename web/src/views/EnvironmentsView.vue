@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { NButton, NEmpty, NInput, NInputNumber, NSpin, useDialog, useMessage } from 'naive-ui';
 import { Plus, Save, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
@@ -26,6 +26,9 @@ const loadingDetail = ref(false);
 const saving = ref(false);
 const deleting = ref(false);
 const varsHasErrors = ref(false);
+/** 详情拉取递增序号与卸载标记（BUG-FE-07）：防快速切换环境或切至新建态时慢响应串写表单 */
+let detailSeq = 0;
+let disposed = false;
 
 const form = reactive({
   key: '', name: '', description: '',
@@ -49,6 +52,8 @@ function applyProfileToForm(env: EnvironmentResponse) {
 }
 
 function startCreate() {
+  detailSeq += 1;
+  loadingDetail.value = false;
   mode.value = 'create';
   selectedKey.value = '';
   Object.assign(form, {
@@ -59,6 +64,7 @@ function startCreate() {
 
 async function selectEnvironment(key: string) {
   if (!key) return;
+  const seq = ++detailSeq;
   mode.value = 'edit';
   selectedKey.value = key;
   const cached = envStore.byKey(key);
@@ -66,11 +72,14 @@ async function selectEnvironment(key: string) {
   loadingDetail.value = true;
   try {
     const res = await apiClient.GET('/api/environments/{key}', { params: { path: { key } } });
+    // 仅当本次响应仍为最新序号且仍停留在同一编辑环境时才回填，杜绝跨环境串写。
+    if (disposed || seq !== detailSeq || mode.value !== 'edit' || selectedKey.value !== key) return;
     applyProfileToForm(unwrapApiResponse(res));
   } catch (e) {
+    if (disposed || seq !== detailSeq) return;
     message.error(extractErrorMessage(e, '加载环境详情失败'));
   } finally {
-    loadingDetail.value = false;
+    if (!disposed && seq === detailSeq) loadingDetail.value = false;
   }
 }
 
@@ -104,7 +113,9 @@ async function handleSave() {
       : await apiClient.POST('/api/environments/{key}/update', { params: { path: { key: selectedKey.value } }, body: payload });
     const saved = unwrapApiResponse(res);
     message.success(isCreateMode.value ? `已创建环境 ${saved.key ?? trimmedKey}` : '环境配置已保存');
+    detailSeq += 1;
     await envStore.refresh();
+    if (disposed) return;
     mode.value = 'edit';
     selectedKey.value = saved.key ?? trimmedKey;
     applyProfileToForm(saved);
@@ -143,12 +154,18 @@ function handleDelete() {
 onMounted(async () => {
   try {
     await envStore.refresh();
+    if (disposed) return;
     const preferred = envStore.byKey(envStore.currentEnvironmentKey)?.key ?? envStore.items[0]?.key;
     if (preferred) await selectEnvironment(preferred);
     else startCreate();
   } catch (e) {
-    message.error(extractErrorMessage(e, '加载运行环境列表失败'));
+    if (!disposed) message.error(extractErrorMessage(e, '加载运行环境列表失败'));
   }
+});
+
+onUnmounted(() => {
+  disposed = true;
+  detailSeq += 1;
 });
 </script>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   NAlert,
   NButton,
@@ -47,6 +47,8 @@ const errorMessage = ref<string | null>(null);
 const plan = ref<SchemaPlanResponse | null>(null);
 const confirmed = ref(false);
 const activeTab = ref<'ddl' | 'columns'>('ddl');
+let planSeq = 0;
+let disposed = false;
 
 const safeActions = computed<SchemaDiffItem[]>(() => plan.value?.safeActions ?? []);
 const blockingDiffs = computed<SchemaDiffItem[]>(() => toSchemaDiffItems(plan.value?.blockingDiffs));
@@ -75,19 +77,25 @@ const effectiveColumns = computed(() => plan.value?.effectiveTargetSchema?.colum
 /** 严格双态门控：仅当 canProceed === true 且存在可执行安全动作时允许勾选执行 */
 const canApply = computed(() => Boolean(plan.value?.canProceed && safeActions.value.length > 0));
 
-async function loadPlan() {
-  if (!props.request) return;
+async function loadPlan(): Promise<SchemaPlanResponse | null> {
+  if (!props.request || disposed) return null;
+  const seq = ++planSeq;
   loading.value = true;
   errorMessage.value = null;
   confirmed.value = false;
   try {
     const res = await apiClient.POST('/api/schema/plan', { body: props.request });
-    plan.value = unwrapApiResponse(res);
+    if (disposed || seq !== planSeq) return null;
+    const latest = unwrapApiResponse(res);
+    plan.value = latest;
+    return latest;
   } catch (err) {
+    if (disposed || seq !== planSeq) return null;
     plan.value = null;
     errorMessage.value = extractErrorMessage(err, '生成目标表结构计划失败');
+    return null;
   } finally {
-    loading.value = false;
+    if (!disposed && seq === planSeq) loading.value = false;
   }
 }
 
@@ -100,15 +108,24 @@ async function handleApply() {
       body: { ...props.request, allowDestructive: false },
     });
     const applied = unwrapApiResponse(res);
-    plan.value = applied;
+    if (disposed) return;
     confirmed.value = false;
     message.success(`目标表 ${targetFullName.value} 结构变更已成功执行`);
-    emit('applied', applied);
+    // BUG-FE-06：后端 /api/schema/apply 返回执行前计划快照，需立即重拉 /api/schema/plan 刷新最新对比态，
+    // 确保弹窗更新为“已存在目标表 / 结构已兼容，无需变更”，杜绝用户重复触发建表。
+    const refreshed = await loadPlan();
+    if (!disposed) emit('applied', refreshed ?? applied);
   } catch (err) {
-    message.error(extractErrorMessage(err, '执行目标表 DDL 变更失败'));
+    if (!disposed) message.error(extractErrorMessage(err, '执行目标表 DDL 变更失败'));
   } finally {
-    applying.value = false;
+    if (!disposed) applying.value = false;
   }
+}
+
+/** DDL 执行期间拦截一切关闭操作（右上角 ×、ESC 及外部状态更新），防止误关丢失执行反馈（BUG-FE-11） */
+function handleUpdateShow(visible: boolean) {
+  if (!visible && applying.value) return;
+  emit('update:show', visible);
 }
 
 const diffTypeLabel = (diff: SchemaDiffItem) =>
@@ -121,16 +138,31 @@ watch(
       activeTab.value = 'ddl';
       void loadPlan();
     } else if (!visible) {
+      planSeq += 1;
       confirmed.value = false;
       errorMessage.value = null;
     }
   },
   { immediate: true },
 );
+
+onUnmounted(() => {
+  disposed = true;
+  planSeq += 1;
+});
 </script>
 
 <template>
-  <NModal :show="show" preset="card" :mask-closable="false" :close-on-esc="!applying" style="width: 720px; max-width: 94vw" @update:show="(v) => emit('update:show', v)" @after-leave="emit('after-leave')">
+  <NModal
+    :show="show"
+    preset="card"
+    :closable="!applying"
+    :mask-closable="false"
+    :close-on-esc="!applying"
+    style="width: 720px; max-width: 94vw"
+    @update:show="handleUpdateShow"
+    @after-leave="emit('after-leave')"
+  >
     <template #header>
       <div class="plan-header">
         <span class="plan-header__title">目标表 DDL 预览</span>

@@ -10,6 +10,12 @@ interface EditableRow {
   value: string;
 }
 
+interface RowValidationError {
+  keyError: string | null;
+  valueError: string | null;
+  combined: string | null;
+}
+
 /**
  * 通用键值字典编辑表格：
  * 供环境 ${VAR} 字典、Doris beHostMap 及数据源 extraSafeParameters 复用。
@@ -96,35 +102,45 @@ watch(
   { immediate: true, deep: true },
 );
 
-/** 逐行计算实时校验错误（空键、重复键、正则及自定义黑名单/白名单校验） */
-const rowErrors = computed<Record<number, string | null>>(() => {
+/**
+ * 逐行计算实时校验错误（BUG-FE-02 修复）：
+ * 将键校验与值校验完全解耦，避免传入 validateKey 时因 else if 短路导致 validateValue 永久失效；
+ * 同时分别输出 keyError 与 valueError，以便键输入框与值输入框各自精确标红并阻断提交。
+ */
+const rowErrors = computed<Record<number, RowValidationError>>(() => {
   const counts = new Map<string, number>();
   for (const row of rows.value) {
     const k = row.key.trim().toLowerCase();
     if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
   }
 
-  const errors: Record<number, string | null> = {};
+  const errors: Record<number, RowValidationError> = {};
   for (const row of rows.value) {
     const k = row.key.trim();
+    let keyError: string | null = null;
     if (!k && row.value.trim()) {
-      errors[row.uid] = '键名不能为空';
+      keyError = '键名不能为空';
     } else if (k && (counts.get(k.toLowerCase()) ?? 0) > 1) {
-      errors[row.uid] = `存在重复键名 "${k}"`;
+      keyError = `存在重复键名 "${k}"`;
     } else if (k && props.keyPattern && !props.keyPattern.test(k)) {
-      errors[row.uid] = props.keyPatternMessage;
+      keyError = props.keyPatternMessage;
     } else if (k && props.validateKey) {
-      errors[row.uid] = props.validateKey(k);
-    } else if (props.validateValue) {
-      errors[row.uid] = props.validateValue(row.value, k);
-    } else {
-      errors[row.uid] = null;
+      keyError = props.validateKey(k);
     }
+
+    // 独立执行值校验：只要行内有键或值且配置了 validateValue，始终校验值合法性（防分号/控制字符注入）。
+    const valueError =
+      props.validateValue && (k.length > 0 || row.value.length > 0)
+        ? props.validateValue(row.value, k)
+        : null;
+
+    const combined = [keyError, valueError].filter(Boolean).join('；') || null;
+    errors[row.uid] = { keyError, valueError, combined };
   }
   return errors;
 });
 
-const hasErrors = computed(() => Object.values(rowErrors.value).some(Boolean));
+const hasErrors = computed(() => Object.values(rowErrors.value).some((e) => Boolean(e.combined)));
 watch(hasErrors, (val) => emit('validation-change', val), { immediate: true });
 
 function emitCurrent() {
@@ -173,7 +189,7 @@ defineExpose({ hasErrors, addRow });
           :value="row.key"
           :options="filterSuggestions(row.key)"
           :placeholder="keyPlaceholder"
-          :status="rowErrors[row.uid] ? 'error' : undefined"
+          :status="rowErrors[row.uid]?.keyError ? 'error' : undefined"
           :disabled="disabled"
           size="small"
           :get-show="() => true"
@@ -183,7 +199,7 @@ defineExpose({ hasErrors, addRow });
           v-else
           :value="row.key"
           :placeholder="keyPlaceholder"
-          :status="rowErrors[row.uid] ? 'error' : undefined"
+          :status="rowErrors[row.uid]?.keyError ? 'error' : undefined"
           :disabled="disabled"
           size="small"
           class="mono"
@@ -193,6 +209,7 @@ defineExpose({ hasErrors, addRow });
         <NInput
           :value="row.value"
           :placeholder="valuePlaceholder"
+          :status="rowErrors[row.uid]?.valueError ? 'error' : undefined"
           :disabled="disabled"
           size="small"
           class="mono"
@@ -222,7 +239,7 @@ defineExpose({ hasErrors, addRow });
         </div>
       </div>
 
-      <div v-if="rowErrors[row.uid]" class="kv-table__error">{{ rowErrors[row.uid] }}</div>
+      <div v-if="rowErrors[row.uid]?.combined" class="kv-table__error">{{ rowErrors[row.uid]?.combined }}</div>
     </div>
 
     <div>
