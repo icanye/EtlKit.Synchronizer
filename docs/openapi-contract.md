@@ -32,10 +32,14 @@
 - **认证方案（零重型框架）**：采用原生 .NET 9 `Bearer` 认证方案（`Authorization: Bearer <accessToken>`），服务端签发 256 位随机不透明令牌，仅在 `AuthSessions.TokenHash` 持久化其 `SHA-256` 摘要，支持登出、改密、重置密码、禁用/删除用户时即时吊销。OpenAPI v1 文档已声明 `components.securitySchemes.Bearer`，可在 `/scalar/v1` 直接配置令牌调试。
 - **密码存储与防爆破**：使用 `Rfc2898DeriveBytes.Pbkdf2`（SHA-256、`100,000` 次迭代、16 字节随机盐、32 字节摘要，格式 `v1$100000$<saltB64>$<hashB64>`）与 `CryptographicOperations.FixedTimeEquals` 恒定时间比对；连续 5 次登录失败锁定账号 15 分钟（返回 `429 Too Many Requests`）。
 - **首次部署引导与可选配置种子**：未配置 `Auth:SeedAdminUsername` / `Auth:SeedAdminPassword` 时严禁注入默认弱密码，前端先查询 `GET /api/auth/bootstrap-status` 并在 `isInitialized === false` 时引导调用 `POST /api/auth/setup` 创建首个 `Admin`；容器部署或自动化测试可通过 `Auth:SeedAdminUsername` + `Auth:SeedAdminPassword`（长度 `8..128`）在空用户表时自动初始化管理员。会话有效时长由 `Auth:SessionHours` 配置（默认 `12` 小时，范围 `1..720`）。
-- **默认拒绝（Default-Deny）与三角色权限矩阵**：全站启用 `FallbackPolicy = RequireAuthenticatedUser()`，仅 `/health`、`/api/auth/bootstrap-status`、`/api/auth/setup`、`/api/auth/login`、`/openapi/{documentName}.json`、`/scalar/**`、`/`、`/swagger` 显式允许匿名访问：
-  - **`Viewer`（只读审计员）**：可访问 `GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/change-password`、`GET /api/environments*`、`GET /api/datasources*`（含表与 Schema 探查）、`POST /api/schema/plan`、`GET /api/jobs*`、`GET /api/runs*`；
-  - **`Operator`（运维操作员，策略 `RequireOperator`）**：拥有 `Viewer` 全部只读权限，并可执行全部环境/数据源/作业增删改、数据源 `/test` 与 `/databases`、`POST /api/schema/apply`、作业 `/trigger` 与 `/enabled`、运行 `/cancel`；
-  - **`Admin`（系统管理员，策略 `RequireAdmin`）**：拥有 `Operator` 全部权限及全部 `/api/users*` 用户与角色管理权限。
+- **默认拒绝（Default-Deny）、三角色 RBAC 与行级数据权限（`IResourceAccessGuard`）**：全站启用 `FallbackPolicy = RequireAuthenticatedUser()`，仅 `/health`、`/api/auth/bootstrap-status`、`/api/auth/setup`、`/api/auth/login`、`/openapi/{documentName}.json`、`/scalar/**`、`/`、`/swagger` 显式允许匿名访问：
+  - **`Viewer`（只读观察员，纯净定向授权）**：默认空视野，仅可访问 `GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/change-password`，以及被 `SyncJobGrants` 显式授权的指定 `SyncJob`（`GET /api/jobs`、`GET /api/jobs/{id}`，子表自带源/目标数据源名称与引擎快照）和对应运行监控/脱敏日志（`GET /api/runs`、`GET /api/runs/{runId}`、`GET /api/runs/active-count`）。访问 `/api/environments*`、`/api/datasources*`、`/api/schema/*`、`/api/auth/shareable-users`、`/api/users*` 一律返回 `403 Forbidden`；未获授权的作业或运行 ID 一律返回 `404 Not Found`（防 GUID 枚举）；
+  - **`Operator`（运维操作员，策略 `RequireOperator`）**：
+    - **环境**：仅可只读查询 `GET /api/environments*`（写环境需 `Admin`，否则 `403`）；
+    - **数据源**：仅可见自有数据源（`OwnerUserId == me`，`EffectiveAccess = Owner`）与管理员发布的公共数据源（`SharedReadOnly` -> `ReadOnly` 仅可作源端；`SharedReadWrite` -> `Operate` 可作源/目）；不可见他人私有库（返 `404`）；不可修改/删除/复用他人公共库凭据（返 `403`）；不可提交 `shareScope != Private` 或 `trustedForLocalInfile == true`（返 `403`）；
+    - **作业与共享**：可见自有作业（`Owner`）及经 `SyncJobGrants` 共享给自己的作业（`Operate` / `ReadOnly`）。自有作业可完整增删改、触发与自助共享给已启用成员（通过 `GET /api/auth/shareable-users` 选人）；持有 `Operate` 替班授权的作业仅可查看、手动触发、取消运行与启停 Cron 调度，**不可修改配置、不可删除、不可再转授，且绝不继承原创建者私有数据源的引用权**；
+    - **降级实时熔断**：若某 `Operator` 被管理员降级为 `Viewer`，其既有 `Operate` 授权实时按 `min(UserRole, Permission)` 封顶为 `ReadOnly`；
+  - **`Admin`（系统管理员，策略 `RequireAdmin`）**：拥有全站所有环境、数据源（含 `SharedReadOnly`/`SharedReadWrite` 与 `TrustedForLocalInfile`）、作业、运行日志、作业/用户双向授权分配、离职资产一键过户以及 `/api/users*` 管理权限。
 
 ---
 
@@ -59,13 +63,13 @@
 
 ### 3.1 环境参数管理 (`/api/environments`)
 
-| 方法 | 路由 | 功能说明 |
-| :--- | :--- | :--- |
-| `GET` | `/api/environments` | 获取所有环境配置列表（如 `Dev`、`Test`、`Prod`） |
-| `GET` | `/api/environments/{key}` | 按 `key` 获取单个环境详情 |
-| `POST` | `/api/environments` | 创建新环境配置 |
-| `POST` | `/api/environments/{key}/update` | 更新指定环境的变量字典、默认批次大小、并发度与超时配置 |
-| `POST` | `/api/environments/{key}/delete` | 删除未被数据源或作业引用的环境配置 |
+| 方法 | 路由 | 权限要求 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/environments` | `RequireOperator` | 获取所有环境配置列表（如 `Dev`、`Test`、`Prod`；`Viewer` 返 `403`） |
+| `GET` | `/api/environments/{key}` | `RequireOperator` | 按 `key` 获取单个环境详情（`Viewer` 返 `403`） |
+| `POST` | `/api/environments` | `RequireAdmin` | 创建新环境配置（`Operator`/`Viewer` 返 `403`） |
+| `POST` | `/api/environments/{key}/update` | `RequireAdmin` | 更新指定环境的变量字典、默认批次大小、并发度与超时配置 |
+| `POST` | `/api/environments/{key}/delete` | `RequireAdmin` | 删除未被数据源或作业引用的环境配置 |
 
 **请求/响应示例 (`POST /api/environments`)**：
 ```json
@@ -86,16 +90,18 @@
 
 ### 3.2 数据源与驱动参数管理 (`/api/datasources`)
 
+> 本分组全部端点统一要求 **`RequireOperator`**（`Viewer` 访问一律返 `403`）。响应 DTO `DataSourceResponse` 新增 `ownerUserId`、`ownerUsername`、`ownerDisplayName`、`shareScope`（`Private` / `SharedReadOnly` / `SharedReadWrite`）与 `effectiveAccess`（`ReadOnly` / `Operate` / `Owner` / `Admin`）。请求 DTO `UpsertDataSourceRequest` 新增可选 `shareScope`（非管理员提交非 `Private` 或 `options.trustedForLocalInfile === true` 返 `403`）。
+
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/datasources` | 获取所有数据源列表（密码已脱敏，支持 `?engine=Doris` 过滤） |
-| `GET` | `/api/datasources/{id}` | 获取单个数据源及强类型驱动参数详情 |
-| `POST` | `/api/datasources` | 创建数据源（密码加密入库，校验安全参数白名单） |
-| `POST` | `/api/datasources/{id}/update` | 更新数据源配置（`password` 为空则保留原密码；已被任务引用时禁止变更 `engine`，返回 `409 Conflict`） |
-| `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源 |
-| `POST` | `/api/datasources/test` | 保存前临时测试数据源连接可用性与服务端版本（请求模型 `TestAdHocDataSourceRequest`，支持 `existingDataSourceId` 在寻址/认证参数未变更且未降级 SSL 时复用既有加密凭据；常规数据库连接失败返回 `200` 及 `{ isSuccess: false, errorMessage }`） |
-| `POST` | `/api/datasources/databases` | 按当前主机与账号凭据探查服务端可见数据库名列表（请求模型 `DiscoverDatabasesRequest`，未填库名时使用各引擎只读引导库 `master`/`postgres`/`information_schema`；支持 `existingDataSourceId` 受同源安全门控复用既有加密凭据） |
-| `POST` | `/api/datasources/{id}/test` | 测试已保存数据源在指定 `?environmentKey=Prod` 或可选 JSON 请求体 `TestSavedDataSourceRequest`（`{ "environmentKey": "Prod" }`，完整兼容 Chunked/HTTP2 与空请求体）下的连通性（返回 `ConnectionTestResult`，含引擎专属 `capabilities`） |
+| `GET` | `/api/datasources` | 获取当前用户可见的数据源列表（管理员全量，运维仅见自有及公共共享，支持 `?engine=Doris` 过滤） |
+| `GET` | `/api/datasources/{id}` | 获取单个可见数据源详情（他人私有库返 `404` 防枚举） |
+| `POST` | `/api/datasources` | 创建数据源（绑定 `OwnerUserId = me`，校验安全参数白名单与管理员特权项） |
+| `POST` | `/api/datasources/{id}/update` | 更新数据源配置（仅管理员或所有者可编辑，他人私有返 `404`、公共共享返 `403`；`password` 为空则保留原密码；已被引用禁止变更 `engine` 返 `409`） |
+| `POST` | `/api/datasources/{id}/delete` | 删除未被同步作业引用的数据源（仅管理员或所有者可删除） |
+| `POST` | `/api/datasources/test` | 保存前临时测试数据源连接（携带 `existingDataSourceId` 仅管理员或所有者可复用密文，他人私有返 `404`、公共库返 `403`；非管理员不可提交 `trustedForLocalInfile: true`） |
+| `POST` | `/api/datasources/databases` | 探查服务端可见数据库名列表（复用 `existingDataSourceId` 同源门控与所有权校验同 `/test`） |
+| `POST` | `/api/datasources/{id}/test` | 测试已保存可见数据源在指定环境下的连通性（他人私有返 `404`） |
 
 **创建数据源请求示例 (`POST /api/datasources`)**：
 ```json
@@ -134,12 +140,14 @@
 
 ### 3.3 元数据探查与表结构同步 (`/api/datasources/{id}/tables` & `/api/schema`)
 
+> 本分组全部端点均收紧为 **`RequireOperator`**（`Viewer` 访问返 `403`）。
+
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/datasources/{id}/tables` | 列出数据源下的所有表（支持 `?schema=dbo&environmentKey=Prod`） |
-| `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | 探查单表完整列结构、主键顺序、自增属性、规范化类型与当前最大自增值（支持 `?schema=dbo&environmentKey=Prod`） |
-| `POST` | `/api/schema/plan` | 对比源表与目标表（或生成全新同构/异构 `CREATE TABLE` DDL），返回 `SchemaSyncPlan`（含 `effectiveTargetSchema`）及 `isDestructive` 风险评估 |
-| `POST` | `/api/schema/apply` | 在目标库执行经确认的安全建表或增量 `ALTER TABLE` 计划（当 `canProceed === false` 即存在破坏性或策略阻断差异时，无论 `allowDestructive` 为何值均返回 `409 Conflict` 熔断） |
+| `GET` | `/api/datasources/{id}/tables` | 列出可见数据源下的所有表（他人私有库返 `404`） |
+| `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | 探查可见数据源单表完整列结构、主键顺序、自增属性与当前最大自增值（他人私有库返 `404`） |
+| `POST` | `/api/schema/plan` | 对比源表与目标表 DDL 预演（校验源库 `CanUseAsSource` 与目标库可见性，他人私有返 `404`） |
+| `POST` | `/api/schema/apply` | 在目标库执行经确认的安全建表或增量 `ALTER TABLE` 计划（校验源库 `CanUseAsSource` 与目标库 **`CanUseAsTarget`**，对 `SharedReadOnly` 目标库返 `403`，他人私有返 `404`，破坏性差异返 `409`） |
 
 **表结构计划响应示例 (`POST /api/schema/plan`)**：
 ```json
@@ -185,17 +193,23 @@
 
 ---
 
-### 3.4 同步作业与多表编排 (`/api/jobs`)
+### 3.4 同步作业、共享授权与多表编排 (`/api/jobs`)
 
-| 方法 | 路由 | 功能说明 |
-| :--- | :--- | :--- |
-| `GET` | `/api/jobs` | 获取所有同步作业摘要、Cron 表达式、下次计划执行时间与最近一次运行状态（SQL 侧按作业分组投影最新标量摘要） |
-| `GET` | `/api/jobs/{id}` | 获取作业完整配置及包含的所有 `SyncTableTask` 与列映射明细 |
-| `POST` | `/api/jobs` | 创建同步作业（强制新生成子任务 ID、校验枚举/Cron/同阶段目标唯一性/过滤 SQL 防注入，并刷新调度器） |
-| `POST` | `/api/jobs/{id}/update` | 更新同步作业及子表任务列表（作业处于 `Queued`/`Running` 活跃态时返回 `409 Conflict`；仅复用本作业内匹配任务 ID 并按含 Schema 规则安全继承水位线），实时热重载 Cron 调度计划 |
-| `POST` | `/api/jobs/{id}/enabled` | 快捷启停作业定时调度（`{ "isEnabled": true }`） |
-| `POST` | `/api/jobs/{id}/delete` | 删除同步作业（若有活跃运行先拒绝或提示取消） |
-| `POST` | `/api/jobs/{id}/trigger` | 立即手动触发一次同步作业（支持 `?environmentKey=Test` 或可选 JSON 请求体 `TriggerJobRequest` `{ "environmentKey": "Test" }`，兼容 Chunked/HTTP2 与空请求体），返回 `202 Accepted` 及完整 `SyncRunSummaryResponse` |
+> `SyncJobSummaryResponse` / `SyncJobDetailResponse` 新增 `ownerUserId`、`ownerUsername`、`ownerDisplayName`、`effectiveAccess`；`SyncJobDetailResponse.tasks` 升级为 `SyncTableTaskResponse[]`，内联只读快照 `sourceDataSourceName`、`sourceEngine`、`targetDataSourceName`、`targetEngine`，确保 `Viewer` 无需调 `/api/datasources` 即可完整展示作业详情。
+
+| 方法 | 路由 | 权限要求 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/jobs` | 已认证全角色 | 获取当前用户可见的同步作业摘要（管理员全量；运维看自有 + 被授权；`Viewer` 仅看被授权且 `effectiveAccess` 封顶为 `ReadOnly`） |
+| `GET` | `/api/jobs/{id}` | 已认证全角色 | 获取可见作业完整配置与 `SyncTableTaskResponse[]`（越权访问他人作业返 `404`） |
+| `POST` | `/api/jobs` | `RequireOperator` | 创建同步作业（绑定 `OwnerUserId = me`，逐表校验源库 `CanUseAsSource` 与目标库 `CanUseAsTarget`，`SharedReadOnly` 作目标返 `403`，他人私有返 `404`） |
+| `POST` | `/api/jobs/{id}/update` | `RequireOperator`（Admin/Owner） | 更新同步作业及子表任务（共享成员返 `403`，不可见返 `404`，活跃运行返 `409`；复核全部源/目标数据源权限） |
+| `POST` | `/api/jobs/{id}/enabled` | `RequireOperator`（Admin/Owner/Operate） | 快捷启停作业定时调度（仅 `ReadOnly` 返 `403`，不可见返 `404`） |
+| `POST` | `/api/jobs/{id}/delete` | `RequireOperator`（Admin/Owner） | 删除无活跃运行的同步作业（共享成员返 `403`，不可见返 `404`） |
+| `POST` | `/api/jobs/{id}/trigger` | `RequireOperator`（Admin/Owner/Operate） | 立即手动触发一次同步作业（支持 `?environmentKey=Test` 或可选 `TriggerJobRequest`，返 `202`） |
+| `GET` | `/api/jobs/{id}/grants` | `RequireOperator`（Admin/Owner） | 查询该作业的成员共享授权清单 `SyncJobGrantResponse[]` |
+| `POST` | `/api/jobs/{id}/grants` | `RequireOperator`（Admin/Owner） | 新增或更新成员共享授权 `UpsertJobGrantRequest { userId, permission }` -> `200 SyncJobGrantResponse`（禁授给 Admin/Owner、禁用用户或给 Viewer 授 `Operate` 返 `400`） |
+| `POST` | `/api/jobs/{id}/grants/{userId}/delete` | `RequireOperator`（Admin/Owner） | 撤销指定成员对本作业的共享授权，返 `204 No Content` |
+| `POST` | `/api/jobs/{id}/transfer-owner` | `RequireAdmin` | 移交单个作业所有权 `TransferOwnerRequest { targetUserId }` -> `200 SyncJobSummaryResponse`（目标须为启用 Admin/Operator） |
 
 **创建/更新同步作业请求示例 (`POST /api/jobs` / `POST /api/jobs/{id}/update`)**：
 ```json
@@ -246,11 +260,12 @@
 
 ### 3.5 运行历史、实时进度与任务取消 (`/api/runs`)
 
-| 方法 | 路由 | 功能说明 |
-| :--- | :--- | :--- |
-| `GET` | `/api/runs` | 分页查询运行历史（支持 `?jobId=...&status=Running&page=1&pageSize=20`，`page >= 1`，`pageSize` 范围 `1..200`，返回 `PagedRunsResponse: { items, totalCount, page, pageSize }`） |
-| `GET` | `/api/runs/{runId}` | 查询单次 `SyncRun` 汇总（含运行级 `errorSummary` / `diagnosticExcerpt`）及每张表的 `SyncTableRunLog` 实时读写行数、批次计数、推进水位线、序列校准值、心跳时间与错误诊断摘要 |
-| `POST` | `/api/runs/{runId}/cancel` | 立即向正在排队或执行中的 `runId` 发送协作式取消信号，中断底层读写流，返回 `CancelRunResponse: { runId, cancelSignaled, status }`（需 `RequireOperator`） |
+| 方法 | 路由 | 权限要求 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/runs` | 已认证全角色 | 分页查询当前用户可见作业范围内的运行历史（传入无权 `jobId` 筛选返回空页；支持 `?jobId=...&status=Running&page=1&pageSize=20`） |
+| `GET` | `/api/runs/active-count` | 已认证全角色 | 仅统计当前用户可见作业范围内的排队/运行中活跃实例数，返回 `200 ActiveRunsCountResponse { activeRuns }` |
+| `GET` | `/api/runs/{runId}` | 已认证全角色 | 查询单次可见运行的汇总指标与子表日志（越权访问不可见 `runId` 返 `404`） |
+| `POST` | `/api/runs/{runId}/cancel` | `RequireOperator`（Admin/Owner/Operate） | 发送协作式取消信号（不可见返 `404`，仅 `ReadOnly` 返 `403`） |
 
 ---
 
@@ -259,25 +274,29 @@
 | 方法 | 路由 | 权限要求 | 功能说明 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/auth/bootstrap-status` | 匿名 | 返回 `AuthBootstrapStatusResponse { isInitialized, sessionTimeoutHours }`，供前端判断是进入初始化引导还是账号登录 |
-| `POST` | `/api/auth/setup` | 匿名 | 首次部署创建系统管理员（`SetupAdminRequest { username, displayName?, password }`），返回 `201 AuthLoginResponse`；若已初始化返回 `409 Conflict` |
+| `POST` | `/api/auth/setup` | 匿名 | 首次部署创建系统管理员（`SetupAdminRequest { username, displayName?, password }`），同时认领存量未归属数据源（`SharedReadWrite`）与作业，返回 `201 AuthLoginResponse`；若已初始化返回 `409 Conflict` |
 | `POST` | `/api/auth/login` | 匿名 | 用户名密码登录（`LoginRequest { username, password }`），返回 `200 AuthLoginResponse { accessToken, tokenType, expiresAtUtc, user }`；连续失败 5 次锁定 15 分钟返回 `429 Too Many Requests` |
 | `POST` | `/api/auth/logout` | 已认证 | 立即吊销当前 Bearer 会话令牌，返回 `204 No Content` |
-| `GET` | `/api/auth/me` | 已认证 | 返回当前登录用户的脱敏信息 `AuthUserResponse { id, username, displayName, role, isEnabled, mustChangePassword, createdAtUtc, lastLoginAtUtc? }` |
-| `POST` | `/api/auth/change-password` | 已认证 | 校验旧密码并更新密码（`ChangePasswordRequest { currentPassword, newPassword }`），立即吊销该用户全部旧会话、置 `mustChangePassword = false` 并签发新 `200 AuthLoginResponse` |
+| `GET` | `/api/auth/me` | 已认证 | 返回当前登录用户的脱敏信息 `AuthUserResponse` |
+| `POST` | `/api/auth/change-password` | 已认证 | 校验旧密码并更新密码，吊销该用户全部旧会话、置 `mustChangePassword = false` 并签发新 `200 AuthLoginResponse` |
+| `GET` | `/api/auth/shareable-users` | `RequireOperator` | 返回可用于作业自助共享的已启用成员最小列表 `ShareableUserResponse[] { id, username, displayName, role }`（`Viewer` 返 `403`） |
 
 ---
 
-### 3.7 用户账号与角色管理 (`/api/users`)
+### 3.7 用户账号、授权分配与资产过户 (`/api/users`)
 
 > 本分组下全部端点均要求 **`RequireAdmin`** 策略（仅 `Admin` 角色可访问；`Operator` / `Viewer` 访问返回 `403 Forbidden` ProblemDetails）。
 
 | 方法 | 路由 | 功能说明 |
 | :--- | :--- | :--- |
 | `GET` | `/api/users` | 获取全部系统用户列表（返回 `AuthUserResponse[]`，绝不包含 `passwordHash`） |
-| `POST` | `/api/users` | 创建新用户（`CreateUserRequest { username, displayName?, password, role, mustChangePassword? }`），用户名大小写不敏感唯一，返回 `201 AuthUserResponse` |
-| `POST` | `/api/users/{id}/update` | 更新用户展示名、角色与启用状态（`UpdateUserRequest { displayName, role, isEnabled }`）；禁止禁用或降级最后一个启用的 `Admin`（`409 Conflict`）；禁用用户时立即吊销其全部会话 |
-| `POST` | `/api/users/{id}/reset-password` | 重置目标用户密码（`ResetUserPasswordRequest { newPassword, mustChangePassword? }`），默认置 `mustChangePassword = true`、清除锁定计数并立即吊销目标用户全部会话，返回 `204 No Content` |
-| `POST` | `/api/users/{id}/delete` | 删除目标用户并清理其全部会话（禁止删除当前登录账号或最后一个启用的 `Admin`，返回 `409 Conflict`），返回 `204 No Content` |
+| `POST` | `/api/users` | 创建新用户（`CreateUserRequest`），用户名大小写不敏感唯一，返回 `201 AuthUserResponse` |
+| `POST` | `/api/users/{id}/update` | 更新用户展示名、角色与启用状态；禁止禁用或降级最后一个启用 `Admin`（`409`）；禁用时吊销全部会话；将 `Operator` 降级为 `Viewer` 后其旧 `Operate` 授权实时按 `min(Role, Permission)` 封顶为只读 |
+| `POST` | `/api/users/{id}/reset-password` | 重置目标用户密码并立即吊销其全部会话，返回 `204 No Content` |
+| `POST` | `/api/users/{id}/delete` | 删除目标用户并级联清理其会话与被授权的 `SyncJobGrants`（若名下仍持有数据源或同步作业返回 `409 Conflict` 提示先执行资产过户；禁止自删或删末管理员） |
+| `GET` | `/api/users/{id}/grants` | 查询指定用户被授予的全部同步作业共享清单 `SyncJobGrantResponse[]` |
+| `POST` | `/api/users/{id}/grants/sync` | 原子同步指定用户被授权作业列表 `SyncUserJobGrantsRequest { grants: [{ syncJobId, permission }] }` -> `200 SyncJobGrantResponse[]`（对 `Viewer` 拒绝 `Operate` 返 `400`） |
+| `POST` | `/api/users/{id}/transfer-assets` | 单事务将指定用户名下全部数据源与作业一键过户给目标启用 `Admin`/`Operator`：`TransferUserAssetsRequest { targetUserId }` -> `200 TransferUserAssetsResponse { transferredDataSources, transferredJobs }` |
 
 ---
 

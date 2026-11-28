@@ -20,34 +20,36 @@ public static class EnvironmentEndpoints
     /// <returns>环境管理路由组构建器。</returns>
     public static RouteGroupBuilder MapEnvironmentEndpoints(this IEndpointRouteBuilder app)
     {
+        // 全局环境变量包含内网拓扑与 ${VAR} 凭据模板：仅运维与管理员可读（Viewer 一律 403），写操作收紧为仅 Admin。
         RouteGroupBuilder group = app.MapGroup("/api/environments")
-            .WithTags("Environments");
+            .WithTags("Environments")
+            .RequireAuthorization(AuthPolicies.RequireOperator);
 
         group.MapGet("/", GetEnvironmentsAsync)
-            .WithSummary("获取所有运行环境配置列表")
+            .WithSummary("获取所有运行环境配置列表（仅管理员与运维操作员可见）")
             .Produces<IReadOnlyList<EnvironmentResponse>>(StatusCodes.Status200OK);
 
         group.MapGet("/{key}", GetEnvironmentByKeyAsync)
-            .WithSummary("按唯一 Key 获取单个运行环境详情")
+            .WithSummary("按唯一 Key 获取单个运行环境详情（仅管理员与运维操作员可见）")
             .Produces<EnvironmentResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/", CreateEnvironmentAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("创建新的运行环境配置")
+            .RequireAuthorization(AuthPolicies.RequireAdmin)
+            .WithSummary("创建新的运行环境配置（仅系统管理员可执行）")
             .Produces<EnvironmentResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapPost("/{key}/update", UpsertEnvironmentAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("按 Key 创建或更新运行环境变量与默认并发/批次参数")
+            .RequireAuthorization(AuthPolicies.RequireAdmin)
+            .WithSummary("按 Key 创建或更新运行环境变量与默认并发/批次参数（仅系统管理员可执行）")
             .Produces<EnvironmentResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest);
 
         group.MapPost("/{key}/delete", DeleteEnvironmentAsync)
-            .RequireAuthorization(AuthPolicies.RequireOperator)
-            .WithSummary("删除未被数据源或同步作业引用的环境配置")
+            .RequireAuthorization(AuthPolicies.RequireAdmin)
+            .WithSummary("删除未被数据源或同步作业引用的环境配置（仅系统管理员可执行）")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);

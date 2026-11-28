@@ -210,3 +210,63 @@ public sealed class ResetUserPasswordRequest
     /// </summary>
     public bool? MustChangePassword { get; init; }
 }
+
+/// <summary>
+/// 供运维操作员在共享自有同步作业时选人的最小只读用户信息视图（仅返回已启用账号，不含敏感管理字段）。
+/// </summary>
+public sealed class ShareableUserResponse
+{
+    /// <summary>用户唯一主键 ID。</summary>
+    public Guid Id { get; init; }
+
+    /// <summary>登录用户名。</summary>
+    public string Username { get; init; } = string.Empty;
+
+    /// <summary>页面展示名称。</summary>
+    public string DisplayName { get; init; } = string.Empty;
+
+    /// <summary>RBAC 角色（<c>Admin</c> / <c>Operator</c> / <c>Viewer</c>）。</summary>
+    public UserRole Role { get; init; }
+}
+
+/// <summary>
+/// 管理员在用户管理侧批量同步目标用户被授权作业列表的单项配置。
+/// </summary>
+public sealed class UserJobGrantItemRequest
+{
+    /// <summary>被授权的同步作业 ID。</summary>
+    public Guid SyncJobId { get; init; }
+
+    /// <summary>授予该用户的作业权限级别（对 <c>Viewer</c> 仅允许 <c>ReadOnly</c>）。</summary>
+    public SyncJobGrantPermission Permission { get; init; } = SyncJobGrantPermission.ReadOnly;
+}
+
+/// <summary>
+/// 管理员原子同步单个用户被授权作业列表（<c>POST /api/users/{id}/grants/sync</c>）的请求载荷。
+/// </summary>
+public sealed class SyncUserJobGrantsRequest
+{
+    /// <summary>目标用户期望最终持有的全部作业授权列表（传空数组将清空该用户所有作业授权）。</summary>
+    public List<UserJobGrantItemRequest> Grants { get; init; } = [];
+}
+
+/// <summary>
+/// 离职或岗位变动时，管理员将某用户名下全部数据源与作业一键过户给目标成员的请求载荷。
+/// </summary>
+public sealed class TransferUserAssetsRequest
+{
+    /// <summary>接收资产所有权的目标用户 ID（必须为已启用的 <c>Admin</c> 或 <c>Operator</c>）。</summary>
+    public Guid TargetUserId { get; init; }
+}
+
+/// <summary>
+/// 离职资产一键过户结果响应。
+/// </summary>
+public sealed class TransferUserAssetsResponse
+{
+    /// <summary>本次成功过户的数据源数量。</summary>
+    public int TransferredDataSources { get; init; }
+
+    /// <summary>本次成功过户的同步作业数量。</summary>
+    public int TransferredJobs { get; init; }
+}

@@ -1,4 +1,5 @@
 using EtlKit.Synchronizer.Api.Contracts;
+using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
@@ -7,7 +8,14 @@ using EtlKit.Synchronizer.Infrastructure.Orchestration;
 namespace EtlKit.Synchronizer.Api.Mapping;
 
 /// <summary>
-/// 显式无反射的领域模型与 OpenAPI DTO 转换器，集中落实施加密码脱敏、保留既有密文与水位线保护逻辑。
+/// 数据源名称与引擎类型的只读快照，用于向作业详情中的 <see cref="SyncTableTaskResponse"/> 内联数据源摘要。
+/// </summary>
+/// <param name="Name">数据源展示名称。</param>
+/// <param name="Engine">数据源数据库引擎类型。</param>
+public sealed record DataSourceSnapshotInfo(string Name, DbEngine Engine);
+
+/// <summary>
+/// 显式无反射的领域模型与 OpenAPI DTO 转换器，集中落实施加密码脱敏、保留既有密文、行级权限摘要回显与水位线保护逻辑。
 /// </summary>
 public static class ApiDtoMapper
 {
@@ -35,7 +43,11 @@ public static class ApiDtoMapper
     /// <summary>
     /// 将 <see cref="DataSourceProfile"/> 转换为已脱敏的 OpenAPI 响应 DTO（绝不输出明文密码或底层密文）。
     /// </summary>
-    public static DataSourceResponse ToResponse(DataSourceProfile entity, ICredentialProtector protector)
+    public static DataSourceResponse ToResponse(
+        DataSourceProfile entity,
+        ICredentialProtector protector,
+        OwnerDisplayInfo? ownerInfo = null,
+        ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(protector);
@@ -56,6 +68,11 @@ public static class ApiDtoMapper
             HasPassword = hasPassword,
             MaskedPassword = protector.Mask(entity.EncryptedPassword),
             EnvironmentKey = entity.EnvironmentKey,
+            OwnerUserId = entity.OwnerUserId,
+            OwnerUsername = ownerInfo?.Username,
+            OwnerDisplayName = ownerInfo?.DisplayName,
+            ShareScope = entity.ShareScope,
+            EffectiveAccess = effectiveAccess,
             Options = ToDto(entity.Options),
             CreatedAtUtc = entity.CreatedAtUtc,
             UpdatedAtUtc = entity.UpdatedAtUtc
@@ -315,7 +332,9 @@ public static class ApiDtoMapper
         SyncJob job,
         SyncRun? latestRun,
         bool isRunning,
-        DateTime nowUtc)
+        DateTime nowUtc,
+        OwnerDisplayInfo? ownerInfo = null,
+        ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin)
     {
         ArgumentNullException.ThrowIfNull(job);
         return new SyncJobSummaryResponse
@@ -338,19 +357,26 @@ public static class ApiDtoMapper
             LastRunId = latestRun?.Id,
             LastRunStatus = latestRun?.Status,
             LastRunAtUtc = latestRun?.CreatedAtUtc,
+            OwnerUserId = job.OwnerUserId,
+            OwnerUsername = ownerInfo?.Username,
+            OwnerDisplayName = ownerInfo?.DisplayName,
+            EffectiveAccess = effectiveAccess,
             CreatedAtUtc = job.CreatedAtUtc,
             UpdatedAtUtc = job.UpdatedAtUtc
         };
     }
 
     /// <summary>
-    /// 将 <see cref="SyncJob"/> 转换为包含子表任务明细的完整详情响应。
+    /// 将 <see cref="SyncJob"/> 转换为包含子表任务明细与数据源只读快照的完整详情响应。
     /// </summary>
     public static SyncJobDetailResponse ToDetailResponse(
         SyncJob job,
         SyncRun? latestRun,
         bool isRunning,
-        DateTime nowUtc)
+        DateTime nowUtc,
+        OwnerDisplayInfo? ownerInfo = null,
+        ResourceAccessLevel effectiveAccess = ResourceAccessLevel.Admin,
+        IReadOnlyDictionary<Guid, DataSourceSnapshotInfo>? dataSourceSnapshots = null)
     {
         ArgumentNullException.ThrowIfNull(job);
         return new SyncJobDetailResponse
@@ -373,12 +399,60 @@ public static class ApiDtoMapper
             LastRunId = latestRun?.Id,
             LastRunStatus = latestRun?.Status,
             LastRunAtUtc = latestRun?.CreatedAtUtc,
+            OwnerUserId = job.OwnerUserId,
+            OwnerUsername = ownerInfo?.Username,
+            OwnerDisplayName = ownerInfo?.DisplayName,
+            EffectiveAccess = effectiveAccess,
             CreatedAtUtc = job.CreatedAtUtc,
             UpdatedAtUtc = job.UpdatedAtUtc,
             Tasks = job.Tasks
                 .OrderBy(t => t.ExecutionStage)
                 .ThenBy(t => t.SourceTable, StringComparer.OrdinalIgnoreCase)
+                .Select(t => ToTaskResponse(t, dataSourceSnapshots))
                 .ToList()
+        };
+    }
+
+    /// <summary>
+    /// 将单表同步任务实体转换为内联源/目标数据源快照的只读响应视图。
+    /// </summary>
+    public static SyncTableTaskResponse ToTaskResponse(
+        SyncTableTask task,
+        IReadOnlyDictionary<Guid, DataSourceSnapshotInfo>? dataSourceSnapshots = null)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        DataSourceSnapshotInfo? src = null;
+        DataSourceSnapshotInfo? dst = null;
+        dataSourceSnapshots?.TryGetValue(task.SourceDataSourceId, out src);
+        dataSourceSnapshots?.TryGetValue(task.TargetDataSourceId, out dst);
+
+        return new SyncTableTaskResponse
+        {
+            Id = task.Id,
+            SyncJobId = task.SyncJobId,
+            ExecutionStage = task.ExecutionStage,
+            IsEnabled = task.IsEnabled,
+            SourceDataSourceId = task.SourceDataSourceId,
+            SourceDataSourceName = src?.Name,
+            SourceEngine = src?.Engine,
+            SourceSchema = task.SourceSchema,
+            SourceTable = task.SourceTable,
+            ParameterizedFilterSql = task.ParameterizedFilterSql,
+            TargetDataSourceId = task.TargetDataSourceId,
+            TargetDataSourceName = dst?.Name,
+            TargetEngine = dst?.Engine,
+            TargetSchema = task.TargetSchema,
+            TargetTable = task.TargetTable,
+            SyncMode = task.SyncMode,
+            SchemaSyncPolicy = task.SchemaSyncPolicy,
+            BatchSize = task.BatchSize,
+            MaxBatchBytes = task.MaxBatchBytes,
+            WatermarkColumn = task.WatermarkColumn,
+            LastWatermarkValue = task.LastWatermarkValue,
+            LogicalKeyColumns = task.LogicalKeyColumns,
+            ColumnMappings = task.ColumnMappings,
+            OracleEmptyStringPolicy = task.OracleEmptyStringPolicy,
+            HighPrecisionNumericPolicy = task.HighPrecisionNumericPolicy
         };
     }
 

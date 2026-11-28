@@ -33,10 +33,10 @@ description: >-
 4. 若涉及具体数据库读写或 DDL 行为变更，同时激活并遵循 `db-adapter-playbook` 技能。
 
 ### Step 3: 演进 SQLite WAL 持久化与原生编排器 (`src/EtlKit.Synchronizer.Infrastructure`)
-1. **SQLite WAL 8 表演化 (`SynchronizerDbContext`)**：
-   - 6 张同步元数据表（`EnvironmentProfiles`、`DataSourceProfiles`、`SyncJobs`、`SyncTableTasks`、`SyncRuns`、`SyncTableRunLogs`）+ 2 张原生认证会话表（`UserAccounts`、`AuthSessions`）；新增嵌套配置属性优先归入既有 JSON 值转换列（`OptionsJson`、`ColumnMappingsJson`、`VariablesJson`）。
+1. **SQLite WAL 9 表演化 (`SynchronizerDbContext`)**：
+   - 6 张同步元数据表（`EnvironmentProfiles`、`DataSourceProfiles`（含 `OwnerUserId`/`ShareScope`）、`SyncJobs`（含 `OwnerUserId`）、`SyncTableTasks`、`SyncRuns`、`SyncTableRunLogs`）+ 2 张原生认证会话表（`UserAccounts`、`AuthSessions`）+ 1 张作业显式共享授权表（`SyncJobGrants`，复合主键 `(SyncJobId, UserId)` + 双 `CASCADE` 外键）；新增嵌套配置属性优先归入既有 JSON 值转换列（`OptionsJson`、`ColumnMappingsJson`、`VariablesJson`）。
    - **列表 JSON 转换器铁律 (`SqliteJsonValueConverters`)**：`List<T>` 必须使用独立的 `SerializeList<T>`（空值输出 `"[]"` 而非 `"{}"`），防止 EF Core 快照比较器反序列化抛 `JsonException`。
-   - **既有 SQLite 库平滑升级铁律**：在 `SynchronizerDatabaseInitializer.InitializeAsync` 中，除 `EnsureCreatedAsync` 外，针对新增表（如 `UserAccounts`/`AuthSessions` 及唯一索引）必须执行幂等 `CREATE TABLE IF NOT EXISTS` / `CREATE [UNIQUE] INDEX IF NOT EXISTS`，确保老版本 `App_Data/synchronizer.db` 无需删库即可平滑升级；同时确保 `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;` 始终生效，且 `CleanupStaleRunsAsync` 崩溃自愈必须加载完整 `TableLogs` 重算父级 `SyncRun` 聚合计数。
+   - **既有 SQLite 库平滑升级铁律**：在 `SynchronizerDatabaseInitializer.InitializeAsync` 中，除 `EnsureCreatedAsync` 外，针对新增表（`UserAccounts`/`AuthSessions`/`SyncJobGrants` 及索引）必须执行幂等 `CREATE TABLE IF NOT EXISTS` / `CREATE [UNIQUE] INDEX IF NOT EXISTS`，并通过 `PRAGMA table_info` 幂等补齐 `DataSourceProfiles.OwnerUserId`/`ShareScope` 与 `SyncJobs.OwnerUserId`；自动将未归属历史数据源（默认置 `SharedReadWrite`）与作业认领给首个启用管理员（`POST /api/auth/setup` 首次引导时同步调用 `ClaimUnownedAssetsAsync`）；同时确保 `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;` 始终生效，且 `CleanupStaleRunsAsync` 崩溃自愈必须加载完整 `TableLogs` 重算父级 `SyncRun` 聚合计数。
 2. **并发与 DI 作用域隔离 (`ISyncJobOrchestrator`)**：
    - 后台线程及 `Parallel.ForEachAsync` 并行同步分支内，**每次数据库读写必须通过 `IDbContextFactory<SynchronizerDbContext>.CreateDbContextAsync(ct)` 或 `IServiceScopeFactory.CreateAsyncScope()` 获取独立实例**，严禁跨并发分支共享同一个 `SynchronizerDbContext`。
    - **锁与 CTS 生命周期铁律**：`_activeJobRuns` 移除一律使用 `TryRemove(new KeyValuePair<Guid, Guid>(syncJobId, runId))` 原子比对移除；`CancellationTokenSource` 由 `ProcessQueuedRunAsync.finally` 单一路径释放（`CancelRunAsync` 仅发 `CancelAsync()`），`SyncSchedulerHostedService.ConsumeRunQueueAsync` 消费循环内必须包裹异常隔离；`TriggerJobAsync` 入队失败/取消须以 `CancellationToken.None` 补偿终态化已落库 `SyncRun`。
@@ -50,9 +50,13 @@ description: >-
    - `SecretRedactor.Redact` 内置连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除。
 
 ### Step 4: 演进 `.NET 9` OpenAPI 端点 (`src/EtlKit.Synchronizer.Api`)
-1. **默认拒绝与 RBAC 策略铁律**：
-   - 全站默认启用 `FallbackPolicy = RequireAuthenticatedUser()` + 自定义 `BearerTokenAuthenticationHandler`（方案名 `"Bearer"`），401/403 统一输出 RFC 9457 `application/problem+json` 中文 `ProblemDetails`（绝不返回空体或 302）。
-   - 新增任何端点时必须明确声明其权限级别：仅公开引导/登录/健康/文档端点可加 `.AllowAnonymous()`；所有业务写操作/探测/DDL 应用/触发/取消必须附加 `.RequireAuthorization(AuthPolicies.RequireOperator)`；所有用户管理端点必须附加 `.RequireAuthorization(AuthPolicies.RequireAdmin)`；只读查询与 `/api/schema/plan` 依赖 `FallbackPolicy` 允许已认证三角色访问。
+1. **默认拒绝、RBAC 策略与统一行级裁决器 (`IResourceAccessGuard`) 铁律**：
+   - 全站默认启用 `FallbackPolicy = RequireAuthenticatedUser()` + 自定义 `BearerTokenAuthenticationHandler`（方案名 `"Bearer"`，每请求查库获取最新角色与启用态），401/403 统一输出 RFC 9457 `application/problem+json` 中文 `ProblemDetails`（绝不返回空体或 302）。
+   - 全站行级权限统一经无状态单例 `IResourceAccessGuard`（`Api/Security/ResourceAccessGuard.cs`）裁决：
+     - **环境**：读收紧为 `RequireOperator`（`Viewer` 返 `403`），写收紧为 `RequireAdmin`（`Operator` 返 `403`）；
+     - **数据源与 Schema**：全组收紧为 `RequireOperator`（`Viewer` 返 `403`）；`Operator` 仅见自有及公共共享库，他人私有库统一返 `404` 防 GUID 枚举，公共只读库作目标或 `/schema/apply` 返 `403`，修改/删除/复用他人公共库 `existingDataSourceId` 返 `403`，非 `Admin` 提交 `ShareScope != Private` 或 `TrustedForLocalInfile == true` 返 `403`；
+     - **作业、共享与运行记录**：`Viewer` 纯净定向授权（默认空视野，仅只读被 `SyncJobGrants` 显式授权的作业及其运行记录/脱敏日志，`SyncTableTaskResponse` 内联数据源名称与引擎快照）；`Operate` 替班授权仅允许触发、取消、启停，不可改配/删除/转授且绝不传递原创建者私有数据源引用权；角色降级时按 `min(UserRole, Permission)` 实时封顶；`GET /api/runs/active-count` 严格按当前用户可见作业范围计数；
+     - **双向授权与离职资产过户**：作业侧 `GET/POST /api/jobs/{id}/grants` & `/delete`（Admin 或作业 Owner，配合 `GET /api/auth/shareable-users` 选人）、用户侧 `GET /api/users/{id}/grants` & `POST /api/users/{id}/grants/sync`（`RequireAdmin`）、单作业/用户全量过户 `POST /api/jobs/{id}/transfer-owner` & `POST /api/users/{id}/transfer-assets`（`RequireAdmin`），删除仍持有数据源或作业的用户返 `409 Conflict`。
    - OpenAPI `DocumentTransformer`/`OperationTransformer` 自动注册 `Bearer` HTTP SecurityScheme 并为非匿名端点附加 SecurityRequirement。
 2. **DTO 与领域实体分离**：在 `Api` 层定义明确的 Request / Response DTO（全部附带中文 `/// <summary>` 文档注释），使用显式静态映射方法转换（零 AutoMapper 反射魔法）；可选 JSON 请求体端点直接绑定可空 DTO 参数（如 `TriggerJobRequest? body`、`TestSavedDataSourceRequest? body`），**严禁使用 `HttpRequest.ContentLength > 0` 判断请求体**（兼容 Chunked/HTTP2 并自动生成完整 OpenAPI `requestBody` 与 Schema）。
 3. **安全与协议强制检查**：

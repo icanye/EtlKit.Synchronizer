@@ -51,10 +51,27 @@ public static class UserEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapPost("/{id:guid}/delete", DeleteUserAsync)
-            .WithSummary("删除系统用户账号（禁止删除当前登录账号或最后一个启用管理员）")
+            .WithSummary("删除系统用户账号（禁止删除当前登录账号、最后一个启用管理员或仍持有数据源/作业资产的账号）")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapGet("/{id:guid}/grants", GetUserGrantsAsync)
+            .WithSummary("查询指定用户当前被授予的全部同步作业共享授权清单（仅系统管理员可见）")
+            .Produces<IReadOnlyList<SyncJobGrantResponse>>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/grants/sync", SyncUserGrantsAsync)
+            .WithSummary("原子同步指定用户被授权的同步作业清单（对 Viewer 自动拒绝 Operate 级别）")
+            .Produces<IReadOnlyList<SyncJobGrantResponse>>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/transfer-assets", TransferUserAssetsAsync)
+            .WithSummary("单事务将指定用户名下全部数据源与同步作业一键过户给目标启用 Admin 或 Operator")
+            .Produces<TransferUserAssetsResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         return group;
     }
@@ -299,6 +316,21 @@ public static class UserEndpoints
             }
         }
 
+        // 离职资产保护：若目标用户仍持有数据源或同步作业，必须先执行一键资产过户，避免产生无主资产或外键删除失败。
+        int ownedDataSources = await db.DataSourceProfiles
+            .AsNoTracking()
+            .CountAsync(d => d.OwnerUserId == id, ct);
+        int ownedJobs = await db.SyncJobs
+            .AsNoTracking()
+            .CountAsync(j => j.OwnerUserId == id, ct);
+        if (ownedDataSources > 0 || ownedJobs > 0)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "用户仍持有数据源或作业资产",
+                detail: $"用户 '{entity.Username}' 名下仍持有 {ownedDataSources} 个数据源与 {ownedJobs} 个同步作业，请先执行资产过户（POST /api/users/{id}/transfer-assets）后再删除账号。");
+        }
+
         await db.AuthSessions
             .Where(s => s.UserId == id)
             .ExecuteDeleteAsync(ct);
@@ -306,5 +338,268 @@ public static class UserEndpoints
         db.UserAccounts.Remove(entity);
         await db.SaveChangesAsync(ct);
         return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetUserGrantsAsync(
+        Guid id,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        CancellationToken ct)
+    {
+        bool userExists = await db.UserAccounts.AsNoTracking().AnyAsync(u => u.Id == id, ct);
+        if (!userExists)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "用户不存在",
+                detail: $"未找到 ID 为 '{id}' 的用户账号。");
+        }
+
+        List<SyncJobGrantResponse> grants = await JobGrantEndpoints.LoadGrantsForUserAsync(db, accessGuard, id, ct);
+        return Results.Ok(grants);
+    }
+
+    private static async Task<IResult> SyncUserGrantsAsync(
+        Guid id,
+        SyncUserJobGrantsRequest request,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        CancellationToken ct)
+    {
+        CurrentUserContext adminUser = accessGuard.ResolveCurrentUser(principal);
+        UserAccount? targetUser = await db.UserAccounts
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == id, ct);
+        if (targetUser is null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "用户不存在",
+                detail: $"未找到 ID 为 '{id}' 的用户账号。");
+        }
+
+        if (!targetUser.IsEnabled)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "目标用户已禁用",
+                detail: $"用户 '{targetUser.Username}' 处于禁用状态，无法分配作业授权。");
+        }
+
+        List<UserJobGrantItemRequest> requestedItems = request.Grants ?? [];
+        if (targetUser.Role == UserRole.Admin && requestedItems.Count > 0)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "无需向管理员授作业权限",
+                detail: $"用户 '{targetUser.Username}' 为系统管理员，默认拥有全量作业控制权，不允许配置显式授权项。");
+        }
+
+        var seenJobIds = new HashSet<Guid>();
+        foreach (UserJobGrantItemRequest? item in requestedItems)
+        {
+            if (item is null || item.SyncJobId == Guid.Empty)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "授权项参数无效",
+                    detail: "每条作业授权项都必须包含有效的 syncJobId。");
+            }
+
+            if (!Enum.IsDefined(item.Permission))
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "无效的作业授权级别",
+                    detail: $"授权级别 '{item.Permission}' 不是有效的 SyncJobGrantPermission。");
+            }
+
+            if (!seenJobIds.Add(item.SyncJobId))
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "重复的作业授权项",
+                    detail: $"请求列表中包含重复的作业 ID '{item.SyncJobId}'。");
+            }
+
+            if (targetUser.Role == UserRole.Viewer && item.Permission == SyncJobGrantPermission.Operate)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Viewer 仅允许授予只读权限",
+                    detail: $"用户 '{targetUser.Username}' 角色为只读观察员（Viewer），禁止授予 Operate 运维替班权限。");
+            }
+        }
+
+        if (seenJobIds.Count > 0)
+        {
+            var matchedJobs = await db.SyncJobs
+                .AsNoTracking()
+                .Where(j => seenJobIds.Contains(j.Id))
+                .Select(j => new { j.Id, j.Name, j.OwnerUserId })
+                .ToListAsync(ct);
+
+            if (matchedJobs.Count != seenJobIds.Count)
+            {
+                Guid missingJobId = seenJobIds.Except(matchedJobs.Select(j => j.Id)).First();
+                return Results.Problem(
+                    statusCode: StatusCodes.Status404NotFound,
+                    title: "同步作业不存在",
+                    detail: $"未找到 ID 为 '{missingJobId}' 的同步作业。");
+            }
+
+            var ownedJob = matchedJobs.FirstOrDefault(j => j.OwnerUserId == targetUser.Id);
+            if (ownedJob is not null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "禁止向作业所有者授权",
+                    detail: $"用户 '{targetUser.Username}' 已经是作业 '{ownedJob.Name}' 的所有者，无需添加共享授权。");
+            }
+        }
+
+        DateTime nowUtc = DateTime.UtcNow;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        List<SyncJobGrant> existingGrants = await db.SyncJobGrants
+            .Where(g => g.UserId == id)
+            .ToListAsync(ct);
+
+        Dictionary<Guid, SyncJobGrant> existingByJobId = existingGrants.ToDictionary(g => g.SyncJobId);
+        Dictionary<Guid, SyncJobGrantPermission> desiredByJobId = requestedItems.ToDictionary(i => i.SyncJobId, i => i.Permission);
+
+        foreach (SyncJobGrant obsolete in existingGrants.Where(g => !desiredByJobId.ContainsKey(g.SyncJobId)))
+        {
+            db.SyncJobGrants.Remove(obsolete);
+        }
+
+        foreach (var (jobId, permission) in desiredByJobId)
+        {
+            if (existingByJobId.TryGetValue(jobId, out SyncJobGrant? current))
+            {
+                if (current.Permission != permission)
+                {
+                    current.Permission = permission;
+                    current.GrantedByUserId = adminUser.UserId;
+                    current.GrantedAtUtc = nowUtc;
+                }
+            }
+            else
+            {
+                db.SyncJobGrants.Add(new SyncJobGrant
+                {
+                    SyncJobId = jobId,
+                    UserId = id,
+                    Permission = permission,
+                    GrantedByUserId = adminUser.UserId,
+                    GrantedAtUtc = nowUtc
+                });
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+
+        List<SyncJobGrantResponse> synced = await JobGrantEndpoints.LoadGrantsForUserAsync(db, accessGuard, id, ct);
+        return Results.Ok(synced);
+    }
+
+    private static async Task<IResult> TransferUserAssetsAsync(
+        Guid id,
+        TransferUserAssetsRequest request,
+        SynchronizerDbContext db,
+        CancellationToken ct)
+    {
+        bool sourceExists = await db.UserAccounts.AsNoTracking().AnyAsync(u => u.Id == id, ct);
+        if (!sourceExists)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "源用户不存在",
+                detail: $"未找到 ID 为 '{id}' 的用户账号。");
+        }
+
+        if (request.TargetUserId == Guid.Empty)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "目标接收用户 ID 无效",
+                detail: "必须指定有效的资产接收用户 ID。");
+        }
+
+        if (request.TargetUserId == id)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "目标用户不能与原用户相同",
+                detail: "资产过户的目标用户必须与原所有者不同。");
+        }
+
+        UserAccount? targetUser = await db.UserAccounts
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == request.TargetUserId, ct);
+        if (targetUser is null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "目标用户不存在",
+                detail: $"未找到 ID 为 '{request.TargetUserId}' 的目标用户账号。");
+        }
+
+        if (!targetUser.IsEnabled)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "目标用户已禁用",
+                detail: $"用户 '{targetUser.Username}' 处于禁用状态，无法接收资产过户。");
+        }
+
+        if (targetUser.Role == UserRole.Viewer)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "禁止将资产过户给只读观察员",
+                detail: $"用户 '{targetUser.Username}' 角色为 Viewer，资产接收方必须为已启用的 Admin 或 Operator。");
+        }
+
+        DateTime nowUtc = DateTime.UtcNow;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+
+        List<DataSourceProfile> ownedDataSources = await db.DataSourceProfiles
+            .Where(d => d.OwnerUserId == id)
+            .ToListAsync(ct);
+        foreach (DataSourceProfile ds in ownedDataSources)
+        {
+            ds.OwnerUserId = targetUser.Id;
+            ds.UpdatedAtUtc = nowUtc;
+        }
+
+        List<SyncJob> ownedJobs = await db.SyncJobs
+            .Where(j => j.OwnerUserId == id)
+            .ToListAsync(ct);
+        List<Guid> transferredJobIds = new(ownedJobs.Count);
+        foreach (SyncJob job in ownedJobs)
+        {
+            job.OwnerUserId = targetUser.Id;
+            job.UpdatedAtUtc = nowUtc;
+            transferredJobIds.Add(job.Id);
+        }
+
+        // 清理接收方在被过户作业上可能已持有的旧共享授权，因为接收方现已晋升为这些作业的所有者。
+        if (transferredJobIds.Count > 0)
+        {
+            await db.SyncJobGrants
+                .Where(g => g.UserId == targetUser.Id && transferredJobIds.Contains(g.SyncJobId))
+                .ExecuteDeleteAsync(ct);
+        }
+
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+
+        return Results.Ok(new TransferUserAssetsResponse
+        {
+            TransferredDataSources = ownedDataSources.Count,
+            TransferredJobs = ownedJobs.Count
+        });
     }
 }

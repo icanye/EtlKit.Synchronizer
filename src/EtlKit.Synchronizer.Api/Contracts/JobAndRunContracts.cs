@@ -288,6 +288,26 @@ public class SyncJobSummaryResponse
     public DateTime? LastRunAtUtc { get; init; }
 
     /// <summary>
+    /// 作业所有者用户 ID。
+    /// </summary>
+    public Guid? OwnerUserId { get; init; }
+
+    /// <summary>
+    /// 作业所有者登录用户名。
+    /// </summary>
+    public string? OwnerUsername { get; init; }
+
+    /// <summary>
+    /// 作业所有者页面展示名称。
+    /// </summary>
+    public string? OwnerDisplayName { get; init; }
+
+    /// <summary>
+    /// 当前登录用户对该作业实际生效的有效访问级别（<c>ReadOnly</c> / <c>Operate</c> / <c>Owner</c> / <c>Admin</c>）。
+    /// </summary>
+    public ResourceAccessLevel EffectiveAccess { get; init; }
+
+    /// <summary>
     /// 创建时间（UTC）。
     /// </summary>
     public DateTime CreatedAtUtc { get; init; }
@@ -299,14 +319,161 @@ public class SyncJobSummaryResponse
 }
 
 /// <summary>
-/// 同步作业完整详情响应视图（含全部子表任务配置与水位线状态）。
+/// 同步作业详情中的单表任务只读响应视图，内联源/目标数据源名称与引擎快照以便 <c>Viewer</c> 无需访问数据源列表即可完整展示映射关系。
+/// </summary>
+public sealed class SyncTableTaskResponse
+{
+    /// <summary>表同步任务的唯一主键标识。</summary>
+    public Guid Id { get; init; }
+
+    /// <summary>所属父作业 ID。</summary>
+    public Guid SyncJobId { get; init; }
+
+    /// <summary>升序阶段编号（1, 2, 3...）。</summary>
+    public int ExecutionStage { get; init; }
+
+    /// <summary>父作业触发时是否启用本表任务。</summary>
+    public bool IsEnabled { get; init; }
+
+    /// <summary>源数据源 ID。</summary>
+    public Guid SourceDataSourceId { get; init; }
+
+    /// <summary>源数据源名称只读快照（供无数据源目录权限的观察员直接展示）。</summary>
+    public string? SourceDataSourceName { get; init; }
+
+    /// <summary>源数据源引擎类型只读快照。</summary>
+    public DbEngine? SourceEngine { get; init; }
+
+    /// <summary>可选源表 Schema 覆盖值。</summary>
+    public string? SourceSchema { get; init; }
+
+    /// <summary>未加引号的源表名。</summary>
+    public string SourceTable { get; init; } = string.Empty;
+
+    /// <summary>可选附加 <c>WHERE</c> 过滤条件片段。</summary>
+    public string? ParameterizedFilterSql { get; init; }
+
+    /// <summary>目标数据源 ID。</summary>
+    public Guid TargetDataSourceId { get; init; }
+
+    /// <summary>目标数据源名称只读快照（供无数据源目录权限的观察员直接展示）。</summary>
+    public string? TargetDataSourceName { get; init; }
+
+    /// <summary>目标数据源引擎类型只读快照。</summary>
+    public DbEngine? TargetEngine { get; init; }
+
+    /// <summary>可选目标表 Schema 覆盖值。</summary>
+    public string? TargetSchema { get; init; }
+
+    /// <summary>未加引号的目标表名。</summary>
+    public string TargetTable { get; init; } = string.Empty;
+
+    /// <summary>同步写入模式。</summary>
+    public SyncMode SyncMode { get; init; }
+
+    /// <summary>目标表结构同步策略。</summary>
+    public SchemaSyncPolicy SchemaSyncPolicy { get; init; }
+
+    /// <summary>单批次最大行数阈值。</summary>
+    public int BatchSize { get; init; }
+
+    /// <summary>单批次估算内存字节上限。</summary>
+    public long MaxBatchBytes { get; init; }
+
+    /// <summary>增量水位线源列名。</summary>
+    public string? WatermarkColumn { get; init; }
+
+    /// <summary>最近一次成功落盘后的高水位值。</summary>
+    public string? LastWatermarkValue { get; init; }
+
+    /// <summary>无物理主键表显式指定的逻辑主键列名列表。</summary>
+    public IReadOnlyList<string> LogicalKeyColumns { get; init; } = [];
+
+    /// <summary>显式列映射与裁剪列表。</summary>
+    public IReadOnlyList<ColumnMapping> ColumnMappings { get; init; } = [];
+
+    /// <summary>Oracle 空字符串处理策略。</summary>
+    public OracleEmptyStringPolicy OracleEmptyStringPolicy { get; init; }
+
+    /// <summary>高精度数值归一化策略。</summary>
+    public HighPrecisionNumericPolicy HighPrecisionNumericPolicy { get; init; }
+}
+
+/// <summary>
+/// 同步作业完整详情响应视图（含全部子表任务配置、内联数据源快照与水位线状态）。
 /// </summary>
 public sealed class SyncJobDetailResponse : SyncJobSummaryResponse
 {
     /// <summary>
     /// 按执行阶段升序排列的子表同步任务明细列表。
     /// </summary>
-    public IReadOnlyList<SyncTableTask> Tasks { get; init; } = [];
+    public IReadOnlyList<SyncTableTaskResponse> Tasks { get; init; } = [];
+}
+
+/// <summary>
+/// 为指定同步作业新增或更新单个成员共享授权（<c>POST /api/jobs/{id}/grants</c>）的请求载荷。
+/// </summary>
+public sealed class UpsertJobGrantRequest
+{
+    /// <summary>接收授权的成员用户 ID。</summary>
+    public Guid UserId { get; init; }
+
+    /// <summary>授予的作业权限级别（<c>ReadOnly</c> / <c>Operate</c>；目标为 <c>Viewer</c> 时仅允许 <c>ReadOnly</c>）。</summary>
+    public SyncJobGrantPermission Permission { get; init; } = SyncJobGrantPermission.ReadOnly;
+}
+
+/// <summary>
+/// 同步作业显式共享授权明细响应视图（同时用于作业侧与用户侧授权查询）。
+/// </summary>
+public sealed class SyncJobGrantResponse
+{
+    /// <summary>被授权的同步作业 ID。</summary>
+    public Guid SyncJobId { get; init; }
+
+    /// <summary>被授权的同步作业名称。</summary>
+    public string JobName { get; init; } = string.Empty;
+
+    /// <summary>被授权用户 ID。</summary>
+    public Guid UserId { get; init; }
+
+    /// <summary>被授权用户登录名。</summary>
+    public string Username { get; init; } = string.Empty;
+
+    /// <summary>被授权用户页面展示名。</summary>
+    public string DisplayName { get; init; } = string.Empty;
+
+    /// <summary>被授权用户当前 RBAC 角色。</summary>
+    public UserRole UserRole { get; init; }
+
+    /// <summary>数据库中落盘的原始授予权限级别。</summary>
+    public SyncJobGrantPermission Permission { get; init; }
+
+    /// <summary>按 <c>min(UserRole, Permission)</c> 实时计算的最终生效权限级别。</summary>
+    public SyncJobGrantPermission EffectivePermission { get; init; }
+
+    /// <summary>执行本次授权的管理员或作业所有者用户名（若授权人账号已删除则为 <see langword="null"/>）。</summary>
+    public string? GrantedByUsername { get; init; }
+
+    /// <summary>授权创建或更新时间（UTC）。</summary>
+    public DateTime GrantedAtUtc { get; init; }
+}
+
+/// <summary>
+/// 管理员将单个同步作业所有权移交给目标成员（<c>POST /api/jobs/{id}/transfer-owner</c>）的请求载荷。
+/// </summary>
+public sealed class TransferOwnerRequest
+{
+    /// <summary>接收作业所有权的目标用户 ID（必须为已启用的 <c>Admin</c> 或 <c>Operator</c>）。</summary>
+    public Guid TargetUserId { get; init; }
+}
+
+/// <summary>
+/// 当前登录用户可见作业范围内处于排队或运行中的活跃实例计数响应（<c>GET /api/runs/active-count</c>）。
+/// </summary>
+public sealed class ActiveRunsCountResponse
+{
+    /// <summary>当前用户可见范围内的活跃运行实例总数。</summary>
+    public int ActiveRuns { get; init; }
 }
 
 /// <summary>

@@ -432,13 +432,24 @@ public sealed class AuthenticationAndAuthorizationTests
         AuthLoginResponse viewerLogin = await LoginAsync(viewerClient, "audit_viewer", "ViewerPass!1");
         viewerClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", viewerLogin.AccessToken);
 
-        // 3. Operator 具备全部业务读写权限，但禁止访问 /api/users*（返回 403 ProblemDetails）
+        // 3. Operator 具备环境只读与自有数据源/作业读写权限，但禁止写环境与访问 /api/users*（返回 403 ProblemDetails）
         HttpResponseMessage opCreateEnvResp = await operatorClient.PostAsJsonAsync("/api/environments", new UpsertEnvironmentRequest
         {
             Key = "Stage",
             Name = "预发布环境"
         });
-        Assert.Equal(HttpStatusCode.Created, opCreateEnvResp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, opCreateEnvResp.StatusCode);
+        await AssertProblemDetailsAsync(opCreateEnvResp, 403);
+
+        // 由 Admin 创建测试环境，验证 Operator 可读但不可改/删
+        HttpResponseMessage adminCreateEnvResp = await adminClient.PostAsJsonAsync("/api/environments", new UpsertEnvironmentRequest
+        {
+            Key = "Stage",
+            Name = "预发布环境"
+        });
+        Assert.Equal(HttpStatusCode.Created, adminCreateEnvResp.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await operatorClient.GetAsync("/api/environments")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await operatorClient.GetAsync("/api/environments/Stage")).StatusCode);
 
         HttpResponseMessage opCreateDsResp = await operatorClient.PostAsJsonAsync("/api/datasources", new UpsertDataSourceRequest
         {
@@ -485,16 +496,25 @@ public sealed class AuthenticationAndAuthorizationTests
         Assert.Equal(HttpStatusCode.Forbidden, opCreateUserResp.StatusCode);
         await AssertProblemDetailsAsync(opCreateUserResp, 403);
 
-        // 4. Viewer 允许只读查询与 POST /api/schema/plan，拒绝全部写操作/连接探测/DDL 应用/作业触发/运行取消/用户管理
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/environments")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/environments/Stage")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/datasources")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync($"/api/datasources/{createdDs.Id}")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/jobs")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync($"/api/jobs/{createdJob.Id}")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/runs")).StatusCode);
+        // 4. Viewer 纯净定向授权：完全不可见环境、数据源、表结构接口（一律 403）；未获授权前作业与运行列表默认为空且按 ID 返 404
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync("/api/environments")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync("/api/environments/Stage")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync("/api/datasources")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync($"/api/datasources/{createdDs.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync($"/api/datasources/{createdDs.Id}/tables")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewerClient.GetAsync("/api/auth/shareable-users")).StatusCode);
 
-        // Viewer 调用 POST /api/schema/plan 被鉴权放行（传入不存在数据源返回 404 而非 403）
+        HttpResponseMessage viewerJobsResp = await viewerClient.GetAsync("/api/jobs");
+        Assert.Equal(HttpStatusCode.OK, viewerJobsResp.StatusCode);
+        List<SyncJobSummaryResponse>? viewerJobs = await viewerJobsResp.Content.ReadFromJsonAsync<List<SyncJobSummaryResponse>>(JsonOptions);
+        Assert.NotNull(viewerJobs);
+        Assert.Empty(viewerJobs);
+
+        Assert.Equal(HttpStatusCode.NotFound, (await viewerClient.GetAsync($"/api/jobs/{createdJob.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/runs")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewerClient.GetAsync("/api/runs/active-count")).StatusCode);
+
+        // Viewer 调用 POST /api/schema/plan 与 /apply 均被 403 拒绝
         HttpResponseMessage viewerPlanResp = await viewerClient.PostAsJsonAsync("/api/schema/plan", new SchemaPlanRequest
         {
             SourceDataSourceId = Guid.NewGuid(),
@@ -502,7 +522,8 @@ public sealed class AuthenticationAndAuthorizationTests
             TargetDataSourceId = Guid.NewGuid(),
             TargetTable = "dst"
         });
-        Assert.Equal(HttpStatusCode.NotFound, viewerPlanResp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, viewerPlanResp.StatusCode);
+        await AssertProblemDetailsAsync(viewerPlanResp, 403);
 
         (string Url, object? Body)[] viewerForbiddenPosts =
         [

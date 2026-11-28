@@ -66,6 +66,11 @@ public static class AuthEndpoints
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status401Unauthorized);
 
+        group.MapGet("/shareable-users", GetShareableUsersAsync)
+            .RequireAuthorization(AuthPolicies.RequireOperator)
+            .WithSummary("获取可用于作业共享授权的已启用成员最小列表（仅含 ID、用户名、展示名与角色）")
+            .Produces<IReadOnlyList<ShareableUserResponse>>(StatusCodes.Status200OK);
+
         return group;
     }
 
@@ -149,6 +154,9 @@ public static class AuthEndpoints
             db.UserAccounts.Add(admin);
             db.AuthSessions.Add(session);
             await db.SaveChangesAsync(ct);
+
+            // 若老版 SQLite 库启动时尚无任何用户账号，首次引导创建管理员后立即认领存量未归属数据源与同步作业。
+            await SynchronizerDatabaseInitializer.ClaimUnownedAssetsAsync(db, admin.Id, ct);
 
             return Results.Created("/api/auth/me", new AuthLoginResponse
             {
@@ -386,6 +394,27 @@ public static class AuthEndpoints
             ExpiresAtUtc = newSession.ExpiresAtUtc,
             User = ApiDtoMapper.ToResponse(user)
         });
+    }
+
+    private static async Task<IResult> GetShareableUsersAsync(
+        SynchronizerDbContext db,
+        CancellationToken ct)
+    {
+        // 仅返回已启用账号的最小选人字段，既支撑作业所有者自助共享作业，又不暴露 /api/users 全量管理视图。
+        List<ShareableUserResponse> users = await db.UserAccounts
+            .AsNoTracking()
+            .Where(u => u.IsEnabled)
+            .OrderBy(u => u.Username)
+            .Select(u => new ShareableUserResponse
+            {
+                Id = u.Id,
+                Username = u.Username,
+                DisplayName = u.DisplayName,
+                Role = u.Role
+            })
+            .ToListAsync(ct);
+
+        return Results.Ok(users);
     }
 
     internal static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)

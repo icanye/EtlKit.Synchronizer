@@ -54,6 +54,11 @@ public class UpsertDataSourceRequest
     public string? EnvironmentKey { get; init; }
 
     /// <summary>
+    /// 可选数据源共享范围（默认 <c>Private</c>；仅系统管理员可设置为 <c>SharedReadOnly</c> 或 <c>SharedReadWrite</c>，非管理员提交非私有值将返回 403）。
+    /// </summary>
+    public DataSourceShareScope? ShareScope { get; init; }
+
+    /// <summary>
     /// 强类型驱动调优与安全参数选项。
     /// </summary>
     public DriverProfileOptionsDto? Options { get; init; }
@@ -254,6 +259,31 @@ public sealed class DataSourceResponse
     /// 默认关联的环境 Key。
     /// </summary>
     public string? EnvironmentKey { get; init; }
+
+    /// <summary>
+    /// 数据源所有者用户 ID。
+    /// </summary>
+    public Guid? OwnerUserId { get; init; }
+
+    /// <summary>
+    /// 数据源所有者登录用户名。
+    /// </summary>
+    public string? OwnerUsername { get; init; }
+
+    /// <summary>
+    /// 数据源所有者页面展示名称。
+    /// </summary>
+    public string? OwnerDisplayName { get; init; }
+
+    /// <summary>
+    /// 数据源共享可见性范围（<c>Private</c> / <c>SharedReadOnly</c> / <c>SharedReadWrite</c>）。
+    /// </summary>
+    public DataSourceShareScope ShareScope { get; init; }
+
+    /// <summary>
+    /// 当前登录用户对该数据源实际生效的有效访问级别。
+    /// </summary>
+    public ResourceAccessLevel EffectiveAccess { get; init; }
 
     /// <summary>
     /// 强类型驱动调优与安全选项。

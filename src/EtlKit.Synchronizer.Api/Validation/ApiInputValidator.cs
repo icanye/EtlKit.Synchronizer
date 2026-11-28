@@ -104,6 +104,11 @@ public static partial class ApiInputValidator
             return $"Invalid database engine value '{request.Engine}'.";
         }
 
+        if (request.ShareScope.HasValue && !Enum.IsDefined(request.ShareScope.Value))
+        {
+            return $"Invalid data source share scope value '{request.ShareScope.Value}'.";
+        }
+
         if (request.Port is < 0 or > 65535)
         {
             return "Port must be 0 (engine default) or between 1 and 65535.";

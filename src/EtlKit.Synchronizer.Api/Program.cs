@@ -71,6 +71,7 @@ builder.Services.AddAuthorization(options =>
 
 builder.Services.AddSynchronizerEngine();
 builder.Services.AddSynchronizerInfrastructure(builder.Configuration);
+builder.Services.AddSingleton<IResourceAccessGuard, ResourceAccessGuard>();
 builder.Services.AddOpenApi("v1", options =>
 {
     // 为默认 OpenAPI v1 文档补充可读的中文标题、简介以及 Bearer HTTP 认证方案，方便在 Scalar 中一键填 Token 调试。
