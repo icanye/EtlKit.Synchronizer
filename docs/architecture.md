@@ -1,6 +1,6 @@
 # 系统架构设计规格 (Architecture Specification)
 
-本文档定义 `EtlKit.Synchronizer` 的四层模块边界、`EtlKit 2.1.0` 有界批次数据面、原生 `.NET` 分阶段编排控制面、SQLite WAL 元数据存储模型以及 `Microsoft.Extensions.DependencyInjection` 生命周期管理规范。
+本文档定义 `EtlKit.Synchronizer` 的四层模块边界、`EtlKit 2.1.0` 有界批次数据面、原生 `.NET` 分阶段编排控制面、五引擎关系型元数据库持久化与免重启热切换模型以及 `Microsoft.Extensions.DependencyInjection` 生命周期管理规范。
 
 ---
 
@@ -34,8 +34,8 @@ flowchart TD
 
     subgraph Layer3["Layer 3: EtlKit.Synchronizer.Infrastructure"]
         Orchestrator["NativeSyncJobOrchestrator & SyncSchedulerHostedService (Cronos)"]
-        SqliteDb["EF Core SQLite (WAL Mode, 9 Tables)"]
-        Security["DataProtection, ConnectionStringGuard & PBKDF2 Auth"]
+        SqliteDb["Dynamic EF Core 9 Metadata DB (SQLite/PG/MySQL/MSSQL/Oracle, 9 Tables)"]
+        Security["DataProtection, ConnectionStringGuard, BootstrapStore & PBKDF2 Auth"]
     end
 
     subgraph Layer2["Layer 2: EtlKit.Synchronizer.Engine"]
@@ -69,8 +69,8 @@ flowchart TD
 
 ### 各层职责明细
 - **`EtlKit.Synchronizer.Core`**：
-  - 定义枚举：`DbEngine`、`SyncSourceKind`（`Table` 物理表 / `CustomSql` 自定义只读 SQL）、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`、`UserRole`、`DataSourceShareScope`、`SyncJobGrantPermission`、`ResourceAccessLevel`。
-  - 定义领域与传输模型：`EnvironmentProfile`、`DataSourceProfile`（含 `OwnerUserId`/`ShareScope`）、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`（含 `OwnerUserId`）、`SyncTableTask`（含 `SourceKind`/`SourceQuerySql`）、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`、`UserAccount`、`AuthSession`、`SyncJobGrant`。
+  - 定义枚举：`DbEngine`、`MetadataDbProvider`（`Sqlite` / `Postgres` / `MySql` / `SqlServer` / `Oracle`）、`SyncSourceKind`（`Table` 物理表 / `CustomSql` 自定义只读 SQL）、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`、`UserRole`、`DataSourceShareScope`、`SyncJobGrantPermission`、`ResourceAccessLevel`。
+  - 定义领域与传输模型：`MetadataDatabaseConfig`（加密引导配置）、`EnvironmentProfile`、`DataSourceProfile`（含 `OwnerUserId`/`ShareScope`）、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`（含 `OwnerUserId`）、`SyncTableTask`（含 `SourceKind`/`SourceQuerySql`）、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`、`UserAccount`、`AuthSession`、`SyncJobGrant`。
   - 定义只读查询安全卫士：`CustomQuerySqlGuard`（词法级只读 SQL 校验，强制 `SELECT`/`WITH` 开头、拦截 52 个写/DDL/管理/外带/延时关键字、多语句分号、MySQL `#`/`/*!` 注释、未闭合引号与不配平括号，全链路四层复用）。
   - 定义核心契约：`ICredentialProtector`、`IPasswordHasher`、`IEnvironmentInterpolator`、`IConnectionStringGuard`、`IDbDialectSchemaProvider`（含 `InspectQuerySchemaAsync`）、`ISchemaSynchronizer`、`IDbSourceReader`、`IDbTargetWriter`、`ISyncPipelineRunner`、`ISyncJobOrchestrator`。
 - **`EtlKit.Synchronizer.Engine`**：
@@ -78,7 +78,7 @@ flowchart TD
   - 实现无状态 `RowNormalizer`：处理列映射重排、PostgreSQL `\0` 字节剥离与 `DateTimeKind` 校准、Oracle 空字符串策略（`OracleEmptyStringPolicy`）、高精度数值（`DECIMAL(38)` / Doris `LARGEINT`）策略（`HighPrecisionNumericPolicy`）。
   - 实现 `SchemaSynchronizer`（`ISchemaSynchronizer`，对 `CustomSql` 即使源目同引擎也强制走异构 DDL 建表）、`SqlDialectHelper.BuildCustomQuerySelectSql`（零包装直通/派生表包装/SQL Server CTE 改写）、`DorisStreamLoadClient` 与 5 个数据库的 `IDbDialectSchemaProvider`、`IDbSourceReader`、`IDbTargetWriter`（含影子临时表切换与序列校准）。
 - **`EtlKit.Synchronizer.Infrastructure`**：
-  - 实现 `SynchronizerDbContext`（SQLite WAL 9 表映射：6 张同步元数据表 + `UserAccounts` / `AuthSessions` 认证会话表 + `SyncJobGrants` 作业显式授权表，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、旧 SQLite 库幂等补列 `OwnerUserId`/`ShareScope`/`SourceKind`/`SourceQuerySql` 与建表 `SyncJobGrants`、历史未归属数据源默认 `SharedReadWrite` 及作业认领给首个启用管理员、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据及可选 `Auth:SeedAdminUsername`/`Auth:SeedAdminPassword` 配置初始化）。
+  - 实现五引擎关系型元数据库持久化与免重启热切换：`SynchronizerDbContext`（兼容 SQLite / PostgreSQL / MySQL / SQL Server / Oracle 的 9 表映射，所有长文本列不设 `> 4000` `HasMaxLength` 以兼容 Oracle `VARCHAR2`/`NCLOB`，列表类型空值严格序列化为 `"[]"`）、`MetadataConnectionStringBuilder`（禁止裸连接串，按 5 种官方强类型 `*ConnectionStringBuilder` 构造连接串与 EF Core 9 `DbContextOptions`，并统一分类 5 库唯一键/外键约束冲突映射 `409 Conflict`）、`MetadataBootstrapStore`（原子落盘加密 `App_Data/bootstrap.json`，测试隔离 SQLite 自动收敛同目录）、`DynamicSynchronizerDbContextFactory`（`lock` + `volatile` 不可变运行时快照，支持 `bootstrap.json` > 显式配置 > 默认 SQLite 三级启动解析与运行期 `SwitchActiveDatabase` 免重启热切换）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（支持当前激活库 `InitializeAsync` 及热切换前目标库 `InitializeForOptionsAsync` 建 9 表、仅 SQLite 执行 WAL 与 `PRAGMA table_info` 平滑升级、历史资产认领、悬挂任务自愈与 `Dev`/`Test`/`Prod` 种子注入）。
   - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`，解密失败抛出带恢复指引的 `CredentialDecryptionException`）、`Pbkdf2PasswordHasher`（`IPasswordHasher`，PBKDF2-SHA256 100,000 次迭代 + `FixedTimeEquals`）、`OpaqueBearerTokenHelper`（256 位随机不透明令牌与 SHA-256 摘要）、`AuthOptions`、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`，限制扩展键长 `<= 128` 防止栈溢出 DoS）、`FilterSqlGuard`（API 与运行期共享的只读谓词防注入卫士）与 `SecretRedactor`（含连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除）。
   - 实现 `NativeSyncJobOrchestrator`（`ISyncJobOrchestrator`）、`SyncSchedulerHostedService`、`SyncRunExecutor`、`SyncRunStateStore` 与 `CronScheduleParser`：负责 Cron 定时触发、手动触发入队与失败补偿、单所有权 `ActiveRunControl` 取消管理、阶段并发编排与无锁心跳收尾。
 - **`EtlKit.Synchronizer.Api`**：
@@ -148,9 +148,12 @@ flowchart LR
 
 ---
 
-## 5. SQLite (WAL) 元数据存储模型（9 张核心表：6 业务表 + 2 认证会话表 + 1 作业授权表）
+## 5. 五引擎关系型元数据库模型与免重启热切换（9 张核心表：6 业务表 + 2 认证会话表 + 1 作业授权表）
 
-元数据持久化采用内嵌 **SQLite**，连接初始化时自动开启 **`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`**，并在 `SynchronizerDatabaseInitializer` 中针对既有旧版 6/8 表 SQLite 库执行幂等补表与 `PRAGMA table_info` 补列（`OwnerUserId`/`ShareScope` + `SyncJobGrants`），将存量未归属历史数据源（默认 `SharedReadWrite`）与作业认领给首个启用管理员（首次 `POST /api/auth/setup` 时同步触发一次认领），实现免删库平滑升级。
+平台元数据库原生支持 **SQLite（默认开箱即用，自动启用 WAL 模式）、PostgreSQL、MySQL、SQL Server、Oracle** 五种关系型数据库（EF Core 9 驱动包全量锁定 `9.*`）：
+- **三级启动解析优先级 (`DynamicSynchronizerDbContextFactory`)**：1) 已落盘的加密 `App_Data/bootstrap.json`（密码由 `IDataProtectionProvider` 加密）-> 2) 显式注入的 `ConnectionStrings:SynchronizerMetadata` / `Synchronizer:MetadataProvider` / 非默认 `Synchronizer:SqliteConnectionString` -> 3) 默认 SQLite `App_Data/synchronizer.db`（空库时 `IsDatabaseConfigured = false` 引导进入两步向导；老库已有用户时直接就绪）。
+- **免重启运行期热切换**：在首次引导调用 `POST /api/auth/setup` 传入目标 `database` 后，后端先防劫持探测目标库无既有用户，再通过 `SynchronizerDatabaseInitializer.InitializeForOptionsAsync` 自动建 9 表并注入 `Dev/Test/Prod`，随后写入首任管理员与会话、原子落盘 `bootstrap.json`（先写 `.tmp` 再 `File.Move` 覆盖），最后经 `DynamicSynchronizerDbContextFactory.SwitchActiveDatabase` 原子替换 `volatile` 运行时快照并调用 `ISyncJobOrchestrator.ReloadSchedulesAsync`，使下一次 API 请求与后台调度立即命中新库且返回的 Bearer Token 立即可用。
+- **SQLite 专属 WAL 与平滑升级**：仅当激活驱动为 SQLite 时，连接拦截器自动激活 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`，并对既有旧版 6/8 表 SQLite 库执行幂等补表与 `PRAGMA table_info` 补列（`OwnerUserId`/`ShareScope`/`SourceKind`/`SourceQuerySql` + `SyncJobGrants`），实现免删库平滑升级。
 
 ```mermaid
 erDiagram
@@ -344,6 +347,7 @@ erDiagram
 | `DorisStreamLoadClient` | `Singleton` | 通过显式工厂委托注入 `IHttpClientFactory`（避免与单元测试专用 `HttpClient` 构造函数在 DI 中产生二义性） |
 | `ISchemaSynchronizer` (`SchemaSynchronizer`) | `Singleton` | 组合键控 `IDbDialectSchemaProvider` 完成结构比对与建表计划 |
 | `ISyncPipelineRunner` (`EtlKitSyncPipelineRunner`) | `Singleton` | 每次调用在方法栈内局部实例化全新的 `EtlKit` Dataflow 节点，零共享可变状态 |
-| `IDbContextFactory<SynchronizerDbContext>` | `Singleton` (Factory) | 供后台编排器及 `Parallel.ForEachAsync` 各并行表分支按需创建独立短生命周期 `SynchronizerDbContext`（连接串读取 `ConnectionStrings:SynchronizerMetadata` 或 `Synchronizer:SqliteConnectionString`） |
-| `SynchronizerDbContext` | `Scoped` | 供单次 HTTP OpenAPI 请求作用域直接注入使用 |
+| `MetadataBootstrapStore` | `Singleton` | 原子读写加密 `App_Data/bootstrap.json`（先写 `.tmp` 再 `File.Move` 覆盖），隔离测试自动与临时 SQLite 同目录 |
+| `DynamicSynchronizerDbContextFactory` (`IDbContextFactory<SynchronizerDbContext>`) | `Singleton` (Factory) | `lock` + `volatile` 不可变运行时快照工厂，支撑五引擎元数据库启动解析、并行分支隔离及免重启 `SwitchActiveDatabase` 热切换 |
+| `SynchronizerDbContext` | `Scoped` | 委托 `IDbContextFactory<SynchronizerDbContext>.CreateDbContext()` 实时获取当前激活库上下文，热切换后下一次 API 请求立即生效 |
 | `NativeSyncJobOrchestrator` (`ISyncJobOrchestrator`) + `SyncSchedulerHostedService` | `Singleton` + `HostedService` | 持有任务队列 `Channel` 与活跃运行 `CancellationTokenSource` 字典，内部访问数据库一律通过 `IDbContextFactory` 或 `IServiceScopeFactory` |

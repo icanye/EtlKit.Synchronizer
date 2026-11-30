@@ -118,6 +118,31 @@ public sealed class SynchronizerDatabaseInitializer
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         await using SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(ct);
+        await InitializeCoreAsync(db, seedConfiguredAdmin: true, ct);
+    }
+
+    /// <summary>
+    /// 针对指定的目标 <see cref="DbContextOptions{SynchronizerDbContext}"/> 执行建 9 表、SQLite 专属 WAL/补列升级、
+    /// 悬挂运行自愈与默认 <c>Dev/Test/Prod</c> 环境注入（供首次引导向导在热切换前预热新元数据库）。
+    /// </summary>
+    /// <param name="options">待初始化目标数据库的 EF Core 9 上下文配置项。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <param name="seedConfiguredAdmin">是否按 <c>Auth:SeedAdmin*</c> 注入种子管理员（热切换向导场景默认 <see langword="false"/>）。</param>
+    public async Task InitializeForOptionsAsync(
+        DbContextOptions<SynchronizerDbContext> options,
+        CancellationToken ct = default,
+        bool seedConfiguredAdmin = false)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        await using var db = new SynchronizerDbContext(options);
+        await InitializeCoreAsync(db, seedConfiguredAdmin, ct);
+    }
+
+    private async Task InitializeCoreAsync(
+        SynchronizerDbContext db,
+        bool seedConfiguredAdmin,
+        CancellationToken ct)
+    {
         await db.Database.EnsureCreatedAsync(ct);
 
         if (db.Database.ProviderName?.Contains("Sqlite", StringComparison.OrdinalIgnoreCase) == true)
@@ -135,8 +160,12 @@ public sealed class SynchronizerDatabaseInitializer
 
         await CleanupStaleRunsAsync(db, ct);
         await SeedDefaultEnvironmentsAsync(db, ct);
-        await SeedConfiguredAdminAsync(db, ct);
-        await ClaimUnownedAssetsToFirstEnabledAdminAsync(db, ct);
+
+        if (seedConfiguredAdmin)
+        {
+            await SeedConfiguredAdminAsync(db, ct);
+            await ClaimUnownedAssetsToFirstEnabledAdminAsync(db, ct);
+        }
     }
 
     /// <summary>

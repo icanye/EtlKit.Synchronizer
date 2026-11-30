@@ -3,7 +3,7 @@ using EtlKit.Synchronizer.Core.Enums;
 namespace EtlKit.Synchronizer.Api.Contracts;
 
 /// <summary>
-/// 系统身份认证引导状态响应，用于前端判断当前部署是否已完成首个管理员初始化。
+/// 系统身份认证与元数据库引导状态响应，用于前端判断当前部署是否已完成元数据库选择与首个管理员初始化。
 /// </summary>
 public sealed class AuthBootstrapStatusResponse
 {
@@ -16,10 +16,119 @@ public sealed class AuthBootstrapStatusResponse
     /// 当前配置的会话有效时长（小时）。
     /// </summary>
     public int SessionTimeoutHours { get; init; }
+
+    /// <summary>
+    /// 当前运行期激活的元数据库引擎类型（<c>Sqlite</c> / <c>Postgres</c> / <c>MySql</c> / <c>SqlServer</c> / <c>Oracle</c>）。
+    /// </summary>
+    public MetadataDbProvider MetadataProvider { get; init; } = MetadataDbProvider.Sqlite;
+
+    /// <summary>
+    /// 元数据库是否已通过 <c>bootstrap.json</c>、显式部署配置或既有用户数据完成绑定（<see langword="false"/> 时前端进入两步引导向导）。
+    /// </summary>
+    public bool IsDatabaseConfigured { get; init; }
+
+    /// <summary>
+    /// 平台支持作为元数据库的关系型引擎枚举列表。
+    /// </summary>
+    public IReadOnlyList<MetadataDbProvider> SupportedMetadataProviders { get; init; } =
+    [
+        MetadataDbProvider.Sqlite,
+        MetadataDbProvider.Postgres,
+        MetadataDbProvider.MySql,
+        MetadataDbProvider.SqlServer,
+        MetadataDbProvider.Oracle
+    ];
 }
 
 /// <summary>
-/// 首次部署初始化系统管理员账号的请求载荷。
+/// 首次部署引导向导中的元数据库结构化连接请求（严禁提交裸连接字符串）。
+/// </summary>
+public sealed class MetadataDatabaseSetupRequest
+{
+    /// <summary>
+    /// 目标元数据库引擎类型（默认 <see cref="MetadataDbProvider.Sqlite"/>）。
+    /// </summary>
+    public MetadataDbProvider Provider { get; init; } = MetadataDbProvider.Sqlite;
+
+    /// <summary>
+    /// SQLite 文件路径（仅 <c>Sqlite</c> 生效，留空默认 <c>App_Data/synchronizer.db</c>，禁止路径穿越）。
+    /// </summary>
+    public string? SqliteFilePath { get; init; }
+
+    /// <summary>
+    /// 外置关系型元数据库主机名或 IP 地址。
+    /// </summary>
+    public string? Host { get; init; }
+
+    /// <summary>
+    /// 外置关系型元数据库端口（留空或 0 时按引擎自动采用 5432 / 3306 / 1433 / 1521）。
+    /// </summary>
+    public int? Port { get; init; }
+
+    /// <summary>
+    /// 外置元数据库名称或 Oracle Service Name。
+    /// </summary>
+    public string? DatabaseName { get; init; }
+
+    /// <summary>
+    /// 外置元数据库登录用户名。
+    /// </summary>
+    public string? Username { get; init; }
+
+    /// <summary>
+    /// 外置元数据库明文登录密码（服务端经 DataProtection 加密后写入 <c>bootstrap.json</c>，绝不明文落盘或回显）。
+    /// </summary>
+    public string? Password { get; init; }
+
+    /// <summary>
+    /// 是否强制启用 TLS/SSL 加密连接。
+    /// </summary>
+    public bool UseSsl { get; init; }
+
+    /// <summary>
+    /// 启用加密连接时是否信任服务端自签名证书（默认 <see langword="true"/>）。
+    /// </summary>
+    public bool TrustServerCertificate { get; init; } = true;
+}
+
+/// <summary>
+/// 首次引导向导中测试目标元数据库连通性与初始化状态（<c>POST /api/auth/setup/test-database</c>）的响应载荷。
+/// </summary>
+public sealed class MetadataDatabaseTestResponse
+{
+    /// <summary>
+    /// 目标元数据库是否连通成功。
+    /// </summary>
+    public bool IsSuccess { get; init; }
+
+    /// <summary>
+    /// 被探测的元数据库引擎类型。
+    /// </summary>
+    public MetadataDbProvider Provider { get; init; }
+
+    /// <summary>
+    /// 目标数据库服务端版本字符串（连通失败时为 <see langword="null"/>）。
+    /// </summary>
+    public string? ServerVersion { get; init; }
+
+    /// <summary>
+    /// 连接握手耗时（毫秒）。
+    /// </summary>
+    public long LatencyMs { get; init; }
+
+    /// <summary>
+    /// 目标数据库中是否已存在 <c>UserAccounts</c> 用户记录（为 <see langword="true"/> 时不可用于全新初始化）。
+    /// </summary>
+    public bool HasExistingUsers { get; init; }
+
+    /// <summary>
+    /// 连通失败时的脱敏诊断信息（已通过 <c>SecretRedactor</c> 擦除潜在口令）。
+    /// </summary>
+    public string? ErrorMessage { get; init; }
+}
+
+/// <summary>
+/// 首次部署初始化系统管理员账号的请求载荷（支持可选附带元数据库配置并执行免重启热切换）。
 /// </summary>
 public sealed class SetupAdminRequest
 {
@@ -37,6 +146,11 @@ public sealed class SetupAdminRequest
     /// 初始登录密码（长度 8..128 字符）。
     /// </summary>
     public string Password { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 可选目标元数据库结构化配置；传入时自动完成建 9 表、加密落盘 <c>bootstrap.json</c> 与运行期免重启热切换，留空则沿用当前默认元数据库。
+    /// </summary>
+    public MetadataDatabaseSetupRequest? Database { get; init; }
 }
 
 /// <summary>

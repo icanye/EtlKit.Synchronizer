@@ -20,7 +20,7 @@
   - `401 Unauthorized`：缺失或格式错误的 `Authorization: Bearer <token>` 请求头、会话无效/已过期/已被吊销、账号被禁用或登录凭据错误（附 `WWW-Authenticate: Bearer realm="EtlKit.Synchronizer"`）；
   - `403 Forbidden`：已认证但角色权限不足（如 `Viewer` 尝试写操作或 `Operator` 访问 `/api/users*`），或被禁用账号尝试登录；
   - `404 Not Found`：指定环境、数据源、作业、运行记录或用户不存在；
-  - `409 Conflict`：名称/Key/用户名（大小写不敏感）唯一键或数据库约束冲突（含并发 `DbUpdateException`）、重复调用首次初始化 `/api/auth/setup`、尝试停用/降级/删除当前登录管理员自己或禁用/降级/删除最后一个启用管理员、修改已被任务引用的数据源 `engine`、修改存在活跃运行（`Queued`/`Running`）的同步作业、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
+  - `409 Conflict`：名称/Key/用户名（大小写不敏感）唯一键或数据库约束冲突（含并发五库 `DbUpdateException`：SQLite `19`、PostgreSQL `23505`/`23503`、MySQL `1062`/`1451`/`1452`、SQL Server `2601`/`2627`/`547`、Oracle `ORA-00001`/`ORA-02291`/`ORA-02292`）、重复调用首次初始化 `/api/auth/setup` 或系统初始化后调用 `/api/auth/setup/test-database`、目标元数据库已存在用户账号（防劫持）、尝试停用/降级/删除当前登录管理员自己或禁用/降级/删除最后一个启用管理员、修改已被任务引用的数据源 `engine`、修改存在活跃运行（`Queued`/`Running`）的同步作业、同一作业已有活跃运行实例、或检测到破坏性表结构变更（`IsDestructive = true`）阻断自动执行；
   - `422 Unprocessable Entity`：DataProtection 密钥环缺失或变更导致已保存数据源凭据无法解密（返回恢复 `App_Data/keys` 或重设密码的可诊断指引）；
   - `429 Too Many Requests`：同一账号连续登录失败 5 次触发 15 分钟防爆破锁定（附 `Retry-After` 响应头与中文提示）；
   - `502 Bad Gateway` / `504 Gateway Timeout`：目标/源数据库连接测试失败或 DDL 执行异常（在 `detail` 中返回已脱敏的数据库错误与诊断信息）。
@@ -31,8 +31,8 @@
 
 - **认证方案（零重型框架）**：采用原生 .NET 9 `Bearer` 认证方案（`Authorization: Bearer <accessToken>`），服务端签发 256 位随机不透明令牌，仅在 `AuthSessions.TokenHash` 持久化其 `SHA-256` 摘要，支持登出、改密、重置密码、禁用/删除用户时即时吊销。OpenAPI v1 文档已声明 `components.securitySchemes.Bearer`，可在 `/scalar/v1` 直接配置令牌调试。
 - **密码存储与防爆破**：使用 `Rfc2898DeriveBytes.Pbkdf2`（SHA-256、`100,000` 次迭代、16 字节随机盐、32 字节摘要，格式 `v1$100000$<saltB64>$<hashB64>`）与 `CryptographicOperations.FixedTimeEquals` 恒定时间比对；连续 5 次登录失败锁定账号 15 分钟（返回 `429 Too Many Requests`）。
-- **首次部署引导与可选配置种子**：未配置 `Auth:SeedAdminUsername` / `Auth:SeedAdminPassword` 时严禁注入默认弱密码，前端先查询 `GET /api/auth/bootstrap-status` 并在 `isInitialized === false` 时引导调用 `POST /api/auth/setup` 创建首个 `Admin`；容器部署或自动化测试可通过 `Auth:SeedAdminUsername` + `Auth:SeedAdminPassword`（长度 `8..128`）在空用户表时自动初始化管理员。会话有效时长由 `Auth:SessionHours` 配置（默认 `12` 小时，范围 `1..720`）。
-- **默认拒绝（Default-Deny）、三角色 RBAC 与行级数据权限（`IResourceAccessGuard`）**：全站启用 `FallbackPolicy = RequireAuthenticatedUser()`，仅 `/health`、`/api/auth/bootstrap-status`、`/api/auth/setup`、`/api/auth/login`、`/openapi/{documentName}.json`、`/scalar/**`、`/`、`/swagger` 显式允许匿名访问：
+- **首次部署引导、多引擎元数据库热切换与可选配置种子**：未配置 `Auth:SeedAdminUsername` / `Auth:SeedAdminPassword` 时严禁注入默认弱密码，前端先查询 `GET /api/auth/bootstrap-status`（含 `metadataProvider`、`isDatabaseConfigured`、`supportedMetadataProviders`）并在 `isInitialized === false` 时进入两步引导向导：可选先调用 `POST /api/auth/setup/test-database` 探测 SQLite / PostgreSQL / MySQL / SQL Server / Oracle 目标元数据库连通性与既有用户状态，再调用 `POST /api/auth/setup`（附带可选 `database` 结构化配置，严禁裸连接串）自动建 9 表、加密落盘 `App_Data/bootstrap.json`、创建首个 `Admin` 并执行运行期免重启热切换。初始化完成后，`/api/auth/setup/test-database` 与 `/api/auth/setup` 均永久返回 `409 Conflict` 封堵 SSRF 与重复初始化风险。容器部署或自动化测试可通过 `Auth:SeedAdminUsername` + `Auth:SeedAdminPassword`（长度 `8..128`）在空用户表时自动初始化管理员。会话有效时长由 `Auth:SessionHours` 配置（默认 `12` 小时，范围 `1..720`）。
+- **默认拒绝（Default-Deny）、三角色 RBAC 与行级数据权限（`IResourceAccessGuard`）**：全站启用 `FallbackPolicy = RequireAuthenticatedUser()`，仅 `/health`、`/api/auth/bootstrap-status`、`/api/auth/setup/test-database`（初始化后即返 `409`）、`/api/auth/setup`（初始化后即返 `409`）、`/api/auth/login`、`/openapi/{documentName}.json`、`/scalar/**`、`/`、`/swagger` 显式允许匿名访问：
   - **`Viewer`（只读观察员，纯净定向授权）**：默认空视野，仅可访问 `GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/change-password`，以及被 `SyncJobGrants` 显式授权的指定 `SyncJob`（`GET /api/jobs`、`GET /api/jobs/{id}`，子表自带源/目标数据源名称与引擎快照）和对应运行监控/脱敏日志（`GET /api/runs`、`GET /api/runs/{runId}`、`GET /api/runs/active-count`）。访问 `/api/environments*`、`/api/datasources*`、`/api/schema/*`、`/api/auth/shareable-users`、`/api/users*` 一律返回 `403 Forbidden`；未获授权的作业或运行 ID 一律返回 `404 Not Found`（防 GUID 枚举）；
   - **`Operator`（运维操作员，策略 `RequireOperator`）**：
     - **环境**：仅可只读查询 `GET /api/environments*`（写环境需 `Admin`，否则 `403`）；
@@ -276,8 +276,9 @@
 
 | 方法 | 路由 | 权限要求 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/auth/bootstrap-status` | 匿名 | 返回 `AuthBootstrapStatusResponse { isInitialized, sessionTimeoutHours }`，供前端判断是进入初始化引导还是账号登录 |
-| `POST` | `/api/auth/setup` | 匿名 | 首次部署创建系统管理员（`SetupAdminRequest { username, displayName?, password }`），同时认领存量未归属数据源（`SharedReadWrite`）与作业，返回 `201 AuthLoginResponse`；若已初始化返回 `409 Conflict` |
+| `GET` | `/api/auth/bootstrap-status` | 匿名 | 返回 `AuthBootstrapStatusResponse { isInitialized, sessionTimeoutHours, metadataProvider, isDatabaseConfigured, supportedMetadataProviders }`，供前端判断进入两步引导向导还是账号登录 |
+| `POST` | `/api/auth/setup/test-database` | 匿名（初始化后返 `409`） | 校验结构化元数据库配置（`MetadataDatabaseSetupRequest`，拦截路径穿越与裸连接串返 `400`），实测目标库连通性并返回 `200 MetadataDatabaseTestResponse { isSuccess, provider, serverVersion, latencyMs, hasExistingUsers, errorMessage }`（错误经 `SecretRedactor` 脱敏）；系统已初始化时立即返回 `409 Conflict` 封堵 SSRF |
+| `POST` | `/api/auth/setup` | 匿名（初始化后返 `409`） | 首次部署创建系统管理员（`SetupAdminRequest { username, displayName?, password, database? }`）；传入 `database` 时自动防劫持探测、建 9 表、加密落盘 `bootstrap.json`、热切换运行期元数据库并刷新调度器，同时认领存量未归属数据源（`SharedReadWrite`）与作业，返回立即在新库生效的 `201 AuthLoginResponse`；若当前库或目标库已存在用户返回 `409 Conflict` |
 | `POST` | `/api/auth/login` | 匿名 | 用户名密码登录（`LoginRequest { username, password }`），返回 `200 AuthLoginResponse { accessToken, tokenType, expiresAtUtc, user }`；连续失败 5 次锁定 15 分钟返回 `429 Too Many Requests` |
 | `POST` | `/api/auth/logout` | 已认证 | 立即吊销当前 Bearer 会话令牌，返回 `204 No Content` |
 | `GET` | `/api/auth/me` | 已认证 | 返回当前登录用户的脱敏信息 `AuthUserResponse` |

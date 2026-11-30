@@ -13,6 +13,7 @@
 - **云数据库与容器网络自适应**：
   - **Apache Doris**：自动处理 FE `:8030` -> BE `:8040` 的 `307 Temporary Redirect` 鉴权保留、Docker/NAT 内网 IP `1.5s` 快速探测回退 `feHost`、确定性 `label` 幂等重试，以及基于 `SHOW BACKENDS` 的副本数自适应。
   - **云 MySQL (RDS)**：自动检测并捕获 `local_infile` 禁用异常（Error `3948` / `1148`），无缝降级至遵守 `65,535` 参数上限与包大小限制的多行参数化 `INSERT` / `ON DUPLICATE KEY UPDATE`。
+- **五引擎元数据库与免重启初始化热切换**：平台自身 9 张元数据/认证/授权表支持 **SQLite（默认开箱即用，自动启用 WAL 模式）、PostgreSQL、MySQL、SQL Server、Oracle** 五种关系型数据库；首次部署向导支持结构化连接测试（`POST /api/auth/setup/test-database`，初始化后即 `409` 封堵）、加密落盘 `App_Data/bootstrap.json`、自动建 9 表及运行期免重启热切换。
 - **前后端彻底解耦**：后端纯正 `Microsoft DI` + 原生调度编排器（`Cronos` + `Channel` + 分阶段 `Parallel.ForEachAsync` + `Polly`，无 `Elsa` 冗余依赖），通过 `.NET 9` 原生 OpenAPI 暴露完整控制面契约，供 Phase 2 独立 `Vue 3 (latest)` 前端调用。
 
 ---
@@ -71,7 +72,7 @@ dotnet test EtlKit.Synchronizer.sln -c Release --no-build
 dotnet run --project src/EtlKit.Synchronizer.Api/EtlKit.Synchronizer.Api.csproj
 ```
 
-默认本地数据文件（SQLite WAL 元数据库 `synchronizer.db` 与 DataProtection 密钥环）会自动初始化在应用数据目录 `App_Data/` 下，零外部依赖即可启动。
+默认本地数据文件（SQLite WAL 元数据库 `synchronizer.db`、加密元数据库引导文件 `bootstrap.json` 与 DataProtection 密钥环）会自动初始化在应用数据目录 `App_Data/` 下，零外部依赖即可启动；也可在首次引导向导中免重启热切换至 PostgreSQL / MySQL / SQL Server / Oracle 元数据库。
 
 ### 4. 启动独立前端控制台（Phase 2 `web/`，需 Node.js `v22+`）
 

@@ -14,7 +14,6 @@ using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi.Models;
 using Scalar.AspNetCore;
@@ -180,7 +179,7 @@ app.UseExceptionHandler(exceptionApp =>
     {
         Exception? exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
         bool isConstraintConflict = exception is DbUpdateException dbUpdateEx &&
-            dbUpdateEx.InnerException is SqliteException { SqliteErrorCode: 19 };
+            MetadataConnectionStringBuilder.IsConstraintConflict(dbUpdateEx);
 
         int statusCode = exception switch
         {
