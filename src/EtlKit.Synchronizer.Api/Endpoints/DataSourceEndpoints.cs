@@ -6,7 +6,9 @@ using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
+using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
 
 namespace EtlKit.Synchronizer.Api.Endpoints;
@@ -89,6 +91,13 @@ public static class DataSourceEndpoints
             .Produces<TableSchemaResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/query/schema", InspectQuerySchemaAsync)
+            .WithSummary("探查可见数据源上自定义只读 SQL 查询的结果集列定义与标准中间类型（零行扫描，他人私有库返 404）")
+            .Produces<TableSchemaResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status502BadGateway);
 
         return group;
     }
@@ -651,6 +660,65 @@ public static class DataSourceEndpoints
             }
 
             return Results.Ok(ApiDtoMapper.ToResponse(inspected, maxAutoIncrement));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return EndpointConnectionResolver.MapDatabaseFailure(ex, ctx.DecryptedPassword);
+        }
+    }
+
+    private static async Task<IResult> InspectQuerySchemaAsync(
+        Guid id,
+        InspectQuerySchemaRequest request,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        IEnvironmentInterpolator interpolator,
+        ICredentialProtector protector,
+        IConnectionStringGuard connectionGuard,
+        IServiceProvider serviceProvider,
+        CancellationToken ct)
+    {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
+        // 先执行与 /tables 相同的源数据源权限门控（他人私有库一律返 404 防 GUID 枚举，绝不在未鉴权前泄露 SQL 校验差异）。
+        DataSourceProfile? profile = await db.DataSourceProfiles
+            .AsNoTracking()
+            .FirstOrDefaultAsync(d => d.Id == id, ct);
+
+        IResult? sourceAccessError = accessGuard.EnsureCanUseAsSource(user, profile, id);
+        if (sourceAccessError is not null || profile is null)
+        {
+            return sourceAccessError!;
+        }
+
+        if (!CustomQuerySqlGuard.TryValidateReadOnlyQuery(request.QuerySql, out string normalizedSql, out string? sqlError))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid custom SQL query",
+                detail: sqlError);
+        }
+
+        (ResolvedConnectionContext? ctx, IResult? resolveError) = await EndpointConnectionResolver.ResolveFromProfileAsync(
+            db, profile, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (resolveError is not null || ctx is null)
+        {
+            return resolveError!;
+        }
+
+        IDbDialectSchemaProvider provider = serviceProvider.GetRequiredKeyedService<IDbDialectSchemaProvider>(ctx.Engine);
+        try
+        {
+            TableSchema inspected = await provider.InspectQuerySchemaAsync(ctx, normalizedSql, "custom_query", ct);
+            return Results.Ok(ApiDtoMapper.ToResponse(inspected, currentMaxAutoIncrementValue: null));
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid custom SQL query result schema",
+                detail: SecretRedactor.Redact(ex.Message, 1024, ctx.DecryptedPassword));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

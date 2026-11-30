@@ -1,3 +1,5 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -5,6 +7,7 @@ using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
@@ -336,6 +339,98 @@ public sealed class MySqlSchemaProvider : IDbDialectSchemaProvider
             Columns = columns,
             NativeCreateTableDdl = nativeDdl
         };
+    }
+
+    /// <summary>
+    /// 探查 MySQL 自定义只读 SQL 查询的结果集列结构：优先使用 <see cref="CommandBehavior.SchemaOnly"/>，
+    /// 若服务端或驱动返回空列集合则自动回退至零行子查询 <c>SELECT * FROM (...) AS `_etl_meta` WHERE 1 = 0</c>。
+    /// </summary>
+    public async Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        string normalizedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(querySql);
+
+        string connStr = _connectionStringGuard.BuildSafeConnectionString(connection);
+        await using var conn = new MySqlConnection(connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        IReadOnlyList<DbColumn> dbColumns;
+        await using (var cmd = new MySqlCommand(normalizedSql, conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        })
+        await using (var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SchemaOnly, ct).ConfigureAwait(false))
+        {
+            dbColumns = (await reader.GetColumnSchemaAsync(ct).ConfigureAwait(false)).ToList();
+        }
+
+        if (dbColumns.Count == 0)
+        {
+            // 部分 MySQL 版本/代理在 SchemaOnly 模式下不返回结果集列包，回退至 WHERE 1 = 0 包装查询确保零行扫描同时完整返回列定义。
+            string fallbackSql = $"SELECT * FROM (\n{normalizedSql}\n) AS `_etl_meta` WHERE 1 = 0";
+            await using var fallbackCmd = new MySqlCommand(fallbackSql, conn)
+            {
+                CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+            };
+            await using var fallbackReader = await fallbackCmd.ExecuteReaderAsync(CommandBehavior.Default, ct).ConfigureAwait(false);
+            dbColumns = (await fallbackReader.GetColumnSchemaAsync(ct).ConfigureAwait(false)).ToList();
+        }
+
+        return SqlDialectHelper.BuildSchemaFromDbColumns(
+            DbEngine.MySql,
+            dbColumns,
+            virtualTableName ?? "custom_query",
+            MapDbColumnToSchema);
+    }
+
+    private static ColumnSchema MapDbColumnToSchema(DbColumn col)
+    {
+        string columnType = (col.DataTypeName ?? string.Empty).Trim();
+        string baseDataType = ExtractBaseSqlTypeName(columnType);
+        CanonicalDataType canonical = string.IsNullOrWhiteSpace(baseDataType)
+            ? SqlDialectHelper.MapClrTypeToCanonicalType(col.DataType)
+            : MapMySqlToCanonical(baseDataType, columnType);
+
+        int? maxLength = null;
+        if (canonical is CanonicalDataType.String or CanonicalDataType.Bytes or CanonicalDataType.Json)
+        {
+            maxLength = col.ColumnSize switch
+            {
+                null or <= 0 => null,
+                > 1_000_000 => -1,
+                var v => v
+            };
+        }
+
+        int? precision = col.NumericPrecision is > 0 ? col.NumericPrecision : null;
+        int? scale = col.NumericScale is >= 0 and <= 30 ? col.NumericScale : null;
+
+        return new ColumnSchema
+        {
+            Name = col.ColumnName ?? string.Empty,
+            NativeType = string.IsNullOrWhiteSpace(columnType) ? canonical.ToString().ToLowerInvariant() : columnType,
+            CanonicalType = canonical,
+            MaxLength = maxLength,
+            Precision = precision,
+            Scale = scale,
+            IsNullable = col.AllowDBNull ?? true
+        };
+    }
+
+    private static string ExtractBaseSqlTypeName(string columnType)
+    {
+        if (string.IsNullOrWhiteSpace(columnType))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = columnType.Trim();
+        int sepIdx = trimmed.IndexOfAny(['(', ' ']);
+        return sepIdx > 0 ? trimmed[..sepIdx] : trimmed;
     }
 
     /// <summary>

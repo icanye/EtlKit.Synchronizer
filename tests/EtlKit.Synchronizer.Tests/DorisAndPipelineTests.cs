@@ -674,6 +674,8 @@ public sealed class DorisAndPipelineTests
             Task.FromResult<IReadOnlyList<TableSummary>>([]);
         public Task<TableSchema?> InspectTableSchemaAsync(ResolvedConnectionContext ctx, string? schemaName, string tableName, CancellationToken ct = default) =>
             Task.FromResult<TableSchema?>(_schema);
+        public Task<TableSchema> InspectQuerySchemaAsync(ResolvedConnectionContext ctx, string querySql, string? virtualTableName = null, CancellationToken ct = default) =>
+            Task.FromResult(_schema);
         public Task<long?> GetMaxAutoIncrementValueAsync(ResolvedConnectionContext ctx, string? schemaName, string tableName, string columnName, CancellationToken ct = default) =>
             Task.FromResult<long?>(null);
         public Task<string> GenerateHomogeneousCreateTableDdlAsync(ResolvedConnectionContext sourceConnection, ResolvedConnectionContext targetConnection, TableSchema sourceSchema, string? targetSchemaName, string targetTableName, long? autoIncrementSeed = null, CancellationToken ct = default) =>

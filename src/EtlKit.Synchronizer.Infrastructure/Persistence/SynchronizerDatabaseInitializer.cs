@@ -127,9 +127,10 @@ public sealed class SynchronizerDatabaseInitializer
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
                 ct);
 
-            // 兼容既有 App_Data/synchronizer.db：EnsureCreatedAsync 在库非空时会跳过新表与新列，必须幂等补齐认证表、所有权列与作业授权表。
+            // 兼容既有 App_Data/synchronizer.db：EnsureCreatedAsync 在库非空时会跳过新表与新列，必须幂等补齐认证表、所有权列、作业授权表及自定义 SQL 列。
             await db.Database.ExecuteSqlRawAsync(EnsureAuthTablesSqliteSql, ct);
             await EnsureDataScopeSchemaSqliteAsync(db, ct);
+            await EnsureCustomSqlTaskSchemaSqliteAsync(db, ct);
         }
 
         await CleanupStaleRunsAsync(db, ct);
@@ -207,6 +208,25 @@ public sealed class SynchronizerDatabaseInitializer
             ct);
 
         await db.Database.ExecuteSqlRawAsync(EnsureSyncJobGrantsTableSqliteSql, ct);
+    }
+
+    private static async Task EnsureCustomSqlTaskSchemaSqliteAsync(SynchronizerDbContext db, CancellationToken ct)
+    {
+        // 老版 SQLite 数据库中 SyncTableTasks 缺少 SourceKind / SourceQuerySql 列，通过 PRAGMA table_info 幂等补齐实现零删库平滑升级。
+        HashSet<string> taskColumns = await GetSqliteTableColumnsAsync(db, "SyncTableTasks", ct);
+        if (!taskColumns.Contains("SourceKind"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncTableTasks" ADD COLUMN "SourceKind" TEXT NOT NULL DEFAULT 'Table';""",
+                ct);
+        }
+
+        if (!taskColumns.Contains("SourceQuerySql"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncTableTasks" ADD COLUMN "SourceQuerySql" TEXT NULL;""",
+                ct);
+        }
     }
 
     private static async Task<HashSet<string>> GetSqliteTableColumnsAsync(

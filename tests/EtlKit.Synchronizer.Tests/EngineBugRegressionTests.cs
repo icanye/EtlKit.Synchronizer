@@ -1096,6 +1096,8 @@ public sealed class EngineBugRegressionTests
         public Task<IReadOnlyList<string>> GetDatabasesAsync(ResolvedConnectionContext connection, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<TableSummary>> GetTablesAsync(ResolvedConnectionContext connection, string? schemaName = null, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<TableSummary>>([]);
         public Task<TableSchema?> InspectTableSchemaAsync(ResolvedConnectionContext connection, string? schemaName, string tableName, CancellationToken ct = default) => Task.FromResult(inspectResult);
+        public Task<TableSchema> InspectQuerySchemaAsync(ResolvedConnectionContext connection, string querySql, string? virtualTableName = null, CancellationToken ct = default) =>
+            Task.FromResult(inspectResult ?? new TableSchema { Engine = engine, TableName = virtualTableName ?? "custom_query" });
         public Task<long?> GetMaxAutoIncrementValueAsync(ResolvedConnectionContext connection, string? schemaName, string tableName, string autoIncrementColumn, CancellationToken ct = default) => Task.FromResult<long?>(null);
         public Task<string> GenerateHomogeneousCreateTableDdlAsync(ResolvedConnectionContext sourceConnection, ResolvedConnectionContext targetConnection, TableSchema sourceSchema, string? targetSchemaName, string targetTableName, long? autoIncrementSeed = null, CancellationToken ct = default) =>
             inner.GenerateHomogeneousCreateTableDdlAsync(sourceConnection, targetConnection, sourceSchema, targetSchemaName, targetTableName, autoIncrementSeed, ct);

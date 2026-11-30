@@ -1,9 +1,12 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -250,6 +253,92 @@ public sealed class PostgresSchemaProvider : IDbDialectSchemaProvider
         return columns.Count == 0
             ? null
             : new TableSchema { Engine = DbEngine.Postgres, SchemaName = actualSchema ?? effectiveSchema, TableName = actualTable ?? tableName, Columns = columns };
+    }
+
+    /// <summary>在不扫描表数据的前提下，通过 <see cref="CommandBehavior.SchemaOnly"/> 探查 PostgreSQL 自定义查询的结果集列结构。</summary>
+    public async Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        string normalizedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(querySql);
+
+        await using var conn = new NpgsqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(normalizedSql, conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        };
+
+        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SchemaOnly, ct).ConfigureAwait(false);
+        var dbColumns = await reader.GetColumnSchemaAsync(ct).ConfigureAwait(false);
+
+        return SqlDialectHelper.BuildSchemaFromDbColumns(
+            DbEngine.Postgres,
+            dbColumns.ToList(),
+            virtualTableName ?? "custom_query",
+            MapDbColumnToSchema);
+    }
+
+    private static ColumnSchema MapDbColumnToSchema(DbColumn col)
+    {
+        string rawType = (col.DataTypeName ?? string.Empty).Trim().ToLowerInvariant();
+        CanonicalDataType canonical = MapPostgresQueryTypeToCanonical(rawType, col.DataType);
+
+        int? maxLength = null;
+        if (canonical is CanonicalDataType.String or CanonicalDataType.Bytes or CanonicalDataType.Json)
+        {
+            maxLength = col.ColumnSize switch
+            {
+                null or <= 0 or int.MaxValue => null,
+                var v => v
+            };
+        }
+
+        int? precision = col.NumericPrecision is > 0 ? col.NumericPrecision : null;
+        int? scale = col.NumericScale is >= 0 ? col.NumericScale : null;
+
+        return new ColumnSchema
+        {
+            Name = col.ColumnName ?? string.Empty,
+            NativeType = string.IsNullOrWhiteSpace(rawType) ? canonical.ToString().ToLowerInvariant() : rawType,
+            CanonicalType = canonical,
+            MaxLength = maxLength,
+            Precision = precision,
+            Scale = scale,
+            IsNullable = col.AllowDBNull ?? true
+        };
+    }
+
+    private static CanonicalDataType MapPostgresQueryTypeToCanonical(string rawType, Type? clrType)
+    {
+        if (string.IsNullOrWhiteSpace(rawType))
+        {
+            return SqlDialectHelper.MapClrTypeToCanonicalType(clrType);
+        }
+
+        string normalized = rawType.Split('(')[0].Trim();
+        return normalized switch
+        {
+            "bool" or "boolean" => CanonicalDataType.Boolean,
+            "int2" or "smallint" => CanonicalDataType.Int16,
+            "int4" or "integer" or "int" or "oid" => CanonicalDataType.Int32,
+            "int8" or "bigint" => CanonicalDataType.Int64,
+            "float4" or "real" => CanonicalDataType.Float,
+            "float8" or "double precision" => CanonicalDataType.Double,
+            "numeric" or "decimal" or "money" => CanonicalDataType.Decimal,
+            "bytea" => CanonicalDataType.Bytes,
+            "date" => CanonicalDataType.DateOnly,
+            "time" or "timetz" or "time without time zone" or "time with time zone" => CanonicalDataType.TimeOnly,
+            "timestamptz" or "timestamp with time zone" => CanonicalDataType.DateTimeUtc,
+            "timestamp" or "timestamp without time zone" => CanonicalDataType.DateTimeUnspecified,
+            "uuid" => CanonicalDataType.Guid,
+            "json" or "jsonb" => CanonicalDataType.Json,
+            "text" or "varchar" or "character varying" or "bpchar" or "character" or "char" or "name" => CanonicalDataType.String,
+            _ => SqlDialectHelper.MapClrTypeToCanonicalType(clrType)
+        };
     }
 
     /// <summary>查询自增列当前最大值（空表返回 <see langword="null"/>，最大值为 <c>0</c> 时精确返回 <c>0</c>）。</summary>

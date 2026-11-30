@@ -4,7 +4,9 @@ using EtlKit.Synchronizer.Api.Mapping;
 using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Api.Validation;
 using EtlKit.Synchronizer.Core.Abstractions;
+using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
 
@@ -180,15 +182,27 @@ public static class SchemaEndpoints
         }
     }
 
-    private static SyncTableTask BuildEphemeralTask(SchemaPlanRequest request) =>
-        new()
+    private static SyncTableTask BuildEphemeralTask(SchemaPlanRequest request)
+    {
+        string targetTable = request.TargetTable.Trim();
+        bool isCustomSql = request.SourceKind == SyncSourceKind.CustomSql;
+        string? normalizedSql = isCustomSql && !string.IsNullOrWhiteSpace(request.SourceQuerySql)
+            ? CustomQuerySqlGuard.ValidateReadOnlyQuery(request.SourceQuerySql)
+            : null;
+        string sourceTable = isCustomSql
+            ? (string.IsNullOrWhiteSpace(request.SourceTable) ? $"[SQL] {targetTable}" : request.SourceTable.Trim())
+            : request.SourceTable.Trim();
+
+        return new SyncTableTask
         {
             SourceDataSourceId = request.SourceDataSourceId,
-            SourceSchema = string.IsNullOrWhiteSpace(request.SourceSchema) ? null : request.SourceSchema.Trim(),
-            SourceTable = request.SourceTable.Trim(),
+            SourceKind = request.SourceKind,
+            SourceQuerySql = normalizedSql,
+            SourceSchema = isCustomSql || string.IsNullOrWhiteSpace(request.SourceSchema) ? null : request.SourceSchema.Trim(),
+            SourceTable = sourceTable,
             TargetDataSourceId = request.TargetDataSourceId,
             TargetSchema = string.IsNullOrWhiteSpace(request.TargetSchema) ? null : request.TargetSchema.Trim(),
-            TargetTable = request.TargetTable.Trim(),
+            TargetTable = targetTable,
             SyncMode = request.SyncMode,
             SchemaSyncPolicy = request.SchemaSyncPolicy,
             LogicalKeyColumns = request.LogicalKeyColumns?
@@ -201,4 +215,5 @@ public static class SchemaEndpoints
             OracleEmptyStringPolicy = request.OracleEmptyStringPolicy,
             HighPrecisionNumericPolicy = request.HighPrecisionNumericPolicy
         };
+    }
 }

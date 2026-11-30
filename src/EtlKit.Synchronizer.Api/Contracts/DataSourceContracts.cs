@@ -109,6 +109,22 @@ public sealed class TestSavedDataSourceRequest
 }
 
 /// <summary>
+/// 探查自定义只读 SQL 查询结果集列结构的请求载荷（<c>POST /api/datasources/{id}/query/schema</c>）。
+/// </summary>
+public sealed class InspectQuerySchemaRequest
+{
+    /// <summary>
+    /// 待探查的自定义只读 SQL 查询语句（仅允许以 <c>SELECT</c> 或 <c>WITH</c> 开头的单条只读查询）。
+    /// </summary>
+    public string QuerySql { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 可选的运行环境 Key 覆盖值（用于解析数据源模板中的 <c>${VAR}</c> 占位符）。
+    /// </summary>
+    public string? EnvironmentKey { get; init; }
+}
+
+/// <summary>
 /// 强类型驱动连接与安全配置 DTO。
 /// </summary>
 public sealed class DriverProfileOptionsDto

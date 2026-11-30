@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **`5x5` 全矩阵数据库互导**：以 `O(N)` 键控适配器架构（5 套 `IDbDialectSchemaProvider` + 5 套 `IDbSourceReader` + 5 套 `IDbTargetWriter`）覆盖全部 25 种源目组合，告别 `O(N²)` 两两硬编码。
+- **`5x5` 全矩阵数据库互导 + 自定义 SQL 同步**：以 `O(N)` 键控适配器架构（5 套 `IDbDialectSchemaProvider` + 5 套 `IDbSourceReader` + 5 套 `IDbTargetWriter`）覆盖全部 25 种源目组合，同时支持物理源表与自定义只读 SQL（`SELECT` / `WITH` CTE 多表联查）结果集零行探查、自动建表及增量水位线同步。
 - **高吞吐有界内存流式管道**：基于开源 MIT 许可的 `EtlKit 2.1.0`（TPL Dataflow）传输定界 `RowBatch`，同时受**行数阈值**（支持 `1000` / `2000` / `5000` 等前端可配 `BatchSize`）与 **字节上限**（默认 `32 MB`）双重背压保护，杜绝大字段（`BLOB`/`CLOB`/`VARCHAR(MAX)`）引发的 OOM。
 - **严格主键与自增键一致性**：全量覆盖、增量追加、增量 Upsert 全模式保留源库显式主键与自增列值（含 `ID = 0` 边界），并在同步完成后自动校准目标库自增高水位序列。
 - **表结构同步与即时建表**：支持同构数据库无损原生 DDL 克隆、异构数据库 `5x5` 类型自适应建表，以及安全的增量列演进（`ADD COLUMN`）与破坏性变更熔断预览。

@@ -3,7 +3,9 @@ using System.Threading.Channels;
 using System.Threading.Tasks.Dataflow;
 using EtlKit.Common.DataFlow;
 using EtlKit.Synchronizer.Core.Abstractions;
+using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -72,12 +74,23 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
         var sourceReader = _serviceProvider.GetRequiredKeyedService<IDbSourceReader>(source.Engine);
         var targetWriter = _serviceProvider.GetRequiredKeyedService<IDbTargetWriter>(target.Engine);
 
-        string? sourceSchemaName = string.IsNullOrWhiteSpace(task.SourceSchema) ? source.DefaultSchema : task.SourceSchema;
-        var sourceSchema = await sourceDialect
-            .InspectTableSchemaAsync(source, sourceSchemaName, task.SourceTable, ct)
-            .ConfigureAwait(false)
-            ?? throw new InvalidOperationException(
-                $"源表 '{sourceDialect.FormatTableName(sourceSchemaName, task.SourceTable)}' 在数据源 '{source.DataSourceName}' 中不存在。");
+        TableSchema sourceSchema;
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            string validatedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(task.SourceQuerySql);
+            sourceSchema = await sourceDialect
+                .InspectQuerySchemaAsync(source, validatedSql, task.TargetTable, ct)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            string? sourceSchemaName = string.IsNullOrWhiteSpace(task.SourceSchema) ? source.DefaultSchema : task.SourceSchema;
+            sourceSchema = await sourceDialect
+                .InspectTableSchemaAsync(source, sourceSchemaName, task.SourceTable, ct)
+                .ConfigureAwait(false)
+                ?? throw new InvalidOperationException(
+                    $"源表 '{sourceDialect.FormatTableName(sourceSchemaName, task.SourceTable)}' 在数据源 '{source.DataSourceName}' 中不存在。");
+        }
 
         // 执行领域不变量与过滤条件安全门控校验，在触碰目标库之前快速拦截非法任务配置
         var validationErrors = task.ValidateAgainstSourceSchema(sourceSchema);

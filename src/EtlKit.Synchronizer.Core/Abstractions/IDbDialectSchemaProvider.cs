@@ -67,6 +67,21 @@ public interface IDbDialectSchemaProvider
         CancellationToken ct = default);
 
     /// <summary>
+    /// 在不扫描业务行数据的前提下，探查自定义只读 SQL 查询结果集的列定义与标准中间类型元数据。
+    /// 返回的虚拟表结构统一标记 <c>IsPrimaryKey = false</c>、<c>IsAutoIncrement = false</c> 与 <c>SourceEngine = Engine</c>。
+    /// </summary>
+    /// <param name="connection">源数据源安全连接上下文。</param>
+    /// <param name="querySql">待探查的自定义只读 SQL 查询语句（仅允许 <c>SELECT</c> 或 <c>WITH</c>）。</param>
+    /// <param name="virtualTableName">可选的虚拟结果集表名（为空时回退为 <c>custom_query</c>）。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>包含所有输出列元数据的 <see cref="TableSchema"/>。</returns>
+    Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// 查询非空表上自增/Identity 列的当前最大值（<c>SELECT MAX(col)</c>）。
     /// 表为空时返回 <see langword="null"/>；当表中存在 <c>ID = 0</c> 且最大值为 0 时准确返回 <c>0</c>。
     /// </summary>

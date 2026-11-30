@@ -55,11 +55,6 @@ public sealed class PostgresSourceReader : IDbSourceReader
         ArgumentNullException.ThrowIfNull(sourceSchema);
 
         var selectedColumns = SqlDialectHelper.ResolveSourceReadColumns(task, sourceSchema);
-        string effectiveSchema = string.IsNullOrWhiteSpace(task.SourceSchema)
-            ? (string.IsNullOrWhiteSpace(source.DefaultSchema) ? (sourceSchema.SchemaName ?? "public") : source.DefaultSchema)
-            : task.SourceSchema;
-
-        string qualifiedTable = $"{PostgresSchemaProvider.QuotePostgresIdentifier(effectiveSchema)}.{PostgresSchemaProvider.QuotePostgresIdentifier(sourceSchema.TableName)}";
 
         // Npgsql 二进制协议在读取超过 28 位的 NUMERIC(38,10) 或无精度上限 NUMERIC 时，GetDecimal() 会抛 OverflowException 且不允许直接 GetString()；
         // 因此对潜在超 28 位的列在 SELECT 端显式 ::text 转换，交由下游 RowNormalizer 按策略保留文本或高精度舍入。
@@ -69,14 +64,39 @@ public sealed class PostgresSourceReader : IDbSourceReader
             return RequiresTextNumericCast(col) ? $"{quoted}::text AS {quoted}" : quoted;
         }).ToList();
 
-        string selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
-            qualifiedTable,
-            projectedExpressions,
-            PostgresSchemaProvider.QuotePostgresIdentifier,
-            task,
-            sourceSchema,
-            "@watermark",
-            out object? watermarkValue);
+        string selectSql;
+        object? watermarkValue;
+        string sourceLabel;
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            sourceLabel = string.IsNullOrWhiteSpace(task.SourceTable) ? $"[SQL] {task.TargetTable}" : task.SourceTable;
+            selectSql = SqlDialectHelper.BuildCustomQuerySelectSql(
+                DbEngine.Postgres,
+                task.SourceQuerySql ?? string.Empty,
+                projectedExpressions,
+                PostgresSchemaProvider.QuotePostgresIdentifier,
+                task,
+                sourceSchema,
+                "@watermark",
+                out watermarkValue);
+        }
+        else
+        {
+            string effectiveSchema = string.IsNullOrWhiteSpace(task.SourceSchema)
+                ? (string.IsNullOrWhiteSpace(source.DefaultSchema) ? (sourceSchema.SchemaName ?? "public") : source.DefaultSchema)
+                : task.SourceSchema;
+
+            string qualifiedTable = $"{PostgresSchemaProvider.QuotePostgresIdentifier(effectiveSchema)}.{PostgresSchemaProvider.QuotePostgresIdentifier(sourceSchema.TableName)}";
+            sourceLabel = qualifiedTable;
+            selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
+                qualifiedTable,
+                projectedExpressions,
+                PostgresSchemaProvider.QuotePostgresIdentifier,
+                task,
+                sourceSchema,
+                "@watermark",
+                out watermarkValue);
+        }
 
         int effectiveBatchSize = task.BatchSize > 0 ? task.BatchSize : source.EffectiveBatchSize;
 
@@ -95,7 +115,7 @@ public sealed class PostgresSourceReader : IDbSourceReader
             BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
-        _logger.LogDebug("开始流式读取 PostgreSQL 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
+        _logger.LogDebug("开始流式读取 PostgreSQL 源 {Source}, BatchSize={BatchSize}", sourceLabel, effectiveBatchSize);
 
         await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
         await foreach (var batch in SqlDialectHelper.PackReaderBatchesAsync(

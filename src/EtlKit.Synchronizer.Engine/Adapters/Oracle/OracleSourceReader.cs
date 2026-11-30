@@ -54,18 +54,38 @@ public sealed class OracleSourceReader : IDbSourceReader
         ArgumentNullException.ThrowIfNull(sourceSchema);
 
         var selectedColumns = SqlDialectHelper.ResolveSourceReadColumns(task, sourceSchema);
-        string owner = OracleSchemaProvider.ResolveEffectiveOwner(source, task.SourceSchema ?? sourceSchema.SchemaName);
-        string qualifiedTable = $"{OracleSchemaProvider.QuoteOracleIdentifier(owner)}.{OracleSchemaProvider.QuoteOracleIdentifier(sourceSchema.TableName)}";
         var projectedCols = selectedColumns.Select(c => OracleSchemaProvider.QuoteOracleIdentifier(c.Name)).ToList();
 
-        string selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
-            qualifiedTable,
-            projectedCols,
-            OracleSchemaProvider.QuoteOracleIdentifier,
-            task,
-            sourceSchema,
-            ":watermark",
-            out object? watermarkValue);
+        string selectSql;
+        object? watermarkValue;
+        string sourceLabel;
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            sourceLabel = string.IsNullOrWhiteSpace(task.SourceTable) ? $"[SQL] {task.TargetTable}" : task.SourceTable;
+            selectSql = SqlDialectHelper.BuildCustomQuerySelectSql(
+                DbEngine.Oracle,
+                task.SourceQuerySql ?? string.Empty,
+                projectedCols,
+                OracleSchemaProvider.QuoteOracleIdentifier,
+                task,
+                sourceSchema,
+                ":watermark",
+                out watermarkValue);
+        }
+        else
+        {
+            string owner = OracleSchemaProvider.ResolveEffectiveOwner(source, task.SourceSchema ?? sourceSchema.SchemaName);
+            string qualifiedTable = $"{OracleSchemaProvider.QuoteOracleIdentifier(owner)}.{OracleSchemaProvider.QuoteOracleIdentifier(sourceSchema.TableName)}";
+            sourceLabel = qualifiedTable;
+            selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
+                qualifiedTable,
+                projectedCols,
+                OracleSchemaProvider.QuoteOracleIdentifier,
+                task,
+                sourceSchema,
+                ":watermark",
+                out watermarkValue);
+        }
 
         int effectiveBatchSize = task.BatchSize > 0 ? task.BatchSize : source.EffectiveBatchSize;
 
@@ -86,7 +106,7 @@ public sealed class OracleSourceReader : IDbSourceReader
             BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
-        _logger.LogDebug("开始流式读取 Oracle 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
+        _logger.LogDebug("开始流式读取 Oracle 源 {Source}, BatchSize={BatchSize}", sourceLabel, effectiveBatchSize);
 
         await using var reader = (OracleDataReader)await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
         reader.SuppressGetDecimalInvalidCastException = true;

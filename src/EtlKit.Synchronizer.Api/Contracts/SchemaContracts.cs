@@ -14,12 +14,22 @@ public class SchemaPlanRequest
     public Guid SourceDataSourceId { get; init; }
 
     /// <summary>
-    /// 可选源表 Schema 名称。
+    /// 源数据提取类型（默认 <see cref="SyncSourceKind.Table"/> 物理源表；设为 <see cref="SyncSourceKind.CustomSql"/> 时基于自定义只读 SQL 结果集生成目标表结构计划）。
+    /// </summary>
+    public SyncSourceKind SourceKind { get; init; } = SyncSourceKind.Table;
+
+    /// <summary>
+    /// 自定义只读 SQL 查询语句（当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时必填）。
+    /// </summary>
+    public string? SourceQuerySql { get; init; }
+
+    /// <summary>
+    /// 可选源表 Schema 名称（自定义 SQL 模式下忽略）。
     /// </summary>
     public string? SourceSchema { get; init; }
 
     /// <summary>
-    /// 源表名称。
+    /// 源表名称（物理表模式必填；自定义 SQL 模式可留空）。
     /// </summary>
     public string SourceTable { get; init; } = string.Empty;
 

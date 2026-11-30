@@ -69,15 +69,16 @@ flowchart TD
 
 ### 各层职责明细
 - **`EtlKit.Synchronizer.Core`**：
-  - 定义枚举：`DbEngine`、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`、`UserRole`、`DataSourceShareScope`、`SyncJobGrantPermission`、`ResourceAccessLevel`。
-  - 定义领域与传输模型：`EnvironmentProfile`、`DataSourceProfile`（含 `OwnerUserId`/`ShareScope`）、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`（含 `OwnerUserId`）、`SyncTableTask`、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`、`UserAccount`、`AuthSession`、`SyncJobGrant`。
-  - 定义核心契约：`ICredentialProtector`、`IPasswordHasher`、`IEnvironmentInterpolator`、`IConnectionStringGuard`、`IDbDialectSchemaProvider`、`ISchemaSynchronizer`、`IDbSourceReader`、`IDbTargetWriter`、`ISyncPipelineRunner`、`ISyncJobOrchestrator`。
+  - 定义枚举：`DbEngine`、`SyncSourceKind`（`Table` 物理表 / `CustomSql` 自定义只读 SQL）、`SyncMode`、`SchemaSyncPolicy`、`SchemaDiffType`、`OracleEmptyStringPolicy`、`HighPrecisionNumericPolicy`、`CanonicalDataType`、`SyncRunStatus`、`UserRole`、`DataSourceShareScope`、`SyncJobGrantPermission`、`ResourceAccessLevel`。
+  - 定义领域与传输模型：`EnvironmentProfile`、`DataSourceProfile`（含 `OwnerUserId`/`ShareScope`）、`DriverProfileOptions`、`DorisDriverOptions`、`TableSchema`、`ColumnSchema`、`SchemaSyncPlan`、`SchemaDiffItem`、`SyncJob`（含 `OwnerUserId`）、`SyncTableTask`（含 `SourceKind`/`SourceQuerySql`）、`ColumnMapping`、`RowBatch`、`SyncBatchProgress`、`SyncRun`、`SyncTableRunLog`、`ResolvedConnectionContext`、`UserAccount`、`AuthSession`、`SyncJobGrant`。
+  - 定义只读查询安全卫士：`CustomQuerySqlGuard`（词法级只读 SQL 校验，强制 `SELECT`/`WITH` 开头、拦截 52 个写/DDL/管理/外带/延时关键字、多语句分号、MySQL `#`/`/*!` 注释、未闭合引号与不配平括号，全链路四层复用）。
+  - 定义核心契约：`ICredentialProtector`、`IPasswordHasher`、`IEnvironmentInterpolator`、`IConnectionStringGuard`、`IDbDialectSchemaProvider`（含 `InspectQuerySchemaAsync`）、`ISchemaSynchronizer`、`IDbSourceReader`、`IDbTargetWriter`、`ISyncPipelineRunner`、`ISyncJobOrchestrator`。
 - **`EtlKit.Synchronizer.Engine`**：
-  - 实现 `EtlKitSyncPipelineRunner`（`ISyncPipelineRunner`）：利用 `EtlKit` 2.1.0 的数据流原语（`RowTransformation<RowBatch>` + `CustomDestination<RowBatch>` + 有界背压 `Channel<RowBatch>`）串联 `IDbSourceReader` 与 `IDbTargetWriter`。
+  - 实现 `EtlKitSyncPipelineRunner`（`ISyncPipelineRunner`）：利用 `EtlKit` 2.1.0 的数据流原语（`RowTransformation<RowBatch>` + `CustomDestination<RowBatch>` + 有界背压 `Channel<RowBatch>`）串联 `IDbSourceReader` 与 `IDbTargetWriter`；支持 `SyncSourceKind.CustomSql` 通过 `InspectQuerySchemaAsync` 推断列结构并复用完整归一化与批次落盘管道。
   - 实现无状态 `RowNormalizer`：处理列映射重排、PostgreSQL `\0` 字节剥离与 `DateTimeKind` 校准、Oracle 空字符串策略（`OracleEmptyStringPolicy`）、高精度数值（`DECIMAL(38)` / Doris `LARGEINT`）策略（`HighPrecisionNumericPolicy`）。
-  - 实现 `SchemaSynchronizer`（`ISchemaSynchronizer`）、`DorisStreamLoadClient` 与 5 个数据库的 `IDbDialectSchemaProvider`、`IDbSourceReader`、`IDbTargetWriter`（含影子临时表切换与序列校准）。
+  - 实现 `SchemaSynchronizer`（`ISchemaSynchronizer`，对 `CustomSql` 即使源目同引擎也强制走异构 DDL 建表）、`SqlDialectHelper.BuildCustomQuerySelectSql`（零包装直通/派生表包装/SQL Server CTE 改写）、`DorisStreamLoadClient` 与 5 个数据库的 `IDbDialectSchemaProvider`、`IDbSourceReader`、`IDbTargetWriter`（含影子临时表切换与序列校准）。
 - **`EtlKit.Synchronizer.Infrastructure`**：
-  - 实现 `SynchronizerDbContext`（SQLite WAL 9 表映射：6 张同步元数据表 + `UserAccounts` / `AuthSessions` 认证会话表 + `SyncJobGrants` 作业显式授权表，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、旧 6/8 表 SQLite 库幂等补列 `OwnerUserId`/`ShareScope` 与建表 `SyncJobGrants`、历史未归属数据源默认 `SharedReadWrite` 及作业认领给首个启用管理员、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据及可选 `Auth:SeedAdminUsername`/`Auth:SeedAdminPassword` 配置初始化）。
+  - 实现 `SynchronizerDbContext`（SQLite WAL 9 表映射：6 张同步元数据表 + `UserAccounts` / `AuthSessions` 认证会话表 + `SyncJobGrants` 作业显式授权表，列表类型空值严格序列化为 `"[]"`）、`SqlitePragmaConnectionInterceptor` 与 `SynchronizerDatabaseInitializer`（启动初始化、旧 SQLite 库幂等补列 `OwnerUserId`/`ShareScope`/`SourceKind`/`SourceQuerySql` 与建表 `SyncJobGrants`、历史未归属数据源默认 `SharedReadWrite` 及作业认领给首个启用管理员、WAL 配置、悬挂任务自愈与父级汇总重算、`Dev`/`Test`/`Prod` 种子数据及可选 `Auth:SeedAdminUsername`/`Auth:SeedAdminPassword` 配置初始化）。
   - 实现 `DataProtectionCredentialProtector`（`ICredentialProtector`，解密失败抛出带恢复指引的 `CredentialDecryptionException`）、`Pbkdf2PasswordHasher`（`IPasswordHasher`，PBKDF2-SHA256 100,000 次迭代 + `FixedTimeEquals`）、`OpaqueBearerTokenHelper`（256 位随机不透明令牌与 SHA-256 摘要）、`AuthOptions`、`EnvironmentInterpolator`（`IEnvironmentInterpolator`）、`ConnectionStringGuard`（`IConnectionStringGuard`，限制扩展键长 `<= 128` 防止栈溢出 DoS）、`FilterSqlGuard`（API 与运行期共享的只读谓词防注入卫士）与 `SecretRedactor`（含连接串密码、`Basic`/`Bearer` 认证头与 URI 凭据正则兜底擦除）。
   - 实现 `NativeSyncJobOrchestrator`（`ISyncJobOrchestrator`）、`SyncSchedulerHostedService`、`SyncRunExecutor`、`SyncRunStateStore` 与 `CronScheduleParser`：负责 Cron 定时触发、手动触发入队与失败补偿、单所有权 `ActiveRunControl` 取消管理、阶段并发编排与无锁心跳收尾。
 - **`EtlKit.Synchronizer.Api`**：
@@ -220,6 +221,8 @@ erDiagram
         int ExecutionStage "1, 2, 3..."
         bool IsEnabled "Default true"
         Guid SourceDataSourceId FK
+        string SourceKind "Table|CustomSql (Default Table)"
+        string SourceQuerySql "Nullable (Max 16384)"
         string SourceSchema
         string SourceTable
         string ParameterizedFilterSql "Nullable"
