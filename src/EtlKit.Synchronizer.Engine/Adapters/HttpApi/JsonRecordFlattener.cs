@@ -579,7 +579,7 @@ public static class JsonRecordFlattener
 
         if (sawDateTime && !sawInt && !sawDecimal && !sawDouble && !sawBool && !sawJson)
         {
-            return (CanonicalDataType.DateTime, null, hasNull);
+            return (CanonicalDataType.DateTimeUnspecified, null, hasNull);
         }
 
         if (sawBool && !sawInt && !sawDecimal && !sawDouble && !sawDateTime && !sawJson)
@@ -673,7 +673,7 @@ public static class JsonRecordFlattener
                 CanonicalDataType.Double => rawVal is double dbl
                     ? dbl
                     : Convert.ToDouble(rawVal, CultureInfo.InvariantCulture),
-                CanonicalDataType.DateTime => rawVal is DateTime dt
+                CanonicalDataType.DateTimeUnspecified => rawVal is DateTime dt
                     ? dt
                     : DateTimeOffset.TryParse(
                         Convert.ToString(rawVal, CultureInfo.InvariantCulture),
