@@ -8,7 +8,7 @@ import {
 import { FileCode2, Play, RefreshCw } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type {
-  ColumnMapping, DataSourceResponse, DbEngine, SchemaPlanRequest, SyncMode, SyncSourceKind,
+  ColumnMapping, DataSourceResponse, DbEngine, HttpApiSourceConfig, SchemaPlanRequest, SyncMode, SyncSourceKind,
   TableSchemaResponse, TableSummary, UpsertSyncTableTaskRequest,
 } from '@/api/types';
 import {
@@ -22,6 +22,7 @@ import { ENGINE_META } from '@/constants/engines';
 import { useAuthStore } from '@/stores/auth';
 import { useDataSourceStore } from '@/stores/datasources';
 import ColumnMappingTable from './ColumnMappingTable.vue';
+import HttpApiTaskConfigPanel from './HttpApiTaskConfigPanel.vue';
 
 export interface TaskDataSourceSnapshot {
   sourceDataSourceName?: string | null;
@@ -163,7 +164,7 @@ const sourceDsOptions = computed(() =>
 /** 目标数据源下拉：自动过滤掉 shareScope === 'SharedReadOnly' 的公共只读源库，从源头杜绝选错目标库 */
 const targetDsOptions = computed(() =>
   buildGroupedDsOptions(
-    dsStore.items.filter((ds) => ds.shareScope !== 'SharedReadOnly'),
+    dsStore.items.filter((ds) => ds.shareScope !== 'SharedReadOnly' && ds.engine !== 'HttpApi'),
     draft.targetDataSourceId,
     props.snapshot?.targetDataSourceName,
     props.snapshot?.targetEngine,
@@ -178,6 +179,54 @@ const allowPreviewDdlButton = computed(() =>
   !props.readonly && props.showPreviewDdl !== false,
 );
 const isCustomSql = computed(() => draft.sourceKind === 'CustomSql');
+const isHttpApi = computed(() => draft.sourceKind === 'HttpApi');
+
+function createDefaultApiSourceConfig(): HttpApiSourceConfig {
+  return {
+    endpointPath: '',
+    httpMethod: 'GET',
+    headers: {},
+    queryParameters: {},
+    parameters: {},
+    bodyTemplate: null,
+    contentType: 'application/json',
+    dataPath: '',
+    unwindArrayPaths: [],
+    preserveEmptyUnwindParent: false,
+    flattenNestedObjects: true,
+    columnNameSeparator: '_',
+    fieldMappings: [],
+    pagination: {
+      mode: 'None',
+      startPage: 1,
+      pageSize: 100,
+      maxPages: 1000,
+      pageParamName: 'page',
+      pageSizeParamName: 'pageSize',
+      offsetParamName: 'offset',
+      limitParamName: 'limit',
+      cursorParamName: 'cursor',
+      stopWhenEmpty: true,
+      stopWhenLessThanPageSize: true,
+      requestIntervalMs: 0,
+    },
+    schemaSampleSize: 20,
+  };
+}
+
+function handleApiSchemaProbed(schema: TableSchemaResponse) {
+  sourceSchemaInfo.value = schema;
+  const cols = schema.columns ?? [];
+  if (cols.length > 0 && (!draft.columnMappings || draft.columnMappings.length === 0)) {
+    draft.columnMappings = cols.map((c) => ({
+      sourceColumn: c.name ?? '',
+      targetColumn: c.name ?? '',
+      isIncluded: true,
+      targetTypeOverride: null,
+      defaultValueWhenNull: null,
+    }));
+  }
+}
 const normalizedQuerySql = computed(() => draft.sourceQuerySql?.trim() ?? '');
 const hasQuerySqlInput = computed(() => normalizedQuerySql.value.length > 0);
 const customSqlError = computed(() => (isCustomSql.value ? validateCustomQuerySql(draft.sourceQuerySql) : null));
@@ -451,7 +500,8 @@ function handleTargetDsChange(id: string | null) {
 
 const buildPlanRequest = (): SchemaPlanRequest => ({
   sourceDataSourceId: draft.sourceDataSourceId,
-  sourceKind: isCustomSql.value ? 'CustomSql' : 'Table',
+  sourceKind: isHttpApi.value ? 'HttpApi' : (isCustomSql.value ? 'CustomSql' : 'Table'),
+    sourceApiConfig: isHttpApi.value ? (draft.sourceApiConfig ?? null) : null,
   sourceSchema: isCustomSql.value ? null : (draft.sourceSchema?.trim() || null),
   sourceTable: draft.sourceTable?.trim() ?? '',
   sourceQuerySql: isCustomSql.value ? normalizedQuerySql.value : null,
@@ -483,12 +533,17 @@ function handleConfirm() {
     }
   }
 
+  if (isHttpApi.value && !draft.sourceApiConfig?.endpointPath?.trim()) {
+    return message.warning('HTTP API 模式必须填写接口端点路径');
+  }
+
   emit('save', {
     ...draft,
-    sourceKind: isCustomSql.value ? 'CustomSql' : 'Table',
-    sourceSchema: isCustomSql.value ? null : (draft.sourceSchema?.trim() || null),
+    sourceKind: isHttpApi.value ? 'HttpApi' : (isCustomSql.value ? 'CustomSql' : 'Table'),
+    sourceSchema: (isCustomSql.value || isHttpApi.value) ? null : (draft.sourceSchema?.trim() || null),
     sourceTable: draft.sourceTable?.trim() ?? '',
     sourceQuerySql: isCustomSql.value ? normalizedQuerySql.value : null,
+    sourceApiConfig: isHttpApi.value ? (draft.sourceApiConfig ?? createDefaultApiSourceConfig()) : null,
     targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable.trim(),
     parameterizedFilterSql: draft.parameterizedFilterSql?.trim() || null, watermarkColumn: draft.watermarkColumn?.trim() || null,
     logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])],
@@ -514,6 +569,7 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
     sourceSchema: incomingKind === 'CustomSql' ? null : (incoming.sourceSchema ?? null),
     sourceTable: incoming.sourceTable ?? '',
     sourceQuerySql: incomingKind === 'CustomSql' ? (incoming.sourceQuerySql ?? '') : null,
+    sourceApiConfig: incomingKind === 'HttpApi' ? (incoming.sourceApiConfig ? JSON.parse(JSON.stringify(incoming.sourceApiConfig)) : createDefaultApiSourceConfig()) : null,
     parameterizedFilterSql: incoming.parameterizedFilterSql ?? null, targetDataSourceId: incoming.targetDataSourceId ?? '',
     targetSchema: incoming.targetSchema ?? null, targetTable: incoming.targetTable ?? '', syncMode: incoming.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: incoming.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: incoming.batchSize ?? props.defaultBatchSize ?? DEFAULT_BATCH_SIZE,
@@ -586,7 +642,7 @@ defineExpose({ refreshTargetMetadata });
               <label>源数据源 *</label>
               <NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="sourceDsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" />
             </div>
-            <template v-if="!isCustomSql">
+            <template v-if="!isCustomSql && !isHttpApi">
               <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="readonly || !draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
               <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
             </template>
@@ -597,6 +653,17 @@ defineExpose({ refreshTargetMetadata });
               </div>
             </template>
           </div>
+
+          <HttpApiTaskConfigPanel
+            v-if="isHttpApi && draft.sourceApiConfig"
+            :model-value="draft.sourceApiConfig"
+            :source-data-source-id="draft.sourceDataSourceId"
+            :environment-key="environmentKey"
+            :target-table="draft.targetTable"
+            :readonly="readonly"
+            @update:model-value="(val) => (draft.sourceApiConfig = val)"
+            @schema-probed="handleApiSchemaProbed"
+          />
 
           <div v-if="isCustomSql" class="sql-editor-block">
             <div class="sql-editor-header">

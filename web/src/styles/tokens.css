@@ -67,6 +67,10 @@
   --engine-postgres-bg: #eef2ff;
   --engine-postgres-border: #c7d2fe;
 
+  --engine-httpapi-fg: #6d28d9;
+  --engine-httpapi-bg: #f5f3ff;
+  --engine-httpapi-border: #ddd6fe;
+
   /* 平台元数据库 SQLite 徽章色 */
   --engine-sqlite-fg: #334155;
   --engine-sqlite-bg: #f1f5f9;
@@ -156,6 +160,10 @@
   --engine-postgres-fg: #a5b4fc;
   --engine-postgres-bg: rgba(55, 48, 163, 0.26);
   --engine-postgres-border: rgba(129, 140, 248, 0.35);
+
+  --engine-httpapi-fg: #c4b5fd;
+  --engine-httpapi-bg: rgba(139, 92, 246, 0.16);
+  --engine-httpapi-border: rgba(139, 92, 246, 0.35);
 
   --engine-sqlite-fg: #cbd5e1;
   --engine-sqlite-bg: rgba(148, 163, 184, 0.18);

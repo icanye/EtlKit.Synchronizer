@@ -5,6 +5,8 @@ import type {
   DbEngine,
   DiscoverDatabasesRequest,
   DorisDriverOptions,
+  HttpApiAuthInjectLocation,
+  HttpApiAuthMode,
   TestAdHocDataSourceRequest,
   UpsertDataSourceRequest,
 } from '@/api/types';
@@ -60,13 +62,41 @@ export interface PostgresFormModel extends BaseEngineFormModel {
   engine: 'Postgres';
 }
 
-/** 五库可辨识联合表单视图模型 */
+/** HTTP/REST API 独立表单视图模型（独占同步前认证、默认认证头与默认自定义 Header 配置） */
+export interface HttpApiFormModel extends BaseEngineFormModel {
+  engine: 'HttpApi';
+  httpApi: {
+    baseUrl: string;
+    defaultHeaders: Record<string, string>;
+    defaultQueryParameters: Record<string, string>;
+    requestTimeoutSeconds: number;
+    followRedirects: boolean;
+    preSyncAuth: {
+      mode: HttpApiAuthMode;
+      authUrl: string;
+      httpMethod: 'GET' | 'POST';
+      contentType: string;
+      headers: Record<string, string>;
+      bodyTemplate: string;
+      tokenJsonPath: string;
+      extractFields: Record<string, string>;
+      injectLocation: HttpApiAuthInjectLocation;
+      injectName: string;
+      injectValueTemplate: string;
+      expiresInJsonPath: string;
+      defaultCacheSeconds: number;
+    };
+  };
+}
+
+/** 多引擎可辨识联合表单视图模型 */
 export type EngineFormModel =
   | SqlServerFormModel
   | MySqlFormModel
   | DorisFormModel
   | OracleFormModel
-  | PostgresFormModel;
+  | PostgresFormModel
+  | HttpApiFormModel;
 
 /** 下拉 AutoComplete 检索选项（支持别名如 mssql / pg / pgsql / apache 快速过滤） */
 export interface EngineSelectOption extends SelectOption {
@@ -82,6 +112,7 @@ const ENGINE_SEARCH_ALIASES: Record<DbEngine, string> = {
   Doris: 'doris apache doris starrocks olap streamload 9030 8030',
   Oracle: 'oracle oci orcl sid pdb 甲骨文 1521',
   Postgres: 'postgres postgresql pg pgsql npgsql 大象 5432',
+  HttpApi: 'http https api rest json openapi 接口 443',
 };
 
 export const ENGINE_SELECT_OPTIONS: EngineSelectOption[] = DB_ENGINES.map((engine) => ({
@@ -135,6 +166,32 @@ function createDefaultDorisConfig(): DorisFormModel['doris'] {
  * 工厂函数：为指定数据库引擎创建全新、完全独立的视图模型实例。
  * 每次新建或切换引擎均调用此工厂，彻底杜绝多引擎共享同一份表单状态对象。
  */
+
+function createDefaultHttpApiConfig(): HttpApiFormModel['httpApi'] {
+  return {
+    baseUrl: '',
+    defaultHeaders: {},
+    defaultQueryParameters: {},
+    requestTimeoutSeconds: 60,
+    followRedirects: false,
+    preSyncAuth: {
+      mode: 'None',
+      authUrl: '',
+      httpMethod: 'POST',
+      contentType: 'application/json',
+      headers: {},
+      bodyTemplate: '',
+      tokenJsonPath: 'data.access_token',
+      extractFields: {},
+      injectLocation: 'Header',
+      injectName: 'Authorization',
+      injectValueTemplate: 'Bearer ${auth.token}',
+      expiresInJsonPath: '',
+      defaultCacheSeconds: 0,
+    },
+  };
+}
+
 export function createEngineFormModel(engine: DbEngine, defaultEnvKey: string | null): EngineFormModel {
   const base = createBaseFields(defaultEnvKey);
   switch (engine) {
@@ -146,6 +203,8 @@ export function createEngineFormModel(engine: DbEngine, defaultEnvKey: string | 
       return { ...base, engine: 'Oracle' };
     case 'Postgres':
       return { ...base, engine: 'Postgres' };
+    case 'HttpApi':
+      return { ...base, engine: 'HttpApi', useSsl: true, httpApi: createDefaultHttpApiConfig() };
     case 'SqlServer':
     default:
       return { ...base, engine: 'SqlServer' };
@@ -204,6 +263,37 @@ export function hydrateEngineFormModel(detail: DataSourceResponse): EngineFormMo
       return { ...base, engine: 'Oracle' };
     case 'Postgres':
       return { ...base, engine: 'Postgres' };
+    case 'HttpApi': {
+      const defaults = createDefaultHttpApiConfig();
+      const src = detail.options?.httpApi;
+      const srcAuth = src?.preSyncAuth;
+      return {
+        ...base,
+        engine: 'HttpApi',
+        httpApi: {
+          baseUrl: src?.baseUrl ?? detail.host ?? '',
+          defaultHeaders: { ...(src?.defaultHeaders ?? {}) },
+          defaultQueryParameters: { ...(src?.defaultQueryParameters ?? {}) },
+          requestTimeoutSeconds: src?.requestTimeoutSeconds ?? defaults.requestTimeoutSeconds,
+          followRedirects: src?.followRedirects === true,
+          preSyncAuth: {
+            mode: srcAuth?.mode ?? defaults.preSyncAuth.mode,
+            authUrl: srcAuth?.authUrl ?? '',
+            httpMethod: (srcAuth?.httpMethod?.toUpperCase() === 'GET' ? 'GET' : 'POST'),
+            contentType: srcAuth?.contentType ?? defaults.preSyncAuth.contentType,
+            headers: { ...(srcAuth?.headers ?? {}) },
+            bodyTemplate: srcAuth?.bodyTemplate ?? '',
+            tokenJsonPath: srcAuth?.tokenJsonPath ?? '',
+            extractFields: { ...(srcAuth?.extractFields ?? {}) },
+            injectLocation: srcAuth?.injectLocation ?? defaults.preSyncAuth.injectLocation,
+            injectName: srcAuth?.injectName ?? defaults.preSyncAuth.injectName,
+            injectValueTemplate: srcAuth?.injectValueTemplate ?? defaults.preSyncAuth.injectValueTemplate,
+            expiresInJsonPath: srcAuth?.expiresInJsonPath ?? '',
+            defaultCacheSeconds: srcAuth?.defaultCacheSeconds ?? 0,
+          },
+        },
+      };
+    }
     case 'SqlServer':
     default:
       return { ...base, engine: 'SqlServer' };
@@ -214,6 +304,15 @@ export function hydrateEngineFormModel(detail: DataSourceResponse): EngineFormMo
 export function validateEngineFormModel(model: EngineFormModel, driverHasErrors: boolean): string | null {
   const meta = ENGINE_META[model.engine];
   if (!model.name.trim()) return '请输入数据源名称';
+  if (model.engine === 'HttpApi') {
+    const baseUrl = (model.httpApi.baseUrl || model.host).trim();
+    if (!baseUrl) return '请输入 HTTP API 基础 URL';
+    if (model.httpApi.preSyncAuth.mode === 'PreSyncEndpoint' && !model.httpApi.preSyncAuth.authUrl.trim()) {
+      return '同步前认证接口模式必须填写认证接口 URL';
+    }
+    if (driverHasErrors) return 'HTTP API 请求头或参数存在不合规字符';
+    return null;
+  }
   if (!model.host.trim()) return '请输入主机地址';
   const hostErr = validateEndpointFieldValue(model.host, { isHost: true });
   if (hostErr) return `主机地址无效：${hostErr}`;
@@ -252,6 +351,30 @@ function buildConnectionCorePayload(model: EngineFormModel) {
       extraSafeParameters: { ...model.extraSafeParameters },
       doris: model.engine === 'Doris'
         ? { ...model.doris, beHostMap: { ...model.doris.beHostMap } }
+        : null,
+      httpApi: model.engine === 'HttpApi'
+        ? {
+            baseUrl: (model.httpApi.baseUrl || model.host).trim() || null,
+            defaultHeaders: { ...model.httpApi.defaultHeaders },
+            defaultQueryParameters: { ...model.httpApi.defaultQueryParameters },
+            requestTimeoutSeconds: model.httpApi.requestTimeoutSeconds || 60,
+            followRedirects: model.httpApi.followRedirects === true,
+            preSyncAuth: {
+              mode: model.httpApi.preSyncAuth.mode,
+              authUrl: model.httpApi.preSyncAuth.authUrl.trim() || null,
+              httpMethod: model.httpApi.preSyncAuth.httpMethod,
+              contentType: model.httpApi.preSyncAuth.contentType,
+              headers: { ...model.httpApi.preSyncAuth.headers },
+              bodyTemplate: model.httpApi.preSyncAuth.bodyTemplate || null,
+              tokenJsonPath: model.httpApi.preSyncAuth.tokenJsonPath.trim() || null,
+              extractFields: { ...model.httpApi.preSyncAuth.extractFields },
+              injectLocation: model.httpApi.preSyncAuth.injectLocation,
+              injectName: model.httpApi.preSyncAuth.injectName.trim() || 'Authorization',
+              injectValueTemplate: model.httpApi.preSyncAuth.injectValueTemplate || 'Bearer ${auth.token}',
+              expiresInJsonPath: model.httpApi.preSyncAuth.expiresInJsonPath.trim() || null,
+              defaultCacheSeconds: model.httpApi.preSyncAuth.defaultCacheSeconds || 0,
+            },
+          }
         : null,
     },
   };

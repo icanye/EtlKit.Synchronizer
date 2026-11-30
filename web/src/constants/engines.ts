@@ -23,6 +23,7 @@ export const DB_ENGINES: readonly DbEngine[] = [
   'Doris',
   'Oracle',
   'Postgres',
+  'HttpApi',
 ] as const;
 
 const MYSQL_AND_DORIS_ALLOWLIST = [
@@ -150,6 +151,19 @@ export const ENGINE_META: Record<DbEngine, DbEngineMeta> = {
       'NoResetOnClose',
       'ServerCompatibilityMode',
     ],
+  },
+  HttpApi: {
+    engine: 'HttpApi',
+    displayName: 'HTTP / REST API',
+    shortName: 'HTTP API',
+    defaultPort: 443,
+    defaultSchemaHint: '无需填写 Schema',
+    databaseLabel: '服务分组（可选）',
+    databasePlaceholder: '例如：erp-openapi（留空默认 api）',
+    fgVar: 'var(--engine-httpapi-fg)',
+    bgVar: 'var(--engine-httpapi-bg)',
+    borderVar: 'var(--engine-httpapi-border)',
+    extraParamAllowlist: [],
   },
 };
 

@@ -1905,6 +1905,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/datasources/{id}/api/schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["InspectApiSchemaRequest"];
+                };
+            };
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["InspectApiSchemaResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/datasources/{id}/query/schema": {
         parameters: {
             query?: never;
@@ -3117,7 +3157,7 @@ export interface components {
         /** @enum {unknown} */
         DataSourceShareScope: "Private" | "SharedReadOnly" | "SharedReadWrite";
         /** @enum {unknown} */
-        DbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres";
+        DbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | "HttpApi";
         DiscoverDatabasesRequest: {
             /** Format: uuid */
             existingDataSourceId?: string | null;
@@ -3167,6 +3207,7 @@ export interface components {
                 [key: string]: string;
             };
             doris?: components["schemas"]["DorisDriverOptionsDto"];
+            httpApi?: null | components["schemas"]["HttpApiDriverOptionsDto"];
         };
         DriverProfileOptionsDto2: {
             /** Format: int32 */
@@ -3182,6 +3223,7 @@ export interface components {
                 [key: string]: string;
             };
             doris?: components["schemas"]["DorisDriverOptionsDto"];
+            httpApi?: null | components["schemas"]["HttpApiDriverOptionsDto"];
         } | null;
         EnvironmentResponse: {
             /** Format: uuid */
@@ -3262,9 +3304,9 @@ export interface components {
         /** @enum {unknown|null} */
         NullableOfDataSourceShareScope: "Private" | "SharedReadOnly" | "SharedReadWrite" | null;
         /** @enum {unknown|null} */
-        NullableOfDbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
+        NullableOfDbEngine: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | "HttpApi" | null;
         /** @enum {unknown} */
-        NullableOfDbEngine2: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | null;
+        NullableOfDbEngine2: "SqlServer" | "MySql" | "Doris" | "Oracle" | "Postgres" | "HttpApi" | null;
         /** @enum {unknown|null} */
         NullableOfSyncRunStatus: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
         /** @enum {unknown} */
@@ -3300,6 +3342,7 @@ export interface components {
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceQuerySql?: string | null;
+            sourceApiConfig?: null | components["schemas"]["HttpApiSourceConfig"];
             sourceSchema?: string | null;
             sourceTable?: string;
             /** Format: uuid */
@@ -3328,6 +3371,7 @@ export interface components {
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceQuerySql?: string | null;
+            sourceApiConfig?: null | components["schemas"]["HttpApiSourceConfig"];
             sourceSchema?: string | null;
             sourceTable?: string;
             /** Format: uuid */
@@ -3543,7 +3587,86 @@ export interface components {
             errorSummary?: string | null;
         };
         /** @enum {unknown} */
-        SyncSourceKind: "Table" | "CustomSql";
+        SyncSourceKind: "Table" | "CustomSql" | "HttpApi";
+        HttpApiAuthMode: "None" | "Basic" | "BearerToken" | "ApiKey" | "PreSyncEndpoint";
+        HttpApiAuthInjectLocation: "Header" | "Query";
+        HttpApiPaginationMode: "None" | "PageNumber" | "OffsetLimit" | "Cursor" | "NextUrl";
+        HttpApiAuthOptionsDto: {
+            mode?: components["schemas"]["HttpApiAuthMode"];
+            authUrl?: string | null;
+            httpMethod?: string;
+            contentType?: string;
+            headers?: { [key: string]: string };
+            bodyTemplate?: string | null;
+            tokenJsonPath?: string | null;
+            extractFields?: { [key: string]: string };
+            injectLocation?: components["schemas"]["HttpApiAuthInjectLocation"];
+            injectName?: string;
+            injectValueTemplate?: string;
+            expiresInJsonPath?: string | null;
+            defaultCacheSeconds?: number;
+        };
+        HttpApiDriverOptionsDto: {
+            baseUrl?: string | null;
+            defaultHeaders?: { [key: string]: string };
+            defaultQueryParameters?: { [key: string]: string };
+            requestTimeoutSeconds?: number;
+            followRedirects?: boolean;
+            preSyncAuth?: null | components["schemas"]["HttpApiAuthOptionsDto"];
+        };
+        ApiFieldMapping: {
+            sourcePath?: string;
+            targetColumn?: string;
+            canonicalType?: null | components["schemas"]["CanonicalDataType"];
+            isNullable?: boolean;
+        };
+        HttpApiPaginationOptions: {
+            mode?: components["schemas"]["HttpApiPaginationMode"];
+            startPage?: number;
+            pageSize?: number;
+            maxPages?: number;
+            pageParamName?: string;
+            pageSizeParamName?: string;
+            offsetParamName?: string;
+            limitParamName?: string;
+            cursorParamName?: string;
+            nextCursorJsonPath?: string | null;
+            nextUrlJsonPath?: string | null;
+            totalPagesJsonPath?: string | null;
+            totalCountJsonPath?: string | null;
+            hasMoreJsonPath?: string | null;
+            stopWhenEmpty?: boolean;
+            stopWhenLessThanPageSize?: boolean;
+            requestIntervalMs?: number;
+        };
+        HttpApiSourceConfig: {
+            endpointPath?: string;
+            httpMethod?: string;
+            headers?: { [key: string]: string };
+            queryParameters?: { [key: string]: string };
+            parameters?: { [key: string]: string };
+            bodyTemplate?: string | null;
+            contentType?: string;
+            dataPath?: string | null;
+            unwindArrayPaths?: string[];
+            preserveEmptyUnwindParent?: boolean;
+            flattenNestedObjects?: boolean;
+            columnNameSeparator?: string;
+            fieldMappings?: components["schemas"]["ApiFieldMapping"][];
+            pagination?: components["schemas"]["HttpApiPaginationOptions"];
+            schemaSampleSize?: number;
+        };
+        InspectApiSchemaRequest: {
+            apiConfig?: components["schemas"]["HttpApiSourceConfig"];
+            environmentKey?: string | null;
+            virtualTableName?: string | null;
+        };
+        InspectApiSchemaResponse: {
+            schema?: components["schemas"]["TableSchemaResponse"];
+            sampleRows?: Record<string, unknown>[];
+            resolvedUrl?: string;
+            rawItemCount?: number;
+        };
         SyncTableRunLog: {
             /** Format: uuid */
             id?: string;
@@ -3595,6 +3718,7 @@ export interface components {
             sourceEngine?: components["schemas"]["NullableOfDbEngine"];
             sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceQuerySql?: string | null;
+            sourceApiConfig?: null | components["schemas"]["HttpApiSourceConfig"];
             sourceSchema?: string | null;
             sourceTable?: string;
             parameterizedFilterSql?: string | null;
@@ -3752,6 +3876,7 @@ export interface components {
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceQuerySql?: string | null;
+            sourceApiConfig?: null | components["schemas"]["HttpApiSourceConfig"];
             sourceSchema?: string | null;
             sourceTable?: string;
             parameterizedFilterSql?: string | null;

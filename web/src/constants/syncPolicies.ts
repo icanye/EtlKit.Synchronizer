@@ -43,6 +43,7 @@ export const SYNC_MODE_OPTIONS: ReadonlyArray<{ label: string; value: SyncMode }
 export const SYNC_SOURCE_KIND_OPTIONS: ReadonlyArray<{ label: string; value: SyncSourceKind }> = [
   { label: '数据表', value: 'Table' },
   { label: '自定义 SQL 查询', value: 'CustomSql' },
+  { label: 'HTTP API 接口', value: 'HttpApi' },
 ];
 
 /** 自定义 SQL 查询语句最大字符长度上限（与后端只读 SQL 卫士保持一致） */

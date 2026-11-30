@@ -69,6 +69,16 @@ export type DiscoverDatabasesResponse = Schemas['DiscoverDatabasesResponse'];
 export type DriverProfileOptionsDto = Schemas['DriverProfileOptionsDto'];
 export type DorisDriverOptionsDto = Schemas['DorisDriverOptionsDto'];
 export type DorisDriverOptions = NonNullable<DorisDriverOptionsDto>;
+export type HttpApiAuthMode = Schemas['HttpApiAuthMode'];
+export type HttpApiAuthInjectLocation = Schemas['HttpApiAuthInjectLocation'];
+export type HttpApiPaginationMode = Schemas['HttpApiPaginationMode'];
+export type HttpApiAuthOptionsDto = Schemas['HttpApiAuthOptionsDto'];
+export type HttpApiDriverOptionsDto = Schemas['HttpApiDriverOptionsDto'];
+export type HttpApiSourceConfig = Schemas['HttpApiSourceConfig'];
+export type HttpApiPaginationOptions = Schemas['HttpApiPaginationOptions'];
+export type ApiFieldMapping = Schemas['ApiFieldMapping'];
+export type InspectApiSchemaRequest = Schemas['InspectApiSchemaRequest'];
+export type InspectApiSchemaResponse = Schemas['InspectApiSchemaResponse'];
 export type ConnectionTestResult = Schemas['ConnectionTestResult'];
 
 /* ===================== 元数据探查与表结构同步 DTO ===================== */
