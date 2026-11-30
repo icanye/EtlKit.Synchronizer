@@ -1,0 +1,16 @@
+services:
+  etlkit-synchronizer:
+    image: ghcr.io/icanye/etlkit.synchronizer:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: etlkit-synchronizer
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      ASPNETCORE_ENVIRONMENT: Production
+    volumes:
+      # 持久化元数据库配置 (bootstrap.json)、DataProtection 加密密钥环 (keys/) 与默认 SQLite 文件
+      - ./App_Data:/app/App_Data

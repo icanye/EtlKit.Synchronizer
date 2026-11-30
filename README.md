@@ -92,6 +92,19 @@ npm run type-check   # vue-tsc 严格类型检查
 npm run build        # 类型检查 + Vite 生产构建
 ```
 
+### 5. Docker 前后端合一镜像部署（内置 `wwwroot` 托管 + GHCR 自动构建）
+
+仓库根目录提供了多阶段 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml) 与 GitHub Actions 自动构建流水线（`.github/workflows/docker-publish.yml`），会将 `web/dist` 内嵌至 `.NET 9` API 的 `wwwroot/` 目录，单容器即可同时提供 Web 控制台与 OpenAPI 服务：
+
+```bash
+docker run -d --name etlkit-synchronizer \
+  -p 8080:8080 \
+  -v $(pwd)/App_Data:/app/App_Data \
+  ghcr.io/icanye/etlkit.synchronizer:latest
+```
+
+启动后直接访问 `http://localhost:8080` 进入首次 2 步安装向导（可选 SQLite / PostgreSQL / MySQL / SQL Server / Oracle 元数据库并创建管理员）；OpenAPI 文档与 Scalar 调试台位于 `http://localhost:8080/scalar/v1`。
+
 ---
 
 ## OpenAPI 契约与 Scalar 交互式调试台

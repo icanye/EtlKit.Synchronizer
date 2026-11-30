@@ -221,11 +221,25 @@ app.UseExceptionHandler(exceptionApp =>
 // 启用状态码页中间件，使框架产生的空体 400/404/405/415 响应自动转换为标准 application/problem+json。
 app.UseStatusCodePages();
 
+// 当统一容器镜像或发布目录中存在前端构建产物 wwwroot/index.html 时，优先在认证中间件之前放行静态资源，
+// 确保 Vue 3 SPA 静态文件可匿名加载，而所有 /api/** 端点继续受全局 FallbackPolicy 严格鉴权保护。
+string spaIndexPath = Path.Combine(
+    string.IsNullOrWhiteSpace(app.Environment.WebRootPath)
+        ? Path.Combine(app.Environment.ContentRootPath, "wwwroot")
+        : app.Environment.WebRootPath,
+    "index.html");
+bool hasEmbeddedSpa = File.Exists(spaIndexPath);
+if (hasEmbeddedSpa)
+{
+    app.UseDefaultFiles();
+    app.UseStaticFiles();
+}
+
 app.UseCors("FrontendCors");
 app.UseAuthentication();
 app.UseAuthorization();
 
-// 启动时初始化嵌入式 SQLite 元数据库（开启 WAL、平滑补建认证表、清理悬挂任务、注入默认环境与可选配置管理员）。
+// 启动时初始化平台元数据库（按 bootstrap.json 或配置激活 5 种关系型元数据库之一，补建表结构、清理悬挂任务并注入默认环境）。
 await app.Services.GetRequiredService<SynchronizerDatabaseInitializer>().InitializeAsync();
 
 app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
@@ -242,8 +256,13 @@ app.MapScalarApiReference(options =>
         .WithLocalization(new ScalarLocalizationOptions { Locale = "zh-CN" });
 }).AllowAnonymous();
 
-// 根路径与 /swagger 兼容路径默认重定向至 Scalar API 预览页，避免直接打开服务根地址时出现 404。
-app.MapGet("/", () => Results.Redirect("/scalar/v1")).AllowAnonymous().ExcludeFromDescription();
+// 未内嵌前端静态产物（纯后端开发或集成测试宿主）时，根路径重定向至 Scalar 调试台；
+// 内嵌了 wwwroot/index.html 时，根路径由静态默认页与 SPA History 回退直接承载前端控制台。
+if (!hasEmbeddedSpa)
+{
+    app.MapGet("/", () => Results.Redirect("/scalar/v1")).AllowAnonymous().ExcludeFromDescription();
+}
+
 app.MapGet("/swagger", () => Results.Redirect("/scalar/v1")).AllowAnonymous().ExcludeFromDescription();
 
 app.MapGet("/health", (ISyncJobOrchestrator orchestrator) => Results.Ok(new
@@ -263,6 +282,30 @@ app.MapDataSourceEndpoints();
 app.MapSchemaEndpoints();
 app.MapJobEndpoints();
 app.MapRunEndpoints();
+
+if (hasEmbeddedSpa)
+{
+    // 为 Vue Router History 模式提供客户端路由回退（如刷新 /login、/jobs、/datasources）；
+    // 对未知的 /api、/openapi、/scalar、/health 路径保持严格 404 ProblemDetails，绝不误返 HTML。
+    app.MapFallback(async context =>
+    {
+        if (context.Request.Path.StartsWithSegments("/api") ||
+            context.Request.Path.StartsWithSegments("/openapi") ||
+            context.Request.Path.StartsWithSegments("/scalar") ||
+            context.Request.Path.StartsWithSegments("/health"))
+        {
+            await Results.Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "Resource Not Found",
+                detail: $"Endpoint '{context.Request.Path}' was not found.").ExecuteAsync(context);
+            return;
+        }
+
+        context.Response.ContentType = "text/html; charset=utf-8";
+        context.Response.Headers.CacheControl = "no-cache";
+        await context.Response.SendFileAsync(spaIndexPath, context.RequestAborted);
+    }).AllowAnonymous();
+}
 
 app.Run();
 
