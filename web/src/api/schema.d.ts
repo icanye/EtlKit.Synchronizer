@@ -1854,8 +1854,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/datasources/{id:guid}/query/schema · 探查只读自定义 SQL 查询结果集的列定义与规范数据类型
-         * @description 探查只读自定义 SQL 查询结果集的列定义与规范数据类型
+         * /api/datasources/{id:guid}/query/schema · 探查可见数据源上自定义只读 SQL 查询的结果集列定义与标准中间类型（零行扫描，他人私有库返 404）
+         * @description 探查可见数据源上自定义只读 SQL 查询的结果集列定义与标准中间类型（零行扫描，他人私有库返 404）
          */
         post: {
             parameters: {
@@ -1892,6 +1892,15 @@ export interface paths {
                 };
                 /** @description Not Found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Bad Gateway */
+                502: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -3132,6 +3141,10 @@ export interface components {
         };
         /** @enum {unknown} */
         HighPrecisionNumericPolicy: "PassThroughAsStringOrRound" | "RoundToDecimal28" | "FailOnOverflow";
+        InspectQuerySchemaRequest: {
+            querySql?: string;
+            environmentKey?: string | null;
+        };
         JobDataSourceRefResponse: {
             /** Format: uuid */
             id?: string;
@@ -3182,18 +3195,14 @@ export interface components {
         };
         /** @enum {unknown} */
         ResourceAccessLevel: "ReadOnly" | "Operate" | "Owner" | "Admin";
-        InspectQuerySchemaRequest: {
-            querySql: string;
-            environmentKey?: string | null;
-        };
         SchemaApplyRequest: {
             allowDestructive?: boolean;
             /** Format: uuid */
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
+            sourceQuerySql?: string | null;
             sourceSchema?: string | null;
             sourceTable?: string;
-            sourceQuerySql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
             targetSchema?: string | null;
@@ -3219,9 +3228,9 @@ export interface components {
             /** Format: uuid */
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
+            sourceQuerySql?: string | null;
             sourceSchema?: string | null;
             sourceTable?: string;
-            sourceQuerySql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
             targetSchema?: string | null;
@@ -3367,8 +3376,6 @@ export interface components {
         };
         /** @enum {unknown} */
         SyncMode: "FullOverwrite" | "IncrementalAppend" | "IncrementalUpsert";
-        /** @enum {unknown} */
-        SyncSourceKind: "Table" | "CustomSql";
         SyncRunDetailResponse: {
             diagnosticExcerpt?: string | null;
             tableLogs?: components["schemas"]["SyncTableRunLog"][];
@@ -3435,6 +3442,8 @@ export interface components {
             lastHeartbeatUtc?: string | null;
             errorSummary?: string | null;
         };
+        /** @enum {unknown} */
+        SyncSourceKind: "Table" | "CustomSql";
         SyncTableRunLog: {
             /** Format: uuid */
             id?: string;
@@ -3485,9 +3494,9 @@ export interface components {
             sourceDataSourceName?: string | null;
             sourceEngine?: components["schemas"]["NullableOfDbEngine"];
             sourceKind?: components["schemas"]["SyncSourceKind"];
+            sourceQuerySql?: string | null;
             sourceSchema?: string | null;
             sourceTable?: string;
-            sourceQuerySql?: string | null;
             parameterizedFilterSql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
@@ -3642,9 +3651,9 @@ export interface components {
             /** Format: uuid */
             sourceDataSourceId?: string;
             sourceKind?: components["schemas"]["SyncSourceKind"];
+            sourceQuerySql?: string | null;
             sourceSchema?: string | null;
             sourceTable?: string;
-            sourceQuerySql?: string | null;
             parameterizedFilterSql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
