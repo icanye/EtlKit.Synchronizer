@@ -54,6 +54,7 @@ web/
     ├── constants/
     │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、安全参数白名单与黑名单
+    │   ├── metadataDb.ts                    # 5 种平台元数据库（SQLite/PG/MySQL/SQL Server/Oracle）配置元数据与结构化校验
     │   └── syncPolicies.ts                  # SyncMode、SyncSourceKind、SchemaSyncPolicy、浏览器默认时区构造、Oracle/高精度策略、过滤与自定义只读 SQL 词法预检
     ├── utils/
     │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
@@ -83,7 +84,8 @@ web/
     │   └── UsersView.vue                    # /users 系统用户与三角色权限管理（仅 Admin）
     └── components/
         ├── auth/
-        │   └── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
+        │   ├── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
+        │   └── MetadataDbSetupStep.vue      # 首次安装向导 Step 1：5 种平台元数据库切换、结构化表单与连通/空库检测
         ├── common/
         │   ├── CodeViewer.vue               # 等宽 SQL DDL / 诊断日志查看器（换行/复制/导出 .log）
         │   ├── EngineBadge.vue              # 5 库统一引擎徽章
@@ -126,10 +128,10 @@ web/
 ### Step 1: 契约同步、Bearer 认证拦截与三角色 RBAC (`client.ts` & `stores/auth.ts` & `LoginView` & `UsersView`)
 1. 每次后端 OpenAPI 契约更新后，优先运行 `npm run api:gen` 从 `http://localhost:54921/openapi/v1.json` 重新生成 `src/api/schema.d.ts`，并在 `src/api/types.ts` 中维护零重复的派生别名（请求体与初始化响应优先从 `paths[...]` 派生以免疫后端 DTO 重命名）。
 2. 统一在 `src/api/client.ts` 中通过 `methodGuardMiddleware` 断言仅放行 `GET`/`POST`，并叠加 `authMiddleware`：自动附加 `Authorization: Bearer <token>`（`localStorage` key `etlkit.auth.token`），并在非认证接口收到 `401` 时去重清空会话与业务缓存、停止健康轮询并重定向至 `/login?redirect=...`。
-3. **启动去重检查与独立登录壳层 (`useAuthStore` & `AppRoot.vue` & `LoginView.vue`)**：
-   - `ensureSessionChecked()` 通过单飞 Promise 去重先调 `GET /api/auth/bootstrap-status`，已初始化且有本地 Token 时再调 `GET /api/auth/me`；
+3. **启动去重检查、首次 2 步安装向导与独立登录壳层 (`useAuthStore` & `AppRoot.vue` & `LoginView.vue` & `MetadataDbSetupStep.vue`)**：
+   - `ensureSessionChecked()` 通过单飞 Promise 去重先调 `GET /api/auth/bootstrap-status`（同步保存 `metadataProvider`、`isDatabaseConfigured`、`supportedMetadataProviders`），已初始化且有本地 Token 时再调 `GET /api/auth/me`；
    - `AppRoot.vue` 在 `route.meta.standalone === true` 时直接渲染 `<RouterView />`，未认证时绝不挂载 `AppShell`，彻底杜绝未授权业务 API 请求；
-   - `LoginView.vue` 自动识别 `isInitialized === false`（首次部署初始化管理员并登录）与 `isInitialized === true`（账号密码登录，区分展示 `401` 与 `429` 提示）；
+   - `LoginView.vue` 自动识别 `isInitialized === false`（`560px` 2 步安装向导：Step 1 经 `MetadataDbSetupStep.vue` 结构化选择并测试 SQLite/PostgreSQL/MySQL/SQL Server/Oracle 元数据库，调用 `POST /api/auth/setup/test-database` 校验连通性与空库态 -> Step 2 摘要回显目标库并创建初始管理员，提交 `POST /api/auth/setup` 含 `database` 免重启热切换生效）与 `isInitialized === true`（`420px` 简洁账号密码登录卡片，底部展示当前运行元数据库类型，区分展示 `401` 与 `429` 提示）；
    - 登出或会话失效时必须同步调用 `useEnvironmentStore().reset()`、`useDataSourceStore().reset()` 与 `useHealthStore().reset()`，严防切换账号残留上一会话数据。
 4. **纯净 Viewer 视口、行级 `effectiveAccess` 边界、双向授权与离职过户 (`AppShell` & `Jobs` & `Users`)**：
    - `AppShell` 左侧菜单对 `Viewer` 仅展示 `同步作业` 与 `运行监控` 2 项，隐藏顶栏环境选择器与 `API 文档`；路由守卫对 `/datasources`、`/environments` 增加 `requiresOperator: true` 拦截 `Viewer` 回 `/jobs`；`AppShell` / `JobsListView` / `JobEditorView` 对 `Viewer`（及非编辑态）绝不调用 `/api/environments` 或 `/api/datasources`，确保首屏零 403；`useHealthStore` 在已认证时同步拉取 `GET /api/runs/active-count` 按用户可见范围精准驱动蓝点；

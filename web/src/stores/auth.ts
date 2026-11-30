@@ -16,8 +16,12 @@ import type {
   AuthLoginResponse,
   AuthUserResponse,
   ChangePasswordRequest,
+  MetadataDatabaseSetupRequest,
+  MetadataDatabaseTestResponse,
+  MetadataDbProvider,
   SetupInitialAdminRequest,
 } from '@/api/types';
+import { DEFAULT_METADATA_PROVIDERS } from '@/constants/metadataDb';
 import { useDataSourceStore } from './datasources';
 import { useEnvironmentStore } from './environments';
 import { useHealthStore } from './health';
@@ -25,7 +29,7 @@ import { useHealthStore } from './health';
 /**
  * 全局身份认证与三角色 RBAC 状态 Store：
  * 持久化 Bearer Token（localStorage key: etlkit.auth.token），维护初始化状态、
- * 当前登录用户与 Admin/Operator/Viewer 权限派生状态；在登出或会话失效时联动清理业务缓存。
+ * 平台元数据库类型、当前登录用户与 Admin/Operator/Viewer 权限派生状态；在登出或会话失效时联动清理业务缓存。
  */
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string>(getStoredAuthToken());
@@ -34,6 +38,14 @@ export const useAuthStore = defineStore('auth', () => {
   const isInitialized = ref<boolean>(true);
   /** 后端会话有效期配置（小时），供登录页提示 */
   const sessionTimeoutHours = ref<number>(12);
+  /** 当前平台运行使用的元数据库引擎 */
+  const metadataProvider = ref<MetadataDbProvider>('Sqlite');
+  /** 平台元数据库是否已完成引导配置 */
+  const isDatabaseConfigured = ref<boolean>(false);
+  /** 后端支持的平台元数据库引擎清单 */
+  const supportedMetadataProviders = ref<MetadataDbProvider[]>([
+    ...DEFAULT_METADATA_PROVIDERS,
+  ]);
   /** 前端是否已完成至少一次启动期会话检查 */
   const initialized = ref<boolean>(false);
   /** 启动期探测 bootstrap-status 失败时的错误提示（如后端离线） */
@@ -102,6 +114,18 @@ export const useAuthStore = defineStore('auth', () => {
         if (typeof status.sessionTimeoutHours === 'number' && status.sessionTimeoutHours > 0) {
           sessionTimeoutHours.value = status.sessionTimeoutHours;
         }
+        if (status.metadataProvider) {
+          metadataProvider.value = status.metadataProvider;
+        }
+        if (typeof status.isDatabaseConfigured === 'boolean') {
+          isDatabaseConfigured.value = status.isDatabaseConfigured;
+        }
+        if (
+          Array.isArray(status.supportedMetadataProviders) &&
+          status.supportedMetadataProviders.length > 0
+        ) {
+          supportedMetadataProviders.value = [...status.supportedMetadataProviders];
+        }
 
         if (!isInitialized.value) {
           clearLocalSession();
@@ -137,10 +161,22 @@ export const useAuthStore = defineStore('auth', () => {
     return checkPromise;
   }
 
-  /** 首次部署初始化系统管理员账号并直接登录 */
+  /** 首次部署初始化前测试平台元数据库连通性与空库状态 */
+  async function testMetadataDatabase(
+    payload: MetadataDatabaseSetupRequest,
+  ): Promise<MetadataDatabaseTestResponse> {
+    const res = await apiClient.POST('/api/auth/setup/test-database', { body: payload });
+    return unwrapApiResponse(res);
+  }
+
+  /** 首次部署初始化平台元数据库与系统管理员账号并直接登录（免重启热切换生效） */
   async function setupInitialAdmin(payload: SetupInitialAdminRequest): Promise<AuthLoginResponse> {
     const res = await apiClient.POST('/api/auth/setup', { body: payload });
     const data = unwrapApiResponse(res);
+    if (payload.database?.provider) {
+      metadataProvider.value = payload.database.provider;
+    }
+    isDatabaseConfigured.value = true;
     applyAuthSession(data);
     return data;
   }
@@ -180,6 +216,9 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     isInitialized,
     sessionTimeoutHours,
+    metadataProvider,
+    isDatabaseConfigured,
+    supportedMetadataProviders,
     initialized,
     bootstrapError,
     isAuthenticated,
@@ -189,6 +228,7 @@ export const useAuthStore = defineStore('auth', () => {
     canWrite,
     mustChangePassword,
     ensureSessionChecked,
+    testMetadataDatabase,
     setupInitialAdmin,
     login,
     changePassword,

@@ -19,6 +19,7 @@ export type UserRole = Schemas['UserRole'];
 export type DataSourceShareScope = Schemas['DataSourceShareScope'];
 export type SyncJobGrantPermission = Schemas['SyncJobGrantPermission'];
 export type ResourceAccessLevel = Schemas['ResourceAccessLevel'];
+export type MetadataDbProvider = Schemas['MetadataDbProvider'];
 
 /* ===================== 身份认证与用户管理 DTO ===================== */
 export type AuthUserResponse = Schemas['AuthUserResponse'];
@@ -28,6 +29,10 @@ export type AuthBootstrapStatusResponse =
   paths['/api/auth/bootstrap-status']['get']['responses'][200]['content']['application/json'];
 export type SetupInitialAdminRequest =
   paths['/api/auth/setup']['post']['requestBody']['content']['application/json'];
+export type MetadataDatabaseSetupRequest =
+  paths['/api/auth/setup/test-database']['post']['requestBody']['content']['application/json'];
+export type MetadataDatabaseTestResponse =
+  paths['/api/auth/setup/test-database']['post']['responses'][200]['content']['application/json'];
 export type AuthLoginRequest =
   paths['/api/auth/login']['post']['requestBody']['content']['application/json'];
 export type ChangePasswordRequest =
