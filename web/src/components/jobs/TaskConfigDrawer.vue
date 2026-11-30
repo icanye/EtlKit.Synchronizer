@@ -5,16 +5,18 @@ import {
   NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpace, NSwitch, NTag,
   type SelectGroupOption, type SelectOption, useMessage,
 } from 'naive-ui';
-import { FileCode2, RefreshCw } from 'lucide-vue-next';
+import { FileCode2, Play, RefreshCw } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type {
-  ColumnMapping, DataSourceResponse, DbEngine, SchemaPlanRequest, SyncMode,
+  ColumnMapping, DataSourceResponse, DbEngine, SchemaPlanRequest, SyncMode, SyncSourceKind,
   TableSchemaResponse, TableSummary, UpsertSyncTableTaskRequest,
 } from '@/api/types';
 import {
   BATCH_SIZE_PRESETS, DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_BYTES,
-  HIGH_PRECISION_NUMERIC_POLICY_OPTIONS, ORACLE_EMPTY_STRING_POLICY_OPTIONS,
-  SCHEMA_SYNC_POLICY_OPTIONS, SYNC_MODE_OPTIONS, validateFilterSql,
+  HIGH_PRECISION_NUMERIC_POLICY_OPTIONS, MAX_CUSTOM_QUERY_SQL_LENGTH,
+  ORACLE_EMPTY_STRING_POLICY_OPTIONS, SCHEMA_SYNC_POLICY_OPTIONS,
+  SYNC_MODE_OPTIONS, SYNC_SOURCE_KIND_OPTIONS,
+  validateCustomQuerySql, validateFilterSql,
 } from '@/constants/syncPolicies';
 import { ENGINE_META } from '@/constants/engines';
 import { useAuthStore } from '@/stores/auth';
@@ -68,19 +70,22 @@ const sourceSchemaInfo = ref<TableSchemaResponse | null>(null);
 const targetSchemaInfo = ref<TableSchemaResponse | null>(null);
 const loadingSourceTables = ref(false);
 const loadingSourceSchema = ref(false);
+const parsingQuerySchema = ref(false);
+const lastParsedQuerySql = ref<string | null>(null);
 const loadingSource = computed(() => loadingSourceTables.value || loadingSourceSchema.value);
 const loadingTarget = ref(false);
 const customBatchMode = ref(false);
 const expandedAdvanced = ref<string[]>([]);
 
 /**
- * 源/目标表列表与 Schema 探查的独立递增请求序号与卸载守卫（BUG-FE-04）：
- * 快速连续切换源/目标库或表名时，丢弃先发后到的慢响应，杜绝过期列表与旧列映射脏写。
+ * 源/目标表列表、表 Schema 与自定义 SQL 列探查的独立递增请求序号与卸载守卫（BUG-FE-04）：
+ * 快速连续切换源/目标库、源端类型、表名或重解析 SQL 时，丢弃先发后到的慢响应，杜绝过期列表与旧列映射脏写。
  */
 let sourceTablesSeq = 0;
 let targetTablesSeq = 0;
 let sourceSchemaSeq = 0;
 let targetSchemaSeq = 0;
+let querySchemaSeq = 0;
 let disposed = false;
 
 function formatDsOptionLabel(ds: DataSourceResponse): string {
@@ -172,25 +177,54 @@ const hiddenReadOnlyTargetCount = computed(
 const allowPreviewDdlButton = computed(() =>
   !props.readonly && props.showPreviewDdl !== false,
 );
+const isCustomSql = computed(() => draft.sourceKind === 'CustomSql');
+const normalizedQuerySql = computed(() => draft.sourceQuerySql?.trim() ?? '');
+const hasQuerySqlInput = computed(() => normalizedQuerySql.value.length > 0);
+const customSqlError = computed(() => (isCustomSql.value ? validateCustomQuerySql(draft.sourceQuerySql) : null));
+const isQuerySqlDirty = computed(() =>
+  Boolean(isCustomSql.value && lastParsedQuerySql.value && normalizedQuerySql.value !== lastParsedQuerySql.value),
+);
+const canParseQuerySql = computed(() =>
+  Boolean(!props.readonly && isCustomSql.value && draft.sourceDataSourceId && hasQuerySqlInput.value && !customSqlError.value),
+);
+
 const sourceTableOptions = computed(() =>
   sourceTables.value.map((t) => ({ label: t.estimatedRowCount != null ? `${t.tableName} (~${t.estimatedRowCount.toLocaleString()} 行)` : t.tableName, value: t.tableName })),
 );
 const targetTableOptions = computed(() => targetTables.value.map((t) => ({ label: t.tableName, value: t.tableName })));
-const sourceColumnOptions = computed(() =>
-  (sourceSchemaInfo.value?.columns ?? []).map((c) => ({ label: c.name ?? '', value: c.name ?? '' })),
-);
-/** 无主键防呆护栏（AGENTS.md §4.4）：无物理主键且未指定逻辑键时锁定全量覆盖，禁用全部增量模式 */
-const isNoPkLocked = computed(() =>
-  Boolean(sourceSchemaInfo.value && !sourceSchemaInfo.value.hasPrimaryKey && !(draft.logicalKeyColumns?.length)),
-);
+const sourceColumnOptions = computed(() => {
+  const schemaCols = sourceSchemaInfo.value?.columns ?? [];
+  if (schemaCols.length > 0) {
+    return schemaCols.map((c) => ({ label: c.name ?? '', value: c.name ?? '' }));
+  }
+  const seen = new Set<string>();
+  const fallback: SelectOption[] = [];
+  for (const m of draft.columnMappings ?? []) {
+    const col = m.sourceColumn?.trim();
+    if (col && !seen.has(col)) {
+      seen.add(col);
+      fallback.push({ label: col, value: col });
+    }
+  }
+  return fallback;
+});
+/** 无主键防呆护栏（AGENTS.md §4.4）：自定义 SQL 结果集或无物理主键源表未指定逻辑键时锁定全量覆盖，禁用全部增量模式 */
+const isNoPkLocked = computed(() => {
+  if (draft.logicalKeyColumns?.length) return false;
+  if (isCustomSql.value) return true;
+  return Boolean(sourceSchemaInfo.value && !sourceSchemaInfo.value.hasPrimaryKey);
+});
 const filterSqlError = computed(() => validateFilterSql(draft.parameterizedFilterSql));
 const maxBatchMiB = computed({
   get: () => Math.max(1, Math.round((draft.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES) / 1_048_576)),
   set: (mib: number | null) => { draft.maxBatchBytes = Math.max(1, mib ?? 32) * 1_048_576; },
 });
-const canPreviewDdl = computed(() =>
-  Boolean(draft.sourceDataSourceId && draft.sourceTable?.trim() && draft.targetDataSourceId && draft.targetTable?.trim()),
-);
+const canPreviewDdl = computed(() => {
+  if (!draft.sourceDataSourceId || !draft.targetDataSourceId || !draft.targetTable?.trim()) return false;
+  return isCustomSql.value
+    ? Boolean(hasQuerySqlInput.value && !customSqlError.value)
+    : Boolean(draft.sourceTable?.trim());
+});
 
 watch(isNoPkLocked, (locked) => {
   if (locked && draft.syncMode !== 'FullOverwrite') draft.syncMode = 'FullOverwrite';
@@ -287,19 +321,108 @@ async function refreshTargetMetadata() {
   if (ok) await loadTargetSchemaIfExists();
 }
 
-function handleSourceDsChange(id: string | null) {
+/**
+ * 解析自定义只读 SQL 的结果集列元数据（POST /api/datasources/{id}/query/schema）：
+ * 使用独立递增 querySchemaSeq 防止快速重解析或切回数据表模式时的乱序脏写。
+ */
+async function parseQuerySchema(rebuildMappings: boolean, silent = false) {
+  const dsId = draft.sourceDataSourceId;
+  const sql = normalizedQuerySql.value;
+  if (!dsId) {
+    if (!silent) message.warning('请先选择源数据源');
+    return;
+  }
+  const sqlErr = validateCustomQuerySql(sql);
+  if (sqlErr) {
+    if (!silent) message.warning(sqlErr);
+    return;
+  }
+
+  const seq = ++querySchemaSeq;
+  parsingQuerySchema.value = true;
+  try {
+    const res = await apiClient.POST('/api/datasources/{id}/query/schema', {
+      params: { path: { id: dsId } },
+      body: { querySql: sql, environmentKey: props.environmentKey || null },
+    });
+    if (disposed || seq !== querySchemaSeq || draft.sourceKind !== 'CustomSql') return;
+    const info = unwrapApiResponse(res);
+    sourceSchemaInfo.value = info;
+    lastParsedQuerySql.value = sql;
+    if (rebuildMappings || !draft.columnMappings?.length) {
+      draft.columnMappings = buildAutoMappings(info.columns, targetSchemaInfo.value?.columns);
+    }
+    if (isNoPkLocked.value && draft.syncMode !== 'FullOverwrite') {
+      draft.syncMode = 'FullOverwrite';
+    }
+    if (!silent) {
+      message.success(`已解析 ${info.columns?.length ?? 0} 个查询输出列`);
+    }
+  } catch (err) {
+    if (disposed || seq !== querySchemaSeq) return;
+    sourceSchemaInfo.value = null;
+    lastParsedQuerySql.value = null;
+    if (!silent) message.error(extractErrorMessage(err, '解析自定义 SQL 列结构失败'));
+  } finally {
+    if (!disposed && seq === querySchemaSeq) parsingQuerySchema.value = false;
+  }
+}
+
+/** 切换源端类型（Table <-> CustomSql）时平滑清理不兼容的旧 Schema、列映射、逻辑键与水位线，杜绝状态残留 */
+function handleSourceKindChange(kind: SyncSourceKind) {
+  if (kind === (draft.sourceKind ?? 'Table')) return;
   sourceTablesSeq += 1;
   sourceSchemaSeq += 1;
-  draft.sourceDataSourceId = id ?? '';
-  draft.sourceSchema = id ? (dsStore.byId(id)?.defaultSchema ?? null) : null;
-  draft.sourceTable = '';
-  // 切换源库时彻底清空旧表列级配置，防止残留 logicalKeyColumns 绕过无主键防呆护栏（BUG-FE-04）。
+  querySchemaSeq += 1;
+  loadingSourceTables.value = false;
+  loadingSourceSchema.value = false;
+  parsingQuerySchema.value = false;
+
+  draft.sourceKind = kind;
   draft.logicalKeyColumns = [];
   draft.watermarkColumn = null;
   draft.columnMappings = [];
   sourceTables.value = [];
   sourceSchemaInfo.value = null;
-  if (id) void fetchTables(id, draft.sourceSchema, 'source');
+  lastParsedQuerySql.value = null;
+
+  if (kind === 'CustomSql') {
+    draft.sourceSchema = null;
+    draft.sourceTable = '';
+    draft.sourceQuerySql = draft.sourceQuerySql ?? '';
+    if (draft.syncMode !== 'FullOverwrite') draft.syncMode = 'FullOverwrite';
+  } else {
+    draft.sourceQuerySql = null;
+    draft.sourceTable = '';
+    draft.sourceSchema = draft.sourceDataSourceId ? (dsStore.byId(draft.sourceDataSourceId)?.defaultSchema ?? null) : null;
+    if (draft.sourceDataSourceId && !props.readonly) {
+      void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source');
+    }
+  }
+}
+
+function handleSourceDsChange(id: string | null) {
+  sourceTablesSeq += 1;
+  sourceSchemaSeq += 1;
+  querySchemaSeq += 1;
+  loadingSourceTables.value = false;
+  loadingSourceSchema.value = false;
+  parsingQuerySchema.value = false;
+  draft.sourceDataSourceId = id ?? '';
+  // 切换源库时彻底清空旧表/旧查询列级配置，防止残留 logicalKeyColumns 绕过无主键防呆护栏（BUG-FE-04）。
+  draft.logicalKeyColumns = [];
+  draft.watermarkColumn = null;
+  draft.columnMappings = [];
+  sourceTables.value = [];
+  sourceSchemaInfo.value = null;
+  lastParsedQuerySql.value = null;
+  if (isCustomSql.value) {
+    draft.sourceSchema = null;
+  } else {
+    draft.sourceSchema = id ? (dsStore.byId(id)?.defaultSchema ?? null) : null;
+    draft.sourceTable = '';
+    if (id) void fetchTables(id, draft.sourceSchema, 'source');
+  }
 }
 
 function handleSourceTableChange(tableName: string | null) {
@@ -327,7 +450,11 @@ function handleTargetDsChange(id: string | null) {
 }
 
 const buildPlanRequest = (): SchemaPlanRequest => ({
-  sourceDataSourceId: draft.sourceDataSourceId, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable?.trim() ?? '',
+  sourceDataSourceId: draft.sourceDataSourceId,
+  sourceKind: isCustomSql.value ? 'CustomSql' : 'Table',
+  sourceSchema: isCustomSql.value ? null : (draft.sourceSchema?.trim() || null),
+  sourceTable: draft.sourceTable?.trim() ?? '',
+  sourceQuerySql: isCustomSql.value ? normalizedQuerySql.value : null,
   targetDataSourceId: draft.targetDataSourceId, targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable?.trim() ?? '',
   environmentKey: props.environmentKey || null, syncMode: draft.syncMode ?? 'FullOverwrite', schemaSyncPolicy: draft.schemaSyncPolicy ?? 'AutoSyncSafeAdditive',
   logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])], columnMappings: (draft.columnMappings ?? []).map((m) => ({ ...m })),
@@ -335,7 +462,12 @@ const buildPlanRequest = (): SchemaPlanRequest => ({
 });
 
 function handleConfirm() {
-  if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) return message.warning('请选择源数据源和源表');
+  if (isCustomSql.value) {
+    if (!draft.sourceDataSourceId) return message.warning('请选择源数据源');
+    if (customSqlError.value) return message.warning(customSqlError.value);
+  } else if (!draft.sourceDataSourceId || !draft.sourceTable?.trim()) {
+    return message.warning('请选择源数据源和源表');
+  }
   if (!draft.targetDataSourceId || !draft.targetTable?.trim()) return message.warning('请选择目标数据源并填写目标表名');
   if (draft.syncMode === 'IncrementalAppend' && !draft.watermarkColumn?.trim()) return message.warning('增量追加模式必须指定水位线列');
   if (filterSqlError.value) return message.warning(filterSqlError.value);
@@ -352,7 +484,11 @@ function handleConfirm() {
   }
 
   emit('save', {
-    ...draft, sourceSchema: draft.sourceSchema?.trim() || null, sourceTable: draft.sourceTable.trim(),
+    ...draft,
+    sourceKind: isCustomSql.value ? 'CustomSql' : 'Table',
+    sourceSchema: isCustomSql.value ? null : (draft.sourceSchema?.trim() || null),
+    sourceTable: draft.sourceTable?.trim() ?? '',
+    sourceQuerySql: isCustomSql.value ? normalizedQuerySql.value : null,
     targetSchema: draft.targetSchema?.trim() || null, targetTable: draft.targetTable.trim(),
     parameterizedFilterSql: draft.parameterizedFilterSql?.trim() || null, watermarkColumn: draft.watermarkColumn?.trim() || null,
     logicalKeyColumns: [...(draft.logicalKeyColumns ?? [])],
@@ -366,10 +502,18 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
   targetTablesSeq += 1;
   sourceSchemaSeq += 1;
   targetSchemaSeq += 1;
+  querySchemaSeq += 1;
+  loadingSourceTables.value = false;
+  loadingSourceSchema.value = false;
+  parsingQuerySchema.value = false;
   if (!visible || !incoming) return;
+  const incomingKind: SyncSourceKind = incoming.sourceKind ?? 'Table';
   Object.assign(draft, {
     id: incoming.id ?? null, executionStage: incoming.executionStage ?? 1, isEnabled: incoming.isEnabled ?? true,
-    sourceDataSourceId: incoming.sourceDataSourceId ?? '', sourceSchema: incoming.sourceSchema ?? null, sourceTable: incoming.sourceTable ?? '',
+    sourceDataSourceId: incoming.sourceDataSourceId ?? '', sourceKind: incomingKind,
+    sourceSchema: incomingKind === 'CustomSql' ? null : (incoming.sourceSchema ?? null),
+    sourceTable: incoming.sourceTable ?? '',
+    sourceQuerySql: incomingKind === 'CustomSql' ? (incoming.sourceQuerySql ?? '') : null,
     parameterizedFilterSql: incoming.parameterizedFilterSql ?? null, targetDataSourceId: incoming.targetDataSourceId ?? '',
     targetSchema: incoming.targetSchema ?? null, targetTable: incoming.targetTable ?? '', syncMode: incoming.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: incoming.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: incoming.batchSize ?? props.defaultBatchSize ?? DEFAULT_BATCH_SIZE,
@@ -384,9 +528,17 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
   expandedAdvanced.value = srcEngine === 'Oracle' || tgtEngine === 'Oracle' ? ['advanced'] : [];
   sourceTables.value = []; targetTables.value = [];
   sourceSchemaInfo.value = null; targetSchemaInfo.value = null;
-  // 只读快照模式绝不发起实时数据源表列表/Schema 探查请求，杜绝 Viewer 与非归属运维撞 403。
+  lastParsedQuerySql.value = null;
+  // 只读快照模式绝不发起实时数据源表列表/Schema/SQL 列探查请求，杜绝 Viewer 与非归属运维撞 403。
   if (!props.readonly) {
-    if (draft.sourceDataSourceId) { void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source'); if (draft.sourceTable) void loadSourceSchema(false); }
+    if (incomingKind === 'CustomSql') {
+      if (draft.sourceDataSourceId && normalizedQuerySql.value && !validateCustomQuerySql(draft.sourceQuerySql)) {
+        void parseQuerySchema(false, true);
+      }
+    } else if (draft.sourceDataSourceId) {
+      void fetchTables(draft.sourceDataSourceId, draft.sourceSchema, 'source');
+      if (draft.sourceTable) void loadSourceSchema(false);
+    }
     if (draft.targetDataSourceId) void refreshTargetMetadata();
   }
 }, { immediate: true });
@@ -397,6 +549,7 @@ onUnmounted(() => {
   targetTablesSeq += 1;
   sourceSchemaSeq += 1;
   targetSchemaSeq += 1;
+  querySchemaSeq += 1;
 });
 
 defineExpose({ refreshTargetMetadata });
@@ -411,11 +564,81 @@ defineExpose({ refreshTargetMetadata });
           当前为只读快照查看模式，可浏览源/目标表配置、同步策略与字段映射，无法修改配置。
         </NAlert>
         <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
-          <h4 class="section-title">1. 源与目标表</h4>
+          <div class="source-kind-header">
+            <h4 class="section-title">1. 源与目标配置</h4>
+            <div class="source-kind-switch">
+              <span class="source-kind-label">源端类型</span>
+              <NRadioGroup
+                :value="draft.sourceKind ?? 'Table'"
+                size="small"
+                :disabled="readonly"
+                @update:value="handleSourceKindChange"
+              >
+                <NRadioButton v-for="opt in SYNC_SOURCE_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </NRadioButton>
+              </NRadioGroup>
+            </div>
+          </div>
+
           <div class="grid-2">
-            <div class="field"><label>源数据源 *</label><NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="sourceDsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" /></div>
-            <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="readonly || !draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
-            <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
+            <div class="field">
+              <label>源数据源 *</label>
+              <NSelect size="small" filterable :disabled="readonly" :value="draft.sourceDataSourceId || null" :options="sourceDsOptions" placeholder="选择源库" @update:value="handleSourceDsChange" />
+            </div>
+            <template v-if="!isCustomSql">
+              <div class="field"><label>源 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.sourceSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingSource" :disabled="readonly || !draft.sourceDataSourceId" @click="fetchTables(draft.sourceDataSourceId!, draft.sourceSchema, 'source')"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
+              <div class="field"><label>源表 *</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingSource" :value="draft.sourceTable || null" :options="sourceTableOptions" placeholder="选择或输入源表名" @update:value="handleSourceTableChange" /></div>
+            </template>
+            <template v-else>
+              <div class="field">
+                <label>查询标识名称（可选）</label>
+                <NInput v-model:value="draft.sourceTable" size="small" :disabled="readonly" class="mono" clearable placeholder="可选，留空自动命名为 [SQL] 目标表名" />
+              </div>
+            </template>
+          </div>
+
+          <div v-if="isCustomSql" class="sql-editor-block">
+            <div class="sql-editor-header">
+              <div class="sql-editor-title">
+                <label>自定义 SQL 查询语句 *</label>
+                <span class="muted-text tabular-nums sql-char-count">{{ normalizedQuerySql.length }} / {{ MAX_CUSTOM_QUERY_SQL_LENGTH }}</span>
+              </div>
+              <NButton
+                v-if="!readonly"
+                size="tiny"
+                type="primary"
+                secondary
+                :loading="parsingQuerySchema"
+                :disabled="!canParseQuerySql"
+                @click="parseQuerySchema(true)"
+              >
+                <template #icon><Play :size="12" /></template>
+                解析查询列
+              </NButton>
+            </div>
+            <NInput
+              v-model:value="draft.sourceQuerySql"
+              type="textarea"
+              :rows="6"
+              :readonly="readonly"
+              class="mono sql-editor-input"
+              :status="!readonly && hasQuerySqlInput && customSqlError ? 'error' : undefined"
+              placeholder="仅支持只读 SELECT / WITH 查询（不含分号），例如：&#10;SELECT o.id, o.order_no, c.name AS customer_name, o.updated_at&#10;FROM orders o&#10;INNER JOIN customers c ON c.id = o.customer_id&#10;WHERE o.status = 1"
+            />
+            <span v-if="!readonly && hasQuerySqlInput && customSqlError" class="err-hint">{{ customSqlError }}</span>
+            <span v-else-if="!readonly && hasQuerySqlInput && !customSqlError" class="sql-valid-hint">
+              只读 SQL 语法预检通过，点击「解析查询列」自动识别列结构并填充映射
+            </span>
+            <span v-else-if="!readonly" class="muted-text sql-syntax-tip">
+              仅支持单条只读 SELECT / WITH 查询（≤ {{ MAX_CUSTOM_QUERY_SQL_LENGTH }} 字符），严禁分号 (;)、# / /*! 注释或写操作
+            </span>
+            <div v-if="!readonly && isQuerySqlDirty" class="sql-dirty-bar">
+              SQL 已修改，请重新点击「解析查询列」以同步列映射与类型
+            </div>
+          </div>
+
+          <div class="grid-2">
             <div class="field">
               <label>目标数据源 *</label>
               <NSelect size="small" filterable :disabled="readonly" :value="draft.targetDataSourceId || null" :options="targetDsOptions" placeholder="选择目标库" @update:value="handleTargetDsChange" />
@@ -424,19 +647,29 @@ defineExpose({ refreshTargetMetadata });
               </span>
             </div>
             <div class="field"><label>目标 Schema</label><NSpace :size="6" :wrap="false"><NInput v-model:value="draft.targetSchema" size="small" :disabled="readonly" class="mono" placeholder="留空默认" /><NButton size="small" secondary :loading="loadingTarget" :disabled="readonly || !draft.targetDataSourceId" aria-label="刷新目标表列表" @click="refreshTargetMetadata"><template #icon><RefreshCw :size="13" /></template></NButton></NSpace></div>
-            <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" placeholder="默认同源表名" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
+            <div class="field"><label>目标表（选已有或键入新表）*</label><NSelect size="small" filterable tag :disabled="readonly" :loading="loadingTarget" :value="draft.targetTable || null" :options="targetTableOptions" :placeholder="isCustomSql ? '输入或选择目标表名' : '默认同源表名'" @update:value="(v) => { draft.targetTable = v ?? ''; void loadTargetSchemaIfExists(); }" /></div>
           </div>
+
           <div v-if="sourceSchemaInfo" class="meta-pills">
-            <NTag size="small" :bordered="false" :type="sourceSchemaInfo.hasPrimaryKey ? 'info' : 'warning'">{{ sourceSchemaInfo.hasPrimaryKey ? `PK: ${(sourceSchemaInfo.primaryKeyColumnNames ?? []).join(', ')}` : '无物理主键' }}</NTag>
-            <NTag v-if="sourceSchemaInfo.autoIncrementColumnName" size="small" :bordered="false" type="success">自增: {{ sourceSchemaInfo.autoIncrementColumnName }}</NTag>
-            <NTag v-if="sourceSchemaInfo.currentMaxAutoIncrementValue != null" size="small" :bordered="false" class="mono">MaxID: {{ sourceSchemaInfo.currentMaxAutoIncrementValue }}</NTag>
+            <template v-if="isCustomSql">
+              <NTag size="small" :bordered="false" type="warning">无物理主键（自定义 SQL）</NTag>
+              <NTag v-if="lastParsedQuerySql && !isQuerySqlDirty" size="small" :bordered="false" type="success">列结构已解析</NTag>
+            </template>
+            <template v-else>
+              <NTag size="small" :bordered="false" :type="sourceSchemaInfo.hasPrimaryKey ? 'info' : 'warning'">{{ sourceSchemaInfo.hasPrimaryKey ? `PK: ${(sourceSchemaInfo.primaryKeyColumnNames ?? []).join(', ')}` : '无物理主键' }}</NTag>
+              <NTag v-if="sourceSchemaInfo.autoIncrementColumnName" size="small" :bordered="false" type="success">自增: {{ sourceSchemaInfo.autoIncrementColumnName }}</NTag>
+              <NTag v-if="sourceSchemaInfo.currentMaxAutoIncrementValue != null" size="small" :bordered="false" class="mono">MaxID: {{ sourceSchemaInfo.currentMaxAutoIncrementValue }}</NTag>
+            </template>
             <span class="muted-text tabular-nums">共 {{ sourceSchemaInfo.columns?.length ?? 0 }} 列</span>
           </div>
         </section>
 
         <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">2. 同步策略与批次</h4>
-          <NAlert v-if="isNoPkLocked" type="warning" :bordered="false">源表无物理主键且未指定逻辑键，已锁定为「全量覆盖」并禁用增量追加与增量合并；指定逻辑键后可解锁。</NAlert>
+          <NAlert v-if="isCustomSql && !(draft.logicalKeyColumns?.length)" type="info" :bordered="false">
+            自定义 SQL 结果集无物理主键：默认全量覆盖；如需增量合并/追加，请在下方指定逻辑主键列（及水位线列）。
+          </NAlert>
+          <NAlert v-else-if="!isCustomSql && isNoPkLocked" type="warning" :bordered="false">源表无物理主键且未指定逻辑键，已锁定为「全量覆盖」并禁用增量追加与增量合并；指定逻辑键后可解锁。</NAlert>
           <div class="grid-2">
             <div class="field">
               <label>同步模式</label>
@@ -482,7 +715,13 @@ defineExpose({ refreshTargetMetadata });
         <section class="drawer-sec" :class="{ 'drawer-sec--readonly': readonly }">
           <h4 class="section-title">3. 字段映射与类型覆盖</h4>
           <div :class="{ 'mapping-readonly': readonly }">
-            <ColumnMappingTable :model-value="draft.columnMappings ?? []" :source-columns="sourceSchemaInfo?.columns ?? []" :target-columns="targetSchemaInfo?.columns ?? []" @update:model-value="(v) => { if (!readonly) draft.columnMappings = v; }" />
+            <ColumnMappingTable
+              :model-value="draft.columnMappings ?? []"
+              :source-columns="sourceSchemaInfo?.columns ?? []"
+              :target-columns="targetSchemaInfo?.columns ?? []"
+              :empty-text="isCustomSql ? '请先输入自定义 SQL 并点击「解析查询列」以加载字段映射；若留空则同步全部查询输出列。' : undefined"
+              @update:model-value="(v) => { if (!readonly) draft.columnMappings = v; }"
+            />
           </div>
         </section>
       </div>
@@ -492,7 +731,7 @@ defineExpose({ refreshTargetMetadata });
           <span v-else />
           <div class="drawer-footer-actions">
             <NButton size="small" @click="emit('update:show', false)">{{ readonly ? '关闭' : '取消' }}</NButton>
-            <NButton v-if="!readonly" size="small" type="primary" :disabled="Boolean(filterSqlError)" @click="handleConfirm">确定</NButton>
+            <NButton v-if="!readonly" size="small" type="primary" :disabled="Boolean(filterSqlError) || (isCustomSql && hasQuerySqlInput && Boolean(customSqlError))" @click="handleConfirm">确定</NButton>
           </div>
         </div>
       </template>
@@ -503,6 +742,18 @@ defineExpose({ refreshTargetMetadata });
 <style scoped>
 .drawer-sections { display: flex; flex-direction: column; gap: 15px; }
 .drawer-sec { display: flex; flex-direction: column; gap: 8px; }
+.source-kind-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.source-kind-switch { display: inline-flex; align-items: center; gap: 8px; }
+.source-kind-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.sql-editor-block { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--radius-md); background-color: var(--bg-surface-muted); border: 1px solid var(--border-color); }
+.sql-editor-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sql-editor-title { display: inline-flex; align-items: center; gap: 8px; }
+.sql-editor-title label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.sql-char-count { font-size: 11px; }
+.sql-editor-input :deep(textarea) { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; }
+.sql-valid-hint { font-size: 11.5px; color: var(--status-success-fg); }
+.sql-syntax-tip { font-size: 11.5px; }
+.sql-dirty-bar { padding: 6px 10px; border-radius: var(--radius-sm); background-color: var(--status-warning-bg); color: var(--status-warning-fg); font-size: 12px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }

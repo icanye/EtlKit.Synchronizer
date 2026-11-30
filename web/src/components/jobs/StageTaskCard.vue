@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { NButton, NSpace, NSwitch, NTag, NTooltip } from 'naive-ui';
 import { ArrowDown, ArrowRight, ArrowUp, Copy, Eye, FileCode2, Settings2, Trash2 } from 'lucide-vue-next';
 import type { DataSourceResponse, DbEngine, UpsertSyncTableTaskRequest } from '@/api/types';
-import { DEFAULT_BATCH_SIZE } from '@/constants/syncPolicies';
+import { DEFAULT_BATCH_SIZE, validateCustomQuerySql } from '@/constants/syncPolicies';
 import EngineBadge from '@/components/common/EngineBadge.vue';
 import SyncModeBadge from '@/components/common/SyncModeBadge.vue';
 
@@ -52,7 +52,21 @@ const allowPreviewDdlButton = computed(() =>
   props.showPreviewDdl !== undefined ? props.showPreviewDdl : !props.readonly,
 );
 
+const isCustomSql = computed(() => props.task.sourceKind === 'CustomSql');
+
+const sqlPreviewText = computed(() => {
+  const raw = props.task.sourceQuerySql?.trim() ?? '';
+  if (!raw) return '未填写自定义 SQL';
+  return raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
+});
+
 const sourceLabel = computed(() => {
+  if (isCustomSql.value) {
+    const alias = props.task.sourceTable?.trim();
+    if (alias) return alias;
+    const target = props.task.targetTable?.trim();
+    return target ? `[SQL] ${target}` : '[SQL] 自定义查询';
+  }
   const schema = props.task.sourceSchema?.trim();
   const table = props.task.sourceTable?.trim() || '未选择源表';
   return schema ? `${schema}.${table}` : table;
@@ -64,15 +78,14 @@ const targetLabel = computed(() => {
   return schema ? `${schema}.${table}` : table;
 });
 
-const canPreviewDdl = computed(
-  () =>
-    Boolean(
-      props.task.sourceDataSourceId &&
-        props.task.sourceTable?.trim() &&
-        props.task.targetDataSourceId &&
-        props.task.targetTable?.trim(),
-    ),
-);
+const canPreviewDdl = computed(() => {
+  if (!props.task.sourceDataSourceId || !props.task.targetDataSourceId || !props.task.targetTable?.trim()) {
+    return false;
+  }
+  return isCustomSql.value
+    ? Boolean(props.task.sourceQuerySql?.trim() && !validateCustomQuerySql(props.task.sourceQuerySql))
+    : Boolean(props.task.sourceTable?.trim());
+});
 </script>
 
 <template>
@@ -81,6 +94,12 @@ const canPreviewDdl = computed(
     <div class="task-card__flow">
       <div class="task-card__endpoint">
         <EngineBadge :engine="resolvedSourceEngine" size="small" compact />
+        <NTooltip v-if="isCustomSql" trigger="hover" :style="{ maxWidth: '420px' }">
+          <template #trigger>
+            <NTag size="tiny" :bordered="false" class="task-card__sql-tag mono">SQL</NTag>
+          </template>
+          <pre class="task-card__sql-preview mono">{{ sqlPreviewText }}</pre>
+        </NTooltip>
         <span class="mono task-card__table" :title="`${resolvedSourceName} · ${sourceLabel}`">
           {{ sourceLabel }}
         </span>
@@ -248,5 +267,23 @@ const canPreviewDdl = computed(
 .task-card__actions {
   white-space: nowrap;
   margin-left: auto;
+}
+
+.task-card__sql-tag {
+  flex-shrink: 0;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--engine-mysql-fg);
+  background-color: var(--engine-mysql-bg);
+  border: 1px solid var(--engine-mysql-border);
+  cursor: help;
+}
+
+.task-card__sql-preview {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

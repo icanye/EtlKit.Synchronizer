@@ -1844,6 +1844,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/datasources/{id}/query/schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/datasources/{id:guid}/query/schema · 探查只读自定义 SQL 查询结果集的列定义与规范数据类型
+         * @description 探查只读自定义 SQL 查询结果集的列定义与规范数据类型
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["InspectQuerySchemaRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TableSchemaResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schema/plan": {
         parameters: {
             query?: never;
@@ -3119,12 +3182,18 @@ export interface components {
         };
         /** @enum {unknown} */
         ResourceAccessLevel: "ReadOnly" | "Operate" | "Owner" | "Admin";
+        InspectQuerySchemaRequest: {
+            querySql: string;
+            environmentKey?: string | null;
+        };
         SchemaApplyRequest: {
             allowDestructive?: boolean;
             /** Format: uuid */
             sourceDataSourceId?: string;
+            sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceSchema?: string | null;
             sourceTable?: string;
+            sourceQuerySql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
             targetSchema?: string | null;
@@ -3149,8 +3218,10 @@ export interface components {
         SchemaPlanRequest: {
             /** Format: uuid */
             sourceDataSourceId?: string;
+            sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceSchema?: string | null;
             sourceTable?: string;
+            sourceQuerySql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
             targetSchema?: string | null;
@@ -3296,6 +3367,8 @@ export interface components {
         };
         /** @enum {unknown} */
         SyncMode: "FullOverwrite" | "IncrementalAppend" | "IncrementalUpsert";
+        /** @enum {unknown} */
+        SyncSourceKind: "Table" | "CustomSql";
         SyncRunDetailResponse: {
             diagnosticExcerpt?: string | null;
             tableLogs?: components["schemas"]["SyncTableRunLog"][];
@@ -3411,8 +3484,10 @@ export interface components {
             sourceDataSourceId?: string;
             sourceDataSourceName?: string | null;
             sourceEngine?: components["schemas"]["NullableOfDbEngine"];
+            sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceSchema?: string | null;
             sourceTable?: string;
+            sourceQuerySql?: string | null;
             parameterizedFilterSql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;
@@ -3566,8 +3641,10 @@ export interface components {
             isEnabled?: boolean;
             /** Format: uuid */
             sourceDataSourceId?: string;
+            sourceKind?: components["schemas"]["SyncSourceKind"];
             sourceSchema?: string | null;
             sourceTable?: string;
+            sourceQuerySql?: string | null;
             parameterizedFilterSql?: string | null;
             /** Format: uuid */
             targetDataSourceId?: string;

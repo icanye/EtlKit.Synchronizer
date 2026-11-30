@@ -117,9 +117,13 @@ const tasksInStage = (stage: number) => tasks.value.filter((e) => (e.data.execut
 
 /** 统一构造 UpsertSyncTableTaskRequest，确保字段默认值一致并可控保留/剥离 id 与水位线 */
 function normalizeTask(src: Partial<SyncTableTaskResponse | UpsertSyncTableTaskRequest>, preserveIdentity: boolean): UpsertSyncTableTaskRequest {
+  const sourceKind = src.sourceKind ?? 'Table';
   return {
     id: preserveIdentity ? (src.id ?? null) : null, executionStage: src.executionStage ?? 1, isEnabled: src.isEnabled ?? true,
-    sourceDataSourceId: src.sourceDataSourceId ?? '', sourceSchema: src.sourceSchema ?? null, sourceTable: src.sourceTable ?? '',
+    sourceDataSourceId: src.sourceDataSourceId ?? '', sourceKind,
+    sourceSchema: sourceKind === 'CustomSql' ? null : (src.sourceSchema ?? null),
+    sourceTable: src.sourceTable ?? '',
+    sourceQuerySql: sourceKind === 'CustomSql' ? (src.sourceQuerySql ?? null) : null,
     parameterizedFilterSql: src.parameterizedFilterSql ?? null, targetDataSourceId: src.targetDataSourceId ?? '',
     targetSchema: src.targetSchema ?? null, targetTable: src.targetTable ?? '', syncMode: src.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: src.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: src.batchSize ?? currentEnvBatchSize.value,
@@ -357,8 +361,13 @@ function cloneTask(entry: EditorTaskEntry) {
 }
 
 function openSchemaPreviewFromTask(task: UpsertSyncTableTaskRequest) {
+  const sourceKind = task.sourceKind ?? 'Table';
   openSchemaModal({
-    sourceDataSourceId: task.sourceDataSourceId, sourceSchema: task.sourceSchema ?? null, sourceTable: task.sourceTable ?? '',
+    sourceDataSourceId: task.sourceDataSourceId,
+    sourceKind,
+    sourceSchema: sourceKind === 'CustomSql' ? null : (task.sourceSchema ?? null),
+    sourceTable: task.sourceTable ?? '',
+    sourceQuerySql: sourceKind === 'CustomSql' ? (task.sourceQuerySql?.trim() || null) : null,
     targetDataSourceId: task.targetDataSourceId, targetSchema: task.targetSchema ?? null, targetTable: task.targetTable ?? '',
     environmentKey: form.environmentKey || null, syncMode: task.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: task.schemaSyncPolicy ?? 'AutoSyncSafeAdditive',
@@ -379,12 +388,18 @@ function buildPayload(): UpsertSyncJobRequest | null {
     maxRetryAttempts: Math.min(10, Math.max(0, form.maxRetryAttempts)), continueOnStageFailure: form.continueOnStageFailure,
     // 严禁丢失既有任务 id，且提交时必须置 lastWatermarkValue=null：
     // 否则后端 ApiDtoMapper 会用编辑器打开时的旧快照覆盖并发调度期间已推进的实时 DB 水位线。
-    tasks: tasks.value.map((e) => ({
-      ...e.data,
-      id: e.data.id ?? null,
-      lastWatermarkValue: null,
-      resetWatermark: Boolean(e.data.resetWatermark),
-    })),
+    tasks: tasks.value.map((e) => {
+      const sourceKind = e.data.sourceKind ?? 'Table';
+      return {
+        ...e.data,
+        id: e.data.id ?? null,
+        sourceKind,
+        sourceSchema: sourceKind === 'CustomSql' ? null : (e.data.sourceSchema?.trim() || null),
+        sourceQuerySql: sourceKind === 'CustomSql' ? (e.data.sourceQuerySql?.trim() || null) : null,
+        lastWatermarkValue: null,
+        resetWatermark: Boolean(e.data.resetWatermark),
+      };
+    }),
   };
 }
 

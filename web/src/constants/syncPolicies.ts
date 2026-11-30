@@ -6,6 +6,7 @@ import type {
   SchemaSyncPolicy,
   SyncMode,
   SyncRunStatus,
+  SyncSourceKind,
 } from '@/api/types';
 
 export type NaiveTagType = 'default' | 'info' | 'success' | 'warning' | 'error';
@@ -37,6 +38,15 @@ export const SYNC_MODE_OPTIONS: ReadonlyArray<{ label: string; value: SyncMode }
   { label: SYNC_MODE_META.IncrementalAppend.label, value: 'IncrementalAppend' },
   { label: SYNC_MODE_META.IncrementalUpsert.label, value: 'IncrementalUpsert' },
 ];
+
+/** 同步源端类型选项（表同步 / 自定义只读 SQL 查询） */
+export const SYNC_SOURCE_KIND_OPTIONS: ReadonlyArray<{ label: string; value: SyncSourceKind }> = [
+  { label: '数据表', value: 'Table' },
+  { label: '自定义 SQL 查询', value: 'CustomSql' },
+];
+
+/** 自定义 SQL 查询语句最大字符长度上限（与后端只读 SQL 卫士保持一致） */
+export const MAX_CUSTOM_QUERY_SQL_LENGTH = 16_384;
 
 /** 6 种运行状态统一语义元信息 */
 export const RUN_STATUS_META: Record<
@@ -252,6 +262,273 @@ export function validateFilterSql(sql?: string | null): string | null {
   const keywordMatch = trimmed.match(FORBIDDEN_FILTER_KEYWORD_REGEX);
   if (keywordMatch) {
     return `过滤条件包含禁止使用的 SQL 关键字 "${keywordMatch[1]?.toUpperCase()}"`;
+  }
+  return null;
+}
+
+/**
+ * 自定义只读 SQL 禁止出现的写/DDL/DML/外带高危关键字集合（全大写）：
+ * 镜像后端只读 SQL 词法守卫，仅对单引号字符串、引号标识符与标准注释外的词元生效；
+ * 注意有意放行 REPLACE 字符串函数，避免合法 SELECT REPLACE(col, 'a', 'b') 误杀（REPLACE INTO 已由首词与 INTO 双重拦截）。
+ */
+const FORBIDDEN_CUSTOM_SQL_KEYWORDS = new Set<string>([
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'MERGE',
+  'UPSERT',
+  'CREATE',
+  'ALTER',
+  'DROP',
+  'TRUNCATE',
+  'GRANT',
+  'REVOKE',
+  'DENY',
+  'EXEC',
+  'EXECUTE',
+  'CALL',
+  'COPY',
+  'INTO',
+  'OUTFILE',
+  'DUMPFILE',
+  'LOAD',
+  'LOAD_FILE',
+  'BULK',
+  'OPENROWSET',
+  'OPENDATASOURCE',
+  'OPENQUERY',
+  'XP_CMDSHELL',
+  'SP_EXECUTESQL',
+  'WAITFOR',
+  'SHUTDOWN',
+  'RECONFIGURE',
+  'BACKUP',
+  'RESTORE',
+  'ATTACH',
+  'DETACH',
+  'PRAGMA',
+  'LOCK',
+  'UTL_HTTP',
+  'UTL_FILE',
+  'UTL_INADDR',
+  'UTL_TCP',
+  'DBMS_LDAP',
+  'DBMS_SCHEDULER',
+  'DBMS_SQL',
+  'PG_READ_FILE',
+  'PG_READ_BINARY_FILE',
+  'PG_LS_DIR',
+  'PG_EXECUTE_SERVER_PROGRAM',
+  'LO_IMPORT',
+  'LO_EXPORT',
+  'DBLINK',
+  'DBLINK_EXEC',
+]);
+
+function isWordStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isWordPart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    isWordStart(ch) ||
+    (code >= 48 && code <= 57) ||
+    code === 36
+  );
+}
+
+/**
+ * 扫描并跳过成对引号/方括号包裹的字面量或标识符（支持双写转义），未闭合返回 -1。
+ */
+function scanDelimitedSegment(sql: string, start: number, closeChar: string): number {
+  let i = start + 1;
+  while (i < sql.length) {
+    if (sql[i] === closeChar) {
+      if (sql[i + 1] === closeChar) {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * 前端只读自定义 SQL 词法预检（镜像后端安全守卫）：
+ * 校验非空、长度上限、首个有效关键字为 SELECT/WITH、禁止分号与多语句、
+ * 禁止未闭合引号/注释与 # / /*! 注释、拦截写/DDL/DML/外带高危关键字，并校验括号平衡。
+ * 合法返回 null，不合法返回面向用户的中文原因。
+ */
+export function validateCustomQuerySql(sql?: string | null): string | null {
+  const trimmed = sql?.trim() ?? '';
+  if (!trimmed) {
+    return '请填写自定义 SQL 查询语句';
+  }
+  if (trimmed.includes('\0')) {
+    return '自定义 SQL 禁止包含空字符 (NUL)';
+  }
+  if (trimmed.length > MAX_CUSTOM_QUERY_SQL_LENGTH) {
+    return `自定义 SQL 长度不能超过 ${MAX_CUSTOM_QUERY_SQL_LENGTH} 个字符（当前 ${trimmed.length} 字符）`;
+  }
+
+  let firstEffectiveToken: string | null = null;
+  let parenDepth = 0;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    const next = trimmed[i + 1];
+
+    // 跳过空白字符
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // 跳过标准单行注释 (-- ... \n)
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < trimmed.length && trimmed[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // 拦截 MySQL 井号注释 (#)
+    if (ch === '#') {
+      return '自定义 SQL 禁止包含 # 注释或指令';
+    }
+
+    // 处理块注释 (/* ... */)，同时拦截 MySQL 条件注释 (/*! ... */)
+    if (ch === '/' && next === '*') {
+      if (trimmed[i + 2] === '!') {
+        return '自定义 SQL 禁止包含 MySQL 条件执行注释 (/*! ... */)';
+      }
+      const closeIdx = trimmed.indexOf('*/', i + 2);
+      if (closeIdx < 0) {
+        return '自定义 SQL 存在未闭合的块注释 (/* ... */)';
+      }
+      i = closeIdx + 2;
+      continue;
+    }
+
+    // 拦截孤立的块注释闭合符 (*/)
+    if (ch === '*' && next === '/') {
+      return '自定义 SQL 存在多余的块注释闭合符 (*/)';
+    }
+
+    // 单引号字符串字面量：内部词元、分号与括号均忽略，但必须严格闭合
+    if (ch === "'") {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = "'";
+      }
+      const end = scanDelimitedSegment(trimmed, i, "'");
+      if (end < 0) {
+        return '自定义 SQL 存在未闭合的单引号字符串';
+      }
+      i = end;
+      continue;
+    }
+
+    // 双引号标识符（PostgreSQL / Oracle）
+    if (ch === '"') {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = '"';
+      }
+      const end = scanDelimitedSegment(trimmed, i, '"');
+      if (end < 0) {
+        return '自定义 SQL 存在未闭合的双引号标识符';
+      }
+      i = end;
+      continue;
+    }
+
+    // 反引号标识符（MySQL / Doris）
+    if (ch === '`') {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = '`';
+      }
+      const end = scanDelimitedSegment(trimmed, i, '`');
+      if (end < 0) {
+        return '自定义 SQL 存在未闭合的反引号标识符';
+      }
+      i = end;
+      continue;
+    }
+
+    // 方括号标识符（SQL Server）
+    if (ch === '[') {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = '[';
+      }
+      const end = scanDelimitedSegment(trimmed, i, ']');
+      if (end < 0) {
+        return '自定义 SQL 存在未闭合的方括号标识符 ([...])';
+      }
+      i = end;
+      continue;
+    }
+
+    // 禁止任何非字符串/非注释内的分号（防多语句与子查询包裹破坏）
+    if (ch === ';') {
+      return '自定义 SQL 禁止包含分号 (;)，请移除末尾分号且勿编写多条语句';
+    }
+
+    // 括号平衡校验
+    if (ch === '(') {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = '(';
+      }
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = ')';
+      }
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        return '自定义 SQL 存在多余的右括号 )，请检查括号匹配';
+      }
+      i += 1;
+      continue;
+    }
+
+    // 词元扫描：识别首个有效关键字并拦截写/DDL/DML/外带高危关键字
+    if (isWordStart(ch)) {
+      let end = i + 1;
+      while (end < trimmed.length && isWordPart(trimmed[end]!)) {
+        end += 1;
+      }
+      const word = trimmed.slice(i, end).toUpperCase();
+      if (firstEffectiveToken === null) {
+        firstEffectiveToken = word;
+        if (word !== 'SELECT' && word !== 'WITH') {
+          return '自定义 SQL 必须以只读 SELECT 或 WITH 关键字开头';
+        }
+      } else if (FORBIDDEN_CUSTOM_SQL_KEYWORDS.has(word)) {
+        return `自定义 SQL 包含禁止使用的关键字 "${word}"（仅允许只读查询）`;
+      }
+      i = end;
+      continue;
+    }
+
+    if (firstEffectiveToken === null) {
+      firstEffectiveToken = ch;
+    }
+    i += 1;
+  }
+
+  if (firstEffectiveToken !== 'SELECT' && firstEffectiveToken !== 'WITH') {
+    return '自定义 SQL 必须以只读 SELECT 或 WITH 关键字开头';
+  }
+  if (parenDepth > 0) {
+    return '自定义 SQL 存在未闭合的左括号 (，请检查括号匹配';
   }
   return null;
 }

@@ -1,6 +1,6 @@
 # Phase 2 前端控制台最终设计规格书 (Final Frontend Design Specification)
 
-本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 52 入口（50 个 OpenAPI 端点）100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
+本文档为 `EtlKit.Synchronizer` Phase 2 独立前端控制台（`web/`）的**最终定稿设计规格**，严格遵循四维治理标准：**前端设计统一性、后端 53 入口（51 个 OpenAPI 端点）100% 适配性、项目文档/技能协调性、端到端数据流向直观性**。
 
 > [!NOTE]
 > **Phase 2 实施状态：已完成并验收通过**。`web/` 目录已严格按本文档完成业务控制台与原生 Bearer 身份认证 / 三角色 RBAC / 行级数据权限与作业授权落地，并通过 `npm run type-check`、`npm run build`、Headless Chrome 全栈 E2E（116/116）及后端 `dotnet test`（152/152）全量回归验证。
@@ -105,9 +105,9 @@ flowchart LR
 
 ---
 
-## 4. 后端 52 入口（50 OpenAPI 端点）1:1 覆盖矩阵 (Zero Orphan Endpoints)
+## 4. 后端 53 入口（51 OpenAPI 端点）1:1 覆盖矩阵 (Zero Orphan Endpoints)
 
-全站 52 个后端入口（含 50 个 OpenAPI 端点、`/openapi/v1.json` 与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
+全站 53 个后端入口（含 51 个 OpenAPI 端点、`/openapi/v1.json` 与 `/scalar/v1` 文档台）均已精确绑定至对应前端视图/模块，100% 仅使用 `GET` / `POST`：
 
 | 域 | 方法 | 路由 | 参数 / 载荷 | 前端归属与用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -119,7 +119,7 @@ flowchart LR
 | | `POST` | `/api/environments` | `UpsertEnvironmentRequest` | `/environments` 新建环境（`201`，重名 `409`） |
 | | `POST` | `/api/environments/{key}/update` | `UpsertEnvironmentRequest` | `/environments` 保存已有环境（编辑态锁定 `key` 只读以防误 Upsert 新环境） |
 | | `POST` | `/api/environments/{key}/delete` | — | `/environments` 删除环境（`204`，被数据源/作业引用时提示 `409`） |
-| 数据源 (10) | `GET` | `/api/datasources` | `?engine=` | `useDataSourceStore` 与 `/datasources` 引擎筛选列表 |
+| 数据源 (11) | `GET` | `/api/datasources` | `?engine=` | `useDataSourceStore` 与 `/datasources` 引擎筛选列表 |
 | | `GET` | `/api/datasources/{id}` | path `id` | `DataSourceFormDrawer` 打开编辑态时拉取最新详情（避免过期缓存） |
 | | `POST` | `/api/datasources` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 新建数据源（`201`，重名 `409`） |
 | | `POST` | `/api/datasources/{id}/update` | `UpsertDataSourceRequest` | `DataSourceFormDrawer` 更新数据源（未改密码传 `password: null`） |
@@ -129,8 +129,9 @@ flowchart LR
 | | `POST` | `/api/datasources/{id}/test` | `?environmentKey=` 或可选 `requestBody` | `/datasources` 列表行按选定环境一键测通并展示 `capabilities` |
 | | `GET` | `/api/datasources/{id}/tables` | `?schema=&environmentKey=` | `TaskConfigDrawer` 源表/目标表级联下拉列表（含 `estimatedRowCount`） |
 | | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | `?schema=&environmentKey=` | `TaskConfigDrawer` 探查列、主键、自增列、`isIdentityAlways` 与 `currentMaxAutoIncrementValue` |
-| 表结构 (2) | `POST` | `/api/schema/plan` | `SchemaPlanRequest` | `SchemaPlanModal` 预览同构/异构 DDL、`safeActions`、`blockingDiffs`、`effectiveTargetSchema` 与 `warnings` |
-| | `POST` | `/api/schema/apply` | `SchemaApplyRequest` | `SchemaPlanModal` 仅当 `canProceed === true` 且用户勾选确认后执行（`!canProceed` 后端返回 `409`） |
+| | `POST` | `/api/datasources/{id}/query/schema` | `InspectQuerySchemaRequest` | `TaskConfigDrawer` 自定义只读 SQL 查询点击「解析查询列」探查输出列定义与规范类型 |
+| 表结构 (2) | `POST` | `/api/schema/plan` | `SchemaPlanRequest`（含 `sourceKind`/`sourceQuerySql`） | `SchemaPlanModal` 预览数据表或自定义 SQL 同构/异构 DDL、`safeActions`、`blockingDiffs`、`effectiveTargetSchema` 与 `warnings` |
+| | `POST` | `/api/schema/apply` | `SchemaApplyRequest`（含 `sourceKind`/`sourceQuerySql`） | `SchemaPlanModal` 仅当 `canProceed === true` 且用户勾选确认后执行（`!canProceed` 后端返回 `409`） |
 | 作业 (11) | `GET` | `/api/jobs` | — | `JobsListView` 作业列表与 `UserGrantsModal` 授权作业表（含 `effectiveAccess`、`owner*`、`sourceDataSources`、`targetDataSources`、`isRunning`、`nextRunAtUtc`、`lastRunId`、`lastRunStatus`） |
 | | `GET` | `/api/jobs/{id}` | path `id` | `JobEditorView` 加载作业全局设置、`effectiveAccess` 与内联数据源快照的 `tasks` |
 | | `POST` | `/api/jobs` | `UpsertSyncJobRequest` | `JobEditorView` 新建作业（至少 1 个任务，校验 Cron 与水位线） |
@@ -214,13 +215,21 @@ flowchart LR
   - 编辑态加载 `404` 或异常时记录 `loadError`，呈现 `<NEmpty>` 兜底与“返回列表 / 重试加载”操作并禁用顶部保存/触发按钮。
 - **分阶段表列表 (`ExecutionStage`)**：
   - 按 `Stage 1`、`Stage 2`... 纵向分组展示（无连线画布），顶部可 `+ 新增阶段`、每阶段内可 `+ 添加表任务` 及上下调整阶段；
-  - 每行展示：`[源引擎] sourceSchema.sourceTable → [目标引擎] targetSchema.targetTable`、统一中文 `syncMode` 标签、`BatchSize`、`watermarkColumn`、`isEnabled` 开关、`DDL 预览`、`配置`、`删除`；
+  - 每行展示：`[源引擎] [SQL?] sourceLabel → [目标引擎] targetSchema.targetTable`、统一中文 `syncMode` 标签、`BatchSize`、`watermarkColumn`、`isEnabled` 开关、`DDL 预览`、`配置`、`删除`；当 `task.sourceKind === 'CustomSql'` 时，在源名称旁显示蓝色/青色 `SQL` 徽章（悬浮 `NTooltip` 等宽预览前 300 字符 SQL），留空查询标识名时自动回退展示 `[SQL] 目标表名`，且编辑水合、复制、保存与 DDL 预览均完整保留与透传 `sourceKind` 与 `sourceQuerySql`；
   - **水位线防回退保护**：编辑提交 `POST /api/jobs/{id}/update` 时强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`（本地状态仅用于 `TaskConfigDrawer` 只读展示），让后端自动继承数据库最新实时 `LastWatermarkValue`，防止保存配置回退并发运行推进的水位线；仅在用户显式勾选 `resetWatermark: true` 时重置。
 
-#### C. 单表配置与列映射抽屉 (`TaskConfigDrawer.vue` + `ColumnMappingTable.vue`, `680px` 全视口遮罩)
-- **源/目级联探查与防竞态**：选 `sourceDataSourceId` → 拉取 `tables` → 选 `sourceTable` → 拉取 `schema`（展示 `hasPrimaryKey`、`primaryKeyColumnNames`、`autoIncrementColumnName`、`currentMaxAutoIncrementValue`）；选 `targetDataSourceId` → 支持选已有表、手动键入新表名及点击目标 Schema 刷新按钮重载表清单。切换源库/源表时自动清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步重置 `sourceSchema`），并为源/目标表与 Schema 探查维护独立递增序号防异步乱序覆盖。
+#### C. 单表 / 自定义 SQL 配置与列映射抽屉 (`TaskConfigDrawer.vue` + `ColumnMappingTable.vue`, `680px` 全视口遮罩)
+- **源端类型分段切换 (`SyncSourceKind`: `Table` | `CustomSql`)**：源端区块顶部提供 `数据表` | `自定义 SQL 查询` 分段切换器，切换时自动清理不兼容的旧源 Schema、列映射、逻辑键与水位线，并递增独立请求序号防异步乱序残留。
+- **数据表模式级联探查与防竞态**：选 `sourceDataSourceId` → 拉取 `tables` → 选 `sourceTable` → 拉取 `schema`（展示 `hasPrimaryKey`、`primaryKeyColumnNames`、`autoIncrementColumnName`、`currentMaxAutoIncrementValue`）；选 `targetDataSourceId` → 支持选已有表、手动键入新表名及点击目标 Schema 刷新按钮重载表清单。切换源库/源表时自动清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步重置 `sourceSchema`），并为源/目标表与 Schema 探查维护独立递增序号防异步乱序覆盖。
+- **自定义 SQL 模式与列结构解析 (`CustomSql`)**：
+  - 隐藏「源 Schema」与「源表」下拉，提供可选的「查询标识名称」（绑定 `sourceTable`，留空自动命名为 `[SQL] 目标表名`）及等宽 `JetBrains Mono` 多行 SQL 编辑器；
+  - **前端只读 SQL 词法预检 (`validateCustomQuerySql`)**：镜像后端安全规则，校验非空、长度 `<= 16384`、首个有效关键字为 `SELECT` 或 `WITH`、禁止分号 `;` 与多语句、禁止未闭合引号/注释与 `#`/`/*!` 注释、忽略字符串与标准注释内词元拦截写/DDL/DML/外带高危关键字，并校验括号平衡；
+  - **「解析查询列」与脏态提示**：点击「解析查询列」调用 `POST /api/datasources/{id}/query/schema`（独立 `querySchemaSeq` 防竞态），解析成功后填充 `sourceSchemaInfo`、大小写不敏感自动生成 `columnMappings`、解锁 `logicalKeyColumns`/`watermarkColumn` 选项并记录 `lastParsedQuerySql`；若解析后再次修改 SQL，实时展示琥珀色提示条提醒重新解析；
+  - **「预览目标表 DDL」无缝透传**：校验通过后透传 `sourceKind: 'CustomSql'` 与 `sourceQuerySql` 至 `SchemaPlanModal`；
+  - **`Viewer` / 只读模式兼容**：只读打开 `CustomSql` 任务时以可滚动复制的等宽文本框展示 `sourceQuerySql`，隐藏「解析查询列」与「预览目标表 DDL」按钮，零 `/api/datasources` / `/query/schema` 请求。
 - **模式与无主键防呆**：
-  - 若 `!sourceSchema.hasPrimaryKey && logicalKeyColumns.length === 0`，**自动锁定 `syncMode = FullOverwrite` 并禁用 `IncrementalAppend` 与 `IncrementalUpsert`**（完全匹配后端 `SyncTableTask.ValidateAgainstSourceSchema`），给出 1 句简短提示并开放 `logicalKeyColumns` 多选框以解锁增量模式；
+  - 当 `sourceKind === 'CustomSql'` 且未指定 `logicalKeyColumns` 时，展示清晰提示条说明「自定义 SQL 结果集无物理主键：默认全量覆盖；如需增量合并/追加，请在下方指定逻辑主键列（及水位线列）」，并锁定 `syncMode = FullOverwrite`；
+  - 数据表模式若 `!sourceSchema.hasPrimaryKey && logicalKeyColumns.length === 0`，**自动锁定 `syncMode = FullOverwrite` 并禁用 `IncrementalAppend` 与 `IncrementalUpsert`**（完全匹配后端 `SyncTableTask.ValidateAgainstSourceSchema`），给出 1 句简短提示并开放 `logicalKeyColumns` 多选框以解锁增量模式；
   - 当 `syncMode === 'IncrementalAppend'` 时标记 `watermarkColumn` 必填（匹配保存期校验）；
   - 编辑已有任务时展示当前 `lastWatermarkValue`，并提供带二次确认的 `resetWatermark` 开关；
   - `parameterizedFilterSql` 提示不含 `WHERE`，前端拦截 `;`、`--`、`/*`、`*/` 及 `DROP/DELETE/UPDATE/INSERT/ALTER/TRUNCATE/CREATE/EXEC/EXECUTE/MERGE/GRANT/REVOKE/INTO/COPY/CALL`。
@@ -273,7 +282,7 @@ flowchart LR
 | **3.1 零裸连接串与参数白名单** | 仅结构化字段；按引擎白名单联想并即时阻断 24+ 高危键与非法连接字符 | `DataSourceFormDrawer`, `CommonDriverCollapse`, `engines/*FormView` |
 | **3.2 密码只写脱敏** | 编辑态留空显示占位提示、未改传 `password: null`；绝不回填 `"******"` | `BaseConnectionFields`, `engineFormModel.ts` |
 | **3.3 MySQL `LOCAL INFILE` 门控** | 默认折叠关闭，开启弹出 1 句安全警示；Doris 专属视图彻底不渲染 | `engines/MySqlFormView.vue`, `engines/DorisFormView.vue` |
-| **3.4 过滤 SQL 防注入** | `parameterizedFilterSql` 禁止 `WHERE` 及 `;`/注释/DDL/DML 关键字 | `TaskConfigDrawer` |
+| **3.4 过滤与自定义只读 SQL 防注入** | `parameterizedFilterSql` 禁止 `WHERE`/分号/注释/写关键字；`validateCustomQuerySql` 词法级预检 `SELECT`/`WITH`、长度 `<= 16384`、禁止 `;`/`#`/`/*!`/未闭合引号注释/写与外带关键字并校验括号平衡 | `syncPolicies.ts`, `TaskConfigDrawer` |
 | **3.5 Doris 307 / NAT 自适应** | 展示 `8030`/`8040`/`1500ms` 默认回退说明、可选 `beHostMap` 与 BE 测通能力标签 | `engines/DorisFormView.vue`, `DataSourcesView` |
 | **3.6 仅限 `GET` / `POST`** | `openapi-fetch` 中间件代码级断言拦截非 `GET`/`POST` 请求 | `src/api/client.ts` |
 | **4.1 五库主键自增保真与校准** | 列映射标注 `PK`/`AutoInc`/`ALWAYS`；运行详情专列回显 `autoIncrementReseededTo` | `ColumnMappingTable`, `RunDetailView` |
@@ -310,7 +319,7 @@ web/
     ├── constants/
     │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、参数白/黑名单
-    │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、Oracle/高精度策略与过滤 SQL 预检
+    │   └── syncPolicies.ts                  # SyncMode、SyncSourceKind、SchemaSyncPolicy、Oracle/高精度策略、过滤 SQL 与自定义只读 SQL 词法预检
     ├── utils/
     │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
     ├── composables/
@@ -365,8 +374,8 @@ web/
         │   ├── ColumnMappingTable.vue       # 列映射、PK/自增/ALWAYS 标记与类型覆盖表
         │   ├── JobShareModal.vue            # 480px 作业共享成员管理与 Admin 负责人过户弹窗
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 熔断弹窗
-        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片（支持只读内联快照）
-        │   └── TaskConfigDrawer.vue         # 单表元数据探查、源库分组/目标过滤只读源与快照查看抽屉
+        │   ├── StageTaskCard.vue            # 分阶段同步任务行卡片（含自定义 SQL 徽章悬浮预览与只读内联快照）
+        │   └── TaskConfigDrawer.vue         # 表/自定义 SQL 源端切换、只读 SQL 解析列、源库分组/目标过滤只读源与快照查看抽屉
         ├── runs/
         │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志抽屉
         └── users/
