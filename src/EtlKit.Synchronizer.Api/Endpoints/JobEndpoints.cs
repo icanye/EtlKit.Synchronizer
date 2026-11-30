@@ -477,6 +477,30 @@ public static class JobEndpoints
             {
                 return (null, null, dstError);
             }
+
+            if (dstDs!.Engine == DbEngine.HttpApi)
+            {
+                return (null, null, Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Unsupported target engine",
+                    detail: $"目标数据源 '{dstDs.Name}' 为 HttpApi 类型，仅支持作为同步源端。"));
+            }
+
+            if (task.SourceKind == SyncSourceKind.HttpApi && srcDs!.Engine != DbEngine.HttpApi)
+            {
+                return (null, null, Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "SourceKind mismatch",
+                    detail: $"任务目标表 '{task.TargetTable}' 配置为 HttpApi 模式，但源数据源 '{srcDs.Name}' 引擎为 '{srcDs.Engine}'。"));
+            }
+
+            if (srcDs!.Engine == DbEngine.HttpApi && task.SourceKind != SyncSourceKind.HttpApi)
+            {
+                return (null, null, Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "SourceKind mismatch",
+                    detail: $"源数据源 '{srcDs.Name}' 为 HttpApi 引擎，对应任务的 SourceKind 必须为 HttpApi。"));
+            }
         }
 
         Dictionary<Guid, JobDataSourceRefResponse> dataSourceRefs = dsById.ToDictionary(
@@ -573,6 +597,7 @@ public static class JobEndpoints
                 tracked.SourceDataSourceId = mapped.SourceDataSourceId;
                 tracked.SourceKind = mapped.SourceKind;
                 tracked.SourceQuerySql = mapped.SourceQuerySql;
+                tracked.SourceApiConfig = mapped.SourceApiConfig;
                 tracked.SourceSchema = mapped.SourceSchema;
                 tracked.SourceTable = mapped.SourceTable;
                 tracked.ParameterizedFilterSql = mapped.ParameterizedFilterSql;

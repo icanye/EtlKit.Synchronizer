@@ -256,6 +256,13 @@ public sealed class SynchronizerDatabaseInitializer
                 """ALTER TABLE "SyncTableTasks" ADD COLUMN "SourceQuerySql" TEXT NULL;""",
                 ct);
         }
+
+        if (!taskColumns.Contains("SourceApiConfigJson"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncTableTasks" ADD COLUMN "SourceApiConfigJson" TEXT NULL;""",
+                ct);
+        }
     }
 
     private static async Task<HashSet<string>> GetSqliteTableColumnsAsync(

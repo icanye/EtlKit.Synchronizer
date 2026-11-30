@@ -144,6 +144,42 @@ public static class ApiDtoMapper
                     ProbeConnectTimeoutMilliseconds = dto.Doris.ProbeConnectTimeoutMilliseconds > 0
                         ? dto.Doris.ProbeConnectTimeoutMilliseconds
                         : 1500
+                },
+            HttpApi = dto.HttpApi is null
+                ? new HttpApiDriverOptions()
+                : new HttpApiDriverOptions
+                {
+                    BaseUrl = TrimOrNull(dto.HttpApi.BaseUrl),
+                    DefaultHeaders = dto.HttpApi.DefaultHeaders is null
+                        ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(dto.HttpApi.DefaultHeaders, StringComparer.OrdinalIgnoreCase),
+                    DefaultQueryParameters = dto.HttpApi.DefaultQueryParameters is null
+                        ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(dto.HttpApi.DefaultQueryParameters, StringComparer.OrdinalIgnoreCase),
+                    RequestTimeoutSeconds = dto.HttpApi.RequestTimeoutSeconds > 0 ? dto.HttpApi.RequestTimeoutSeconds : 60,
+                    FollowRedirects = dto.HttpApi.FollowRedirects,
+                    PreSyncAuth = dto.HttpApi.PreSyncAuth is null
+                        ? new HttpApiAuthOptions()
+                        : new HttpApiAuthOptions
+                        {
+                            Mode = dto.HttpApi.PreSyncAuth.Mode,
+                            AuthUrl = TrimOrNull(dto.HttpApi.PreSyncAuth.AuthUrl),
+                            HttpMethod = string.IsNullOrWhiteSpace(dto.HttpApi.PreSyncAuth.HttpMethod) ? "POST" : dto.HttpApi.PreSyncAuth.HttpMethod.Trim().ToUpperInvariant(),
+                            ContentType = string.IsNullOrWhiteSpace(dto.HttpApi.PreSyncAuth.ContentType) ? "application/json" : dto.HttpApi.PreSyncAuth.ContentType.Trim(),
+                            Headers = dto.HttpApi.PreSyncAuth.Headers is null
+                                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                                : new Dictionary<string, string>(dto.HttpApi.PreSyncAuth.Headers, StringComparer.OrdinalIgnoreCase),
+                            BodyTemplate = dto.HttpApi.PreSyncAuth.BodyTemplate,
+                            TokenJsonPath = TrimOrNull(dto.HttpApi.PreSyncAuth.TokenJsonPath),
+                            ExtractFields = dto.HttpApi.PreSyncAuth.ExtractFields is null
+                                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                                : new Dictionary<string, string>(dto.HttpApi.PreSyncAuth.ExtractFields, StringComparer.OrdinalIgnoreCase),
+                            InjectLocation = dto.HttpApi.PreSyncAuth.InjectLocation,
+                            InjectName = string.IsNullOrWhiteSpace(dto.HttpApi.PreSyncAuth.InjectName) ? "Authorization" : dto.HttpApi.PreSyncAuth.InjectName.Trim(),
+                            InjectValueTemplate = string.IsNullOrWhiteSpace(dto.HttpApi.PreSyncAuth.InjectValueTemplate) ? "Bearer ${auth.token}" : dto.HttpApi.PreSyncAuth.InjectValueTemplate,
+                            ExpiresInJsonPath = TrimOrNull(dto.HttpApi.PreSyncAuth.ExpiresInJsonPath),
+                            DefaultCacheSeconds = Math.Max(0, dto.HttpApi.PreSyncAuth.DefaultCacheSeconds)
+                        }
                 }
         };
     }
@@ -172,6 +208,30 @@ public static class ApiDtoMapper
                 StreamLoadTimeoutSeconds = model.Doris.StreamLoadTimeoutSeconds,
                 MaxFilterRatio = model.Doris.MaxFilterRatio,
                 ProbeConnectTimeoutMilliseconds = model.Doris.ProbeConnectTimeoutMilliseconds
+            },
+            HttpApi = new HttpApiDriverOptionsDto
+            {
+                BaseUrl = model.HttpApi.BaseUrl,
+                DefaultHeaders = new Dictionary<string, string>(model.HttpApi.DefaultHeaders, StringComparer.OrdinalIgnoreCase),
+                DefaultQueryParameters = new Dictionary<string, string>(model.HttpApi.DefaultQueryParameters, StringComparer.OrdinalIgnoreCase),
+                RequestTimeoutSeconds = model.HttpApi.RequestTimeoutSeconds,
+                FollowRedirects = model.HttpApi.FollowRedirects,
+                PreSyncAuth = new HttpApiAuthOptionsDto
+                {
+                    Mode = model.HttpApi.PreSyncAuth.Mode,
+                    AuthUrl = model.HttpApi.PreSyncAuth.AuthUrl,
+                    HttpMethod = model.HttpApi.PreSyncAuth.HttpMethod,
+                    ContentType = model.HttpApi.PreSyncAuth.ContentType,
+                    Headers = new Dictionary<string, string>(model.HttpApi.PreSyncAuth.Headers, StringComparer.OrdinalIgnoreCase),
+                    BodyTemplate = model.HttpApi.PreSyncAuth.BodyTemplate,
+                    TokenJsonPath = model.HttpApi.PreSyncAuth.TokenJsonPath,
+                    ExtractFields = new Dictionary<string, string>(model.HttpApi.PreSyncAuth.ExtractFields, StringComparer.OrdinalIgnoreCase),
+                    InjectLocation = model.HttpApi.PreSyncAuth.InjectLocation,
+                    InjectName = model.HttpApi.PreSyncAuth.InjectName,
+                    InjectValueTemplate = model.HttpApi.PreSyncAuth.InjectValueTemplate,
+                    ExpiresInJsonPath = model.HttpApi.PreSyncAuth.ExpiresInJsonPath,
+                    DefaultCacheSeconds = model.HttpApi.PreSyncAuth.DefaultCacheSeconds
+                }
             }
         };
     }
@@ -246,13 +306,16 @@ public static class ApiDtoMapper
 
         string targetTable = (req.TargetTable ?? string.Empty).Trim();
         bool isCustomSql = req.SourceKind == SyncSourceKind.CustomSql;
+        bool isHttpApi = req.SourceKind == SyncSourceKind.HttpApi;
         string? normalizedQuerySql = isCustomSql && !string.IsNullOrWhiteSpace(req.SourceQuerySql)
             ? CustomQuerySqlGuard.ValidateReadOnlyQuery(req.SourceQuerySql)
             : null;
         string sourceTable = isCustomSql
             ? (string.IsNullOrWhiteSpace(req.SourceTable) ? $"[SQL] {targetTable}" : req.SourceTable.Trim())
-            : (req.SourceTable ?? string.Empty).Trim();
-        string? sourceSchema = isCustomSql ? null : TrimOrNull(req.SourceSchema);
+            : isHttpApi
+                ? (string.IsNullOrWhiteSpace(req.SourceTable) ? $"[API] {targetTable}" : req.SourceTable.Trim())
+                : (req.SourceTable ?? string.Empty).Trim();
+        string? sourceSchema = (isCustomSql || isHttpApi) ? null : TrimOrNull(req.SourceSchema);
         string? targetSchema = TrimOrNull(req.TargetSchema);
         string? watermarkColumn = TrimOrNull(req.WatermarkColumn);
 
@@ -304,6 +367,7 @@ public static class ApiDtoMapper
             SourceDataSourceId = req.SourceDataSourceId,
             SourceKind = req.SourceKind,
             SourceQuerySql = normalizedQuerySql,
+            SourceApiConfig = isHttpApi ? req.SourceApiConfig : null,
             SourceSchema = sourceSchema,
             SourceTable = sourceTable,
             ParameterizedFilterSql = TrimOrNull(req.ParameterizedFilterSql),
@@ -445,6 +509,7 @@ public static class ApiDtoMapper
             SourceEngine = src?.Engine,
             SourceKind = task.SourceKind,
             SourceQuerySql = task.SourceQuerySql,
+            SourceApiConfig = task.SourceApiConfig,
             SourceSchema = task.SourceSchema,
             SourceTable = task.SourceTable,
             ParameterizedFilterSql = task.ParameterizedFilterSql,

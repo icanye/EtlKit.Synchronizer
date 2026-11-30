@@ -147,7 +147,9 @@ public sealed class NativeSyncJobOrchestrator : ISyncJobOrchestrator
                     ExecutionStage = task.ExecutionStage,
                     SourceTable = task.SourceKind == SyncSourceKind.CustomSql
                         ? (string.IsNullOrWhiteSpace(task.SourceTable) ? $"[SQL] {task.TargetTable}" : task.SourceTable)
-                        : FormatQualifiedName(task.SourceSchema, task.SourceTable),
+                        : task.SourceKind == SyncSourceKind.HttpApi
+                            ? (string.IsNullOrWhiteSpace(task.SourceTable) ? $"[API] {task.TargetTable}" : task.SourceTable)
+                            : FormatQualifiedName(task.SourceSchema, task.SourceTable),
                     TargetTable = FormatQualifiedName(task.TargetSchema, task.TargetTable),
                     SyncMode = task.SyncMode,
                     Status = SyncRunStatus.Queued

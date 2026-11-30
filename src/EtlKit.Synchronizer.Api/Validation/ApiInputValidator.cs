@@ -188,7 +188,16 @@ public static partial class ApiInputValidator
                     TrustServerCertificate = profile.Options.TrustServerCertificate,
                     TrustedForLocalInfile = profile.Options.TrustedForLocalInfile,
                     ExtraSafeParameters = previewExtra,
-                    Doris = profile.Options.Doris
+                    Doris = profile.Options.Doris,
+                    HttpApi = new HttpApiDriverOptions
+                    {
+                        BaseUrl = ReplacePlaceholdersForStaticCheck(profile.Options.HttpApi.BaseUrl),
+                        DefaultHeaders = profile.Options.HttpApi.DefaultHeaders,
+                        DefaultQueryParameters = profile.Options.HttpApi.DefaultQueryParameters,
+                        RequestTimeoutSeconds = profile.Options.HttpApi.RequestTimeoutSeconds,
+                        FollowRedirects = profile.Options.HttpApi.FollowRedirects,
+                        PreSyncAuth = profile.Options.HttpApi.PreSyncAuth
+                    }
                 }
             };
 
@@ -311,7 +320,19 @@ public static partial class ApiInputValidator
         }
 
         string sourceLabel;
-        if (request.SourceKind == SyncSourceKind.CustomSql)
+        if (request.SourceKind == SyncSourceKind.HttpApi)
+        {
+            string? apiError = ValidateHttpApiSourceConfig(request.SourceApiConfig);
+            if (apiError is not null)
+            {
+                return apiError;
+            }
+
+            sourceLabel = string.IsNullOrWhiteSpace(request.SourceTable)
+                ? $"[API] {request.TargetTable.Trim()}"
+                : request.SourceTable.Trim();
+        }
+        else if (request.SourceKind == SyncSourceKind.CustomSql)
         {
             if (!CustomQuerySqlGuard.TryValidateReadOnlyQuery(request.SourceQuerySql, out _, out string? sqlError))
             {
@@ -490,7 +511,23 @@ public static partial class ApiInputValidator
         }
 
         string sourceLabel;
-        if (task.SourceKind == SyncSourceKind.CustomSql)
+        if (task.SourceKind == SyncSourceKind.HttpApi)
+        {
+            string? apiError = ValidateHttpApiSourceConfig(task.SourceApiConfig);
+            if (apiError is not null)
+            {
+                return apiError;
+            }
+
+            sourceLabel = string.IsNullOrWhiteSpace(task.SourceTable)
+                ? $"[API] {task.TargetTable.Trim()}"
+                : task.SourceTable.Trim();
+            if (sourceLabel.Length > 256)
+            {
+                return "SourceTable display alias must not exceed 256 characters.";
+            }
+        }
+        else if (task.SourceKind == SyncSourceKind.CustomSql)
         {
             if (!CustomQuerySqlGuard.TryValidateReadOnlyQuery(task.SourceQuerySql, out _, out string? sqlError))
             {
@@ -552,7 +589,75 @@ public static partial class ApiInputValidator
             return mappingError;
         }
 
-        return ValidateFilterSql(task.ParameterizedFilterSql);
+        return task.SourceKind == SyncSourceKind.HttpApi ? null : ValidateFilterSql(task.ParameterizedFilterSql);
+    }
+
+
+    /// <summary>
+    /// 校验 HTTP/REST API 同步任务源配置（端点路径、方法、分页阈值与自定义 Header 合法性）。
+    /// </summary>
+    public static string? ValidateHttpApiSourceConfig(HttpApiSourceConfig? config)
+    {
+        if (config is null)
+        {
+            return "HttpApi 模式必须提供 SourceApiConfig 配置。";
+        }
+
+        if (string.IsNullOrWhiteSpace(config.EndpointPath))
+        {
+            return "SourceApiConfig.EndpointPath 不能为空。";
+        }
+
+        try
+        {
+            _ = HttpApiUrlGuard.ValidateHttpMethod(config.HttpMethod);
+            foreach (var (hKey, hVal) in config.Headers)
+            {
+                HttpApiUrlGuard.ValidateHeader(hKey, hVal);
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.Message;
+        }
+
+        HttpApiPaginationOptions paging = config.Pagination ?? new HttpApiPaginationOptions();
+        if (!Enum.IsDefined(paging.Mode))
+        {
+            return $"Invalid HttpApi pagination mode '{paging.Mode}'.";
+        }
+
+        if (paging.PageSize is <= 0 or > 100_000)
+        {
+            return "Pagination.PageSize must be between 1 and 100000.";
+        }
+
+        if (paging.MaxPages is <= 0 or > 100_000)
+        {
+            return "Pagination.MaxPages must be between 1 and 100000.";
+        }
+
+        if (paging.RequestIntervalMs is < 0 or > 60_000)
+        {
+            return "Pagination.RequestIntervalMs must be between 0 and 60000.";
+        }
+
+        if (paging.Mode == HttpApiPaginationMode.Cursor && string.IsNullOrWhiteSpace(paging.NextCursorJsonPath))
+        {
+            return "Cursor 分页模式必须配置 Pagination.NextCursorJsonPath。";
+        }
+
+        if (paging.Mode == HttpApiPaginationMode.NextUrl && string.IsNullOrWhiteSpace(paging.NextUrlJsonPath))
+        {
+            return "NextUrl 分页模式必须配置 Pagination.NextUrlJsonPath。";
+        }
+
+        if (config.SchemaSampleSize is < 0 or > 200)
+        {
+            return "SourceApiConfig.SchemaSampleSize must be between 1 and 200.";
+        }
+
+        return null;
     }
 
     private static string? ValidateSyncTaskEnums(

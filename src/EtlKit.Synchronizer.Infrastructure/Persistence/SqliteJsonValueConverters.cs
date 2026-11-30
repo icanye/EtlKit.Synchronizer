@@ -87,6 +87,23 @@ internal static class SqliteJsonValueConverters
             v => JsonListHashCode(v),
             v => DeserializeList<ColumnMapping>(SerializeList(v)));
 
+    /// <summary>
+    /// HTTP/REST API 同步任务源配置 JSON 转换器（可空）。
+    /// </summary>
+    public static ValueConverter<HttpApiSourceConfig?, string?> HttpApiSourceConfigConverter { get; } =
+        new(
+            v => v == null ? null : Serialize(v),
+            v => DeserializeHttpApiSourceConfig(v));
+
+    /// <summary>
+    /// HTTP/REST API 同步任务源配置快照比较器。
+    /// </summary>
+    public static ValueComparer<HttpApiSourceConfig?> HttpApiSourceConfigComparer { get; } =
+        new(
+            (left, right) => string.Equals(left == null ? null : Serialize(left), right == null ? null : Serialize(right), StringComparison.Ordinal),
+            v => v == null ? 0 : JsonHashCode(v),
+            v => v == null ? null : DeserializeHttpApiSourceConfig(Serialize(v)));
+
     private static string Serialize<T>(T? value) =>
         value is null ? "{}" : JsonSerializer.Serialize(value, JsonOptions);
 
@@ -126,6 +143,51 @@ internal static class SqliteJsonValueConverters
             ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(parsed.Doris.BeHostMap, StringComparer.OrdinalIgnoreCase);
 
+        parsed.HttpApi ??= new HttpApiDriverOptions();
+        parsed.HttpApi.DefaultHeaders = parsed.HttpApi.DefaultHeaders is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.HttpApi.DefaultHeaders, StringComparer.OrdinalIgnoreCase);
+        parsed.HttpApi.DefaultQueryParameters = parsed.HttpApi.DefaultQueryParameters is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.HttpApi.DefaultQueryParameters, StringComparer.OrdinalIgnoreCase);
+
+        parsed.HttpApi.PreSyncAuth ??= new HttpApiAuthOptions();
+        parsed.HttpApi.PreSyncAuth.Headers = parsed.HttpApi.PreSyncAuth.Headers is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.HttpApi.PreSyncAuth.Headers, StringComparer.OrdinalIgnoreCase);
+        parsed.HttpApi.PreSyncAuth.ExtractFields = parsed.HttpApi.PreSyncAuth.ExtractFields is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.HttpApi.PreSyncAuth.ExtractFields, StringComparer.OrdinalIgnoreCase);
+
+        return parsed;
+    }
+
+
+    private static HttpApiSourceConfig? DeserializeHttpApiSourceConfig(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        var parsed = JsonSerializer.Deserialize<HttpApiSourceConfig>(json, JsonOptions);
+        if (parsed is null)
+        {
+            return null;
+        }
+
+        parsed.Headers = parsed.Headers is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.Headers, StringComparer.OrdinalIgnoreCase);
+        parsed.QueryParameters = parsed.QueryParameters is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.QueryParameters, StringComparer.OrdinalIgnoreCase);
+        parsed.Parameters = parsed.Parameters is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parsed.Parameters, StringComparer.OrdinalIgnoreCase);
+        parsed.UnwindArrayPaths ??= [];
+        parsed.FieldMappings ??= [];
+        parsed.Pagination ??= new HttpApiPaginationOptions();
         return parsed;
     }
 

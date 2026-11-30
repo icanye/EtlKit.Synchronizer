@@ -93,3 +93,8 @@ dotnet test EtlKit.Synchronizer.sln --no-build
 在宣布任务完成前，逐项检查并同步更新：
 1. 若修改了分层组件、SQLite 表字段、DI 生命周期或编排流程 -> 更新 [architecture.md](../../../docs/architecture.md) 及本文件 `SKILL.md`；
 2. 若新增或修改了任何 OpenAPI 路由、查询参数、请求/响应 DTO 或错误码 -> 同步更新 [openapi-contract.md](../../../docs/openapi-contract.md) 与前端蓝图技能 [vue3-frontend-blueprint](../vue3-frontend-blueprint/SKILL.md)。
+
+## HTTP/REST API 源端同步演进约定
+- `DbEngine.HttpApi` 仅支持作为源端（`SyncSourceKind.HttpApi`），在 `SyncTableTasks` 通过 `SourceApiConfigJson`（无界文本，兼容 Oracle `NCLOB`）持久化，并在 `SynchronizerDatabaseInitializer` 中通过 `PRAGMA table_info` 幂等补列。
+- 所有 URL/Header/Body 占位符与函数求值必须统一走 `ApiExpressionEvaluator`（零反射白名单），严禁引入动态脚本编译；所有外发 URL 与 Header 必须经 `HttpApiUrlGuard` 校验防 SSRF 与 CRLF 注入。
+- 探查接口 `POST /api/datasources/{id}/api/schema` 返回推断 `TableSchema` 与展平样本行预览；修改后端 DTO 后，在具备 .NET 9 与 Node 环境时执行 `dotnet test EtlKit.Synchronizer.sln` 与 `web/` 下的 `npm run api:gen`。

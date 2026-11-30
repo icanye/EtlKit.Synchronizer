@@ -7,6 +7,7 @@ using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Core.Security;
+using EtlKit.Synchronizer.Engine.Adapters.HttpApi;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
@@ -95,6 +96,13 @@ public static class DataSourceEndpoints
         group.MapPost("/{id:guid}/query/schema", InspectQuerySchemaAsync)
             .WithSummary("探查可见数据源上自定义只读 SQL 查询的结果集列定义与标准中间类型（零行扫描，他人私有库返 404）")
             .Produces<TableSchemaResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status502BadGateway);
+
+        group.MapPost("/{id:guid}/api/schema", InspectApiSchemaAsync)
+            .WithSummary("探查 HTTP/REST API 数据源接口第一页样本，执行同步前认证、深度节点与数组一维化展平并推断表结构")
+            .Produces<InspectApiSchemaResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status502BadGateway);
@@ -718,6 +726,85 @@ public static class DataSourceEndpoints
             return Results.Problem(
                 statusCode: StatusCodes.Status400BadRequest,
                 title: "Invalid custom SQL query result schema",
+                detail: SecretRedactor.Redact(ex.Message, 1024, ctx.DecryptedPassword));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return EndpointConnectionResolver.MapDatabaseFailure(ex, ctx.DecryptedPassword);
+        }
+    }
+
+    private static async Task<IResult> InspectApiSchemaAsync(
+        Guid id,
+        InspectApiSchemaRequest request,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        IEnvironmentInterpolator interpolator,
+        ICredentialProtector protector,
+        IConnectionStringGuard connectionGuard,
+        IServiceProvider serviceProvider,
+        CancellationToken ct)
+    {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+
+        DataSourceProfile? profile = await db.DataSourceProfiles
+            .AsNoTracking()
+            .FirstOrDefaultAsync(d => d.Id == id, ct);
+
+        IResult? sourceAccessError = accessGuard.EnsureCanUseAsSource(user, profile, id);
+        if (sourceAccessError is not null || profile is null)
+        {
+            return sourceAccessError!;
+        }
+
+        if (profile.Engine != DbEngine.HttpApi)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid data source engine",
+                detail: $"数据源 '{profile.Name}' 引擎为 '{profile.Engine}'，仅 HttpApi 数据源支持接口 Schema 探查。");
+        }
+
+        string? configError = ApiInputValidator.ValidateHttpApiSourceConfig(request.ApiConfig);
+        if (configError is not null)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid HTTP API source configuration",
+                detail: configError);
+        }
+
+        (ResolvedConnectionContext? ctx, IResult? resolveError) = await EndpointConnectionResolver.ResolveFromProfileAsync(
+            db, profile, request.EnvironmentKey, interpolator, protector, connectionGuard, ct);
+        if (resolveError is not null || ctx is null)
+        {
+            return resolveError!;
+        }
+
+        IDbDialectSchemaProvider provider = serviceProvider.GetRequiredKeyedService<IDbDialectSchemaProvider>(DbEngine.HttpApi);
+        if (provider is not HttpApiSchemaProvider apiProvider)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status500InternalServerError, title: "HttpApiSchemaProvider not registered");
+        }
+
+        try
+        {
+            ApiSchemaProbeResult probe = await apiProvider.InspectApiSchemaAsync(
+                ctx, request.ApiConfig, request.VirtualTableName, lastWatermarkValue: null, ct);
+            return Results.Ok(new InspectApiSchemaResponse
+            {
+                Schema = ApiDtoMapper.ToResponse(probe.Schema, currentMaxAutoIncrementValue: null),
+                SampleRows = probe.SampleRows,
+                ResolvedUrl = probe.ResolvedUrl,
+                RawItemCount = probe.RawItemCount
+            });
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "HTTP API schema inspection failed",
                 detail: SecretRedactor.Redact(ex.Message, 1024, ctx.DecryptedPassword));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

@@ -24,6 +24,11 @@ public class SchemaPlanRequest
     public string? SourceQuerySql { get; init; }
 
     /// <summary>
+    /// HTTP/REST API 源端配置（当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.HttpApi"/> 时必填）。
+    /// </summary>
+    public HttpApiSourceConfig? SourceApiConfig { get; init; }
+
+    /// <summary>
     /// 可选源表 Schema 名称（自定义 SQL 模式下忽略）。
     /// </summary>
     public string? SourceSchema { get; init; }

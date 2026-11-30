@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using Microsoft.Data.SqlClient;
 using MySqlConnector;
 using Npgsql;
@@ -151,6 +152,13 @@ public sealed class ConnectionStringGuard : IConnectionStringGuard
     public string BuildSafeConnectionString(ResolvedConnectionContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+
+        // HTTP/REST API 引擎不构造 ADO.NET 连接串，改为执行 BaseUrl / SSRF 与请求头 CRLF 安全校验
+        if (ctx.Engine == DbEngine.HttpApi)
+        {
+            return ValidateHttpApiConnection(ctx);
+        }
+
         ValidateEndpointFields(ctx);
         ValidateExtraParameters(ctx.Engine, ctx.Options.ExtraSafeParameters);
 
@@ -163,6 +171,41 @@ public sealed class ConnectionStringGuard : IConnectionStringGuard
             DbEngine.Oracle => BuildOracle(ctx),
             _ => throw new ArgumentOutOfRangeException(nameof(ctx), ctx.Engine, "Unsupported database engine.")
         };
+    }
+
+    private static string ValidateHttpApiConnection(ResolvedConnectionContext ctx)
+    {
+        HttpApiDriverOptions apiOpts = ctx.Options.HttpApi ?? new HttpApiDriverOptions();
+        string baseUrl = HttpApiUrlGuard.ResolveBaseUrlString(
+            apiOpts.BaseUrl, ctx.Host, ctx.Port, ctx.Options.UseSsl);
+        Uri validBase = HttpApiUrlGuard.ValidateAbsoluteUrl(baseUrl, "BaseUrl");
+
+        foreach (var (hKey, hVal) in apiOpts.DefaultHeaders)
+        {
+            HttpApiUrlGuard.ValidateHeader(hKey, hVal);
+        }
+
+        HttpApiAuthOptions auth = apiOpts.PreSyncAuth ?? new HttpApiAuthOptions();
+        foreach (var (hKey, hVal) in auth.Headers)
+        {
+            HttpApiUrlGuard.ValidateHeader(hKey, hVal);
+        }
+
+        if (auth.Mode == HttpApiAuthMode.PreSyncEndpoint)
+        {
+            _ = HttpApiUrlGuard.ValidateHttpMethod(auth.HttpMethod);
+            if (string.IsNullOrWhiteSpace(auth.AuthUrl))
+            {
+                throw new ArgumentException("同步前认证模式（PreSyncEndpoint）必须配置 AuthUrl。", nameof(ctx));
+            }
+
+            if (!auth.AuthUrl.Contains("${", StringComparison.Ordinal))
+            {
+                _ = HttpApiUrlGuard.CombineAndValidate(validBase.ToString(), auth.AuthUrl);
+            }
+        }
+
+        return validBase.ToString();
     }
 
     private static string BuildSqlServer(ResolvedConnectionContext ctx)

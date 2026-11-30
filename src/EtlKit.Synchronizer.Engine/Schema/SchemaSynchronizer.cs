@@ -3,6 +3,7 @@ using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Core.Security;
+using EtlKit.Synchronizer.Engine.Adapters.HttpApi;
 using EtlKit.Synchronizer.Engine.Pipeline;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
@@ -74,6 +75,21 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
         if (preloadedSourceSchema is not null)
         {
             sourceSchema = preloadedSourceSchema;
+        }
+        else if (task.SourceKind == SyncSourceKind.HttpApi)
+        {
+            if (sourceDialect is not HttpApiSchemaProvider apiSchemaProvider)
+            {
+                throw new InvalidOperationException($"源数据源 '{source.DataSourceName}' 引擎为 '{source.Engine}'，不支持 HttpApi 同步模式。");
+            }
+
+            HttpApiSourceConfig apiConfig = task.SourceApiConfig
+                ?? throw new InvalidOperationException($"任务 '{task.TargetTable}' 为 HttpApi 模式，但缺少 SourceApiConfig 配置。");
+
+            ApiSchemaProbeResult probe = await apiSchemaProvider
+                .InspectApiSchemaAsync(source, apiConfig, task.TargetTable, task.LastWatermarkValue, ct)
+                .ConfigureAwait(false);
+            sourceSchema = probe.Schema;
         }
         else if (task.SourceKind == SyncSourceKind.CustomSql)
         {
@@ -203,7 +219,7 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
     {
         // 当目标表包含自增主键（尤其是 Doris 必须在 CREATE TABLE 阶段写入 AUTO_INCREMENT(max + 1) 初始种子）时，预先查询源表当前最大自增值
         long? autoIncrementSeed = null;
-        if (task.SourceKind != SyncSourceKind.CustomSql &&
+        if (task.SourceKind == SyncSourceKind.Table &&
             sourceSchema.AutoIncrementColumn is { } srcAutoCol &&
             desiredTargetSchema.AutoIncrementColumn is not null)
         {
@@ -222,7 +238,7 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
 
         // 自定义 SQL 结果集不存在物理源表，即使源库与目标库同属一种引擎也严禁调用 SHOW CREATE TABLE / DBMS_METADATA.GET_DDL，
         // 必须始终基于推断后的标准中间列结构走 GenerateHeterogeneousCreateTableDdlAsync 生成目标建表 DDL。
-        bool useHomogeneousClone = task.SourceKind != SyncSourceKind.CustomSql &&
+        bool useHomogeneousClone = task.SourceKind == SyncSourceKind.Table &&
                                    source.Engine == target.Engine &&
                                    !HasCustomColumnProjection(task) &&
                                    (sourceSchema.HasPrimaryKey || task.LogicalKeyColumns.Count == 0);

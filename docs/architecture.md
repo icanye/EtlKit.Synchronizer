@@ -351,3 +351,13 @@ erDiagram
 | `DynamicSynchronizerDbContextFactory` (`IDbContextFactory<SynchronizerDbContext>`) | `Singleton` (Factory) | `lock` + `volatile` 不可变运行时快照工厂，支撑五引擎元数据库启动解析、并行分支隔离及免重启 `SwitchActiveDatabase` 热切换 |
 | `SynchronizerDbContext` | `Scoped` | 委托 `IDbContextFactory<SynchronizerDbContext>.CreateDbContext()` 实时获取当前激活库上下文，热切换后下一次 API 请求立即生效 |
 | `NativeSyncJobOrchestrator` (`ISyncJobOrchestrator`) + `SyncSchedulerHostedService` | `Singleton` + `HostedService` | 持有任务队列 `Channel` 与活跃运行 `CancellationTokenSource` 字典，内部访问数据库一律通过 `IDbContextFactory` 或 `IServiceScopeFactory` |
+
+---
+
+## 7. HTTP/REST API 源端同步扩展 (`DbEngine.HttpApi` + `SyncSourceKind.HttpApi`)
+
+1. **键控源端适配器（Source-Only）**：`DbEngine.HttpApi` 注册键控 `IDbDialectSchemaProvider`（`HttpApiSchemaProvider`）与 `IDbSourceReader`（`HttpApiSourceReader`），不注册 `IDbTargetWriter`；API 端点层与作业校验拒绝将其配置为目标库。
+2. **同步前认证与默认认证头自动填充 (`HttpApiAuthClient`)**：支持 `None`、`Basic`、`BearerToken`、`ApiKey` 与 `PreSyncEndpoint` 独立认证接口；可从认证响应 JSON 点路径或 `$header:HeaderName` 提取 `${auth.token}` 与扩展 `${auth.<key>}` 字段，自动填充 `Authorization: Bearer ${auth.token}` 或自定义 Header/Query，支持按 `DataSourceId` 进行线程安全 TTL 内存缓存。
+3. **零反射参数化占位符与 JS/TS 风格函数求值 (`ApiExpressionEvaluator`)**：白名单解析 `DateNow()`、`DateUTCNow()`、`Today()`、`Yesterday()`、`DateAddDays/Hours/Minutes/Months`、`MonthStart/End`、`YearStart/End`、`Timestamp()`、`TimestampMs()`、`Guid()`、`Watermark()`、`UrlEncode()`、`Base64Encode()`、`Md5()`、`Sha256()`、`Lower/Upper/Trim/Coalesce` 等内置函数，以及环境变量、任务命名参数、认证变量与分页变量（`${page}`/`${pageSize}`/`${offset}`/`${limit}`/`${cursor}`）。
+4. **深度节点解析与二维数组一维化展平 (`JsonRecordFlattener`)**：支持 `DataPath` 深度路径提取（如 `一级属性.二级属性.三级属性`）与 `UnwindArrayPaths` 单级/多级嵌套数组展开为一维行数据（自动继承父节点属性，支持 `PreserveEmptyUnwindParent` 类似 LEFT JOIN 语义），并自动推断 `TableSchema` 无缝复用 `SchemaSynchronizer` 与 5 库目标写入器。
+5. **5 种分页与安全护栏**：支持 `None` / `PageNumber` / `OffsetLimit` / `Cursor` / `NextUrl` 分页遍历与 `MaxPages` 防死循环上限；`HttpApiUrlGuard` 拦截非 `http/https` 协议、云元数据链路本地 SSRF 地址与 CRLF 请求头注入；新增接口探查端点 `POST /api/datasources/{id}/api/schema` 严格遵守 `GET/POST` 防火墙规范。

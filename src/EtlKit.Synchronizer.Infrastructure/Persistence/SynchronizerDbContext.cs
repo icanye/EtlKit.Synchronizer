@@ -174,6 +174,11 @@ public sealed class SynchronizerDbContext : DbContext
         // 跨五库兼容原因：Oracle VARCHAR2 上限为 4000 字节，不可对长 SQL 列设置 > 4000 的 HasMaxLength；
         // 去掉上限后由五库驱动自然映射到 TEXT / nvarchar(max) / longtext / NCLOB，具体 16KB 长度红线由 ApiInputValidator 校验。
         entity.Property(x => x.SourceQuerySql);
+        entity.Property(x => x.SourceApiConfig)
+            .HasColumnName("SourceApiConfigJson")
+            .HasConversion(
+                SqliteJsonValueConverters.HttpApiSourceConfigConverter,
+                SqliteJsonValueConverters.HttpApiSourceConfigComparer);
         entity.Property(x => x.SourceSchema).HasMaxLength(128);
         entity.Property(x => x.SourceTable).IsRequired().HasMaxLength(256);
         entity.Property(x => x.ParameterizedFilterSql).HasMaxLength(2048);

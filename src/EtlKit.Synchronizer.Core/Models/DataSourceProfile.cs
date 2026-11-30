@@ -14,26 +14,26 @@ public sealed class DataSourceProfile
     /// <summary>数据源的人类可读显示名称。</summary>
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>所属数据库引擎类型。</summary>
+    /// <summary>所属数据库或接口数据源引擎类型。</summary>
     public DbEngine Engine { get; set; }
 
-    /// <summary>数据库服务器主机名或 IP 地址（支持 <c>${VAR}</c> 环境变量插值）。</summary>
+    /// <summary>数据库服务器主机名或 IP 地址，或 HTTP API 基础地址（支持 <c>${VAR}</c> 环境变量插值）。</summary>
     public string Host { get; set; } = string.Empty;
 
-    /// <summary>数据库协议 TCP 端口（配置为 <c>0</c> 时通过 <see cref="EffectivePort"/> 自动回退至对应引擎标准端口）。</summary>
+    /// <summary>协议 TCP 端口（配置为 <c>0</c> 时通过 <see cref="EffectivePort"/> 自动回退至对应引擎标准端口）。</summary>
     public int Port { get; set; }
 
-    /// <summary>数据库/Catalog 名称，或 Oracle Service Name（支持 <c>${VAR}</c> 环境变量插值）。</summary>
+    /// <summary>数据库/Catalog 名称，或 Oracle Service Name（HTTP API 引擎下可留空；支持 <c>${VAR}</c> 环境变量插值）。</summary>
     public string DatabaseName { get; set; } = string.Empty;
 
     /// <summary>可选默认 Schema（如 <c>dbo</c>、<c>public</c> 或 Oracle 属主名，支持 <c>${VAR}</c> 插值）。</summary>
     public string? DefaultSchema { get; set; }
 
-    /// <summary>数据库登录用户名（支持 <c>${VAR}</c> 环境变量插值）。</summary>
+    /// <summary>数据库登录用户名或 HTTP API 认证账号/AppId（支持 <c>${VAR}</c> 环境变量插值）。</summary>
     public string Username { get; set; } = string.Empty;
 
     /// <summary>
-    /// 经 <c>ICredentialProtector</c>（DataProtection）加密存储的密码密文。
+    /// 经 <c>ICredentialProtector</c>（DataProtection）加密存储的密码或 API 密钥密文。
     /// 在 OpenAPI 边界严格保持只写脱敏，绝不向外部响应明文或原始密文。
     /// </summary>
     public string? EncryptedPassword { get; set; }
@@ -41,7 +41,7 @@ public sealed class DataSourceProfile
     /// <summary>可选绑定的默认环境键（关联 <see cref="EnvironmentProfile.Key"/>）。</summary>
     public string? EnvironmentKey { get; set; }
 
-    /// <summary>强类型驱动超时参数、TLS 开关、白名单扩展参数与 Doris Stream Load 专属配置。</summary>
+    /// <summary>强类型驱动超时参数、TLS 开关、白名单扩展参数、Doris Stream Load 专属配置及 HTTP API 认证与默认请求头配置。</summary>
     public DriverProfileOptions Options { get; set; } = new();
 
     /// <summary>数据源所属创建者用户 ID（历史升级未认领前可能为空，初始化或首次引导管理员时自动认领）。</summary>
@@ -56,11 +56,11 @@ public sealed class DataSourceProfile
     /// <summary>记录最后更新时间（UTC）。</summary>
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 
-    /// <summary>获取实际生效的数据库协议端口：当 <see cref="Port"/> 大于 0 时取配置值，否则取引擎标准默认端口。</summary>
+    /// <summary>获取实际生效的协议端口：当 <see cref="Port"/> 大于 0 时取配置值，否则取引擎标准默认端口。</summary>
     public int EffectivePort => Port > 0 ? Port : GetDefaultPort(Engine);
 
-    /// <summary>返回指定数据库引擎的标准默认 TCP 协议端口。</summary>
-    /// <param name="engine">目标数据库引擎。</param>
+    /// <summary>返回指定引擎的标准默认 TCP 协议端口。</summary>
+    /// <param name="engine">目标数据源引擎。</param>
     /// <returns>对应的标准默认端口号。</returns>
     public static int GetDefaultPort(DbEngine engine) => engine switch
     {
@@ -70,12 +70,13 @@ public sealed class DataSourceProfile
         DbEngine.Doris => 9030,
         DbEngine.Oracle => 1521,
         DbEngine.Postgres => 5432,
-        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "不支持的数据库引擎类型。")
+        DbEngine.HttpApi => 443,
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "不支持的数据源引擎类型。")
     };
 }
 
 /// <summary>
-/// 数据库驱动级别的超时阈值、传输层加密开关、安全门控与白名单扩展参数。
+/// 数据库驱动级别的超时阈值、传输层加密开关、安全门控、白名单扩展参数以及 HTTP API 专属配置。
 /// </summary>
 public sealed class DriverProfileOptions
 {
@@ -107,6 +108,9 @@ public sealed class DriverProfileOptions
 
     /// <summary>Apache Doris HTTP Stream Load 端口与 FE/BE 拓扑路由配置（当引擎为 <see cref="DbEngine.Doris"/> 时生效）。</summary>
     public DorisDriverOptions Doris { get; set; } = new();
+
+    /// <summary>HTTP/REST API 数据源基础地址、默认请求头与同步前认证接口配置（当引擎为 <see cref="DbEngine.HttpApi"/> 时生效）。</summary>
+    public HttpApiDriverOptions HttpApi { get; set; } = new();
 }
 
 /// <summary>

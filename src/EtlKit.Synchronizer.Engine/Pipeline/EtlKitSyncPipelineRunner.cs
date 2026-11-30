@@ -7,6 +7,7 @@ using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
+using EtlKit.Synchronizer.Engine.Adapters.HttpApi;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -75,7 +76,22 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
         var targetWriter = _serviceProvider.GetRequiredKeyedService<IDbTargetWriter>(target.Engine);
 
         TableSchema sourceSchema;
-        if (task.SourceKind == SyncSourceKind.CustomSql)
+        if (task.SourceKind == SyncSourceKind.HttpApi)
+        {
+            if (sourceDialect is not HttpApiSchemaProvider apiSchemaProvider)
+            {
+                throw new InvalidOperationException($"源数据源 '{source.DataSourceName}' 引擎为 '{source.Engine}'，不支持 HttpApi 同步模式。");
+            }
+
+            HttpApiSourceConfig apiConfig = task.SourceApiConfig
+                ?? throw new InvalidOperationException($"任务 '{task.TargetTable}' 为 HttpApi 模式，但缺少 SourceApiConfig 配置。");
+
+            ApiSchemaProbeResult probe = await apiSchemaProvider
+                .InspectApiSchemaAsync(source, apiConfig, task.TargetTable, task.LastWatermarkValue, ct)
+                .ConfigureAwait(false);
+            sourceSchema = probe.Schema;
+        }
+        else if (task.SourceKind == SyncSourceKind.CustomSql)
         {
             string validatedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(task.SourceQuerySql);
             sourceSchema = await sourceDialect
@@ -99,7 +115,10 @@ public sealed class EtlKitSyncPipelineRunner : ISyncPipelineRunner
             throw new InvalidOperationException(string.Join(" ", validationErrors));
         }
 
-        _ = SqlDialectHelper.ValidateParameterizedFilterSql(task.ParameterizedFilterSql);
+        if (task.SourceKind != SyncSourceKind.HttpApi)
+        {
+            _ = SqlDialectHelper.ValidateParameterizedFilterSql(task.ParameterizedFilterSql);
+        }
 
         var schemaPlan = await _schemaSynchronizer
             .EnsureTargetSchemaAsync(source, target, task, sourceSchema, ct)

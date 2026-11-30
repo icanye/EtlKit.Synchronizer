@@ -10,22 +10,22 @@ namespace EtlKit.Synchronizer.Core.Models;
 /// </summary>
 public sealed class ResolvedConnectionContext
 {
-    /// <summary>原始数据源配置 <see cref="DataSourceProfile.Id"/>（同时作为 Doris BE 路由与 MySQL 能力探测缓存的键）。</summary>
+    /// <summary>原始数据源配置 <see cref="DataSourceProfile.Id"/>（同时作为 Doris BE 路由、MySQL 能力探测及 HTTP API 认证令牌缓存的键）。</summary>
     public Guid DataSourceId { get; init; }
 
     /// <summary>数据源显示名称。</summary>
     public string DataSourceName { get; init; } = string.Empty;
 
-    /// <summary>数据库引擎类型。</summary>
+    /// <summary>数据库或接口数据源引擎类型。</summary>
     public DbEngine Engine { get; init; }
 
     /// <summary>解析变量时实际使用的环境键。</summary>
     public string EnvironmentKey { get; init; } = "Dev";
 
-    /// <summary>完成 <c>${VAR}</c> 插值后的目标主机名或 IP。</summary>
+    /// <summary>完成 <c>${VAR}</c> 插值后的目标主机名、IP 或基础 URL。</summary>
     public string Host { get; init; } = string.Empty;
 
-    /// <summary>实际生效的数据库协议端口（必大于 0）。</summary>
+    /// <summary>实际生效的协议端口（必大于 0）。</summary>
     public int Port { get; init; }
 
     /// <summary>完成 <c>${VAR}</c> 插值后的数据库名或 Oracle Service Name。</summary>
@@ -34,12 +34,16 @@ public sealed class ResolvedConnectionContext
     /// <summary>完成 <c>${VAR}</c> 插值后的默认 Schema 名称（若已配置）。</summary>
     public string? DefaultSchema { get; init; }
 
-    /// <summary>完成 <c>${VAR}</c> 插值后的登录用户名。</summary>
+    /// <summary>完成 <c>${VAR}</c> 插值后的登录用户名或 API 账号。</summary>
     public string Username { get; init; } = string.Empty;
 
-    /// <summary>仅驻留内存的解密后明文密码；标记 <see cref="JsonIgnoreAttribute"/> 防止被意外序列化至日志或响应。</summary>
+    /// <summary>仅驻留内存的解密后明文密码或 API 密钥；标记 <see cref="JsonIgnoreAttribute"/> 防止被意外序列化至日志或响应。</summary>
     [JsonIgnore]
     public string DecryptedPassword { get; init; } = string.Empty;
+
+    /// <summary>当前生效运行环境的只读变量快照（供 HTTP API 运行期占位符与函数表达式求值使用）。</summary>
+    public IReadOnlyDictionary<string, string> EnvironmentVariables { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>已完成附加参数与 Doris <c>BeHostMap</c> 环境变量插值的有效驱动选项副本。</summary>
     public DriverProfileOptions Options { get; init; } = new();
@@ -95,6 +99,35 @@ public sealed class ResolvedConnectionContext
             beHostMap[resolvedKey] = interpolator.Interpolate(value, environment) ?? value;
         }
 
+        // HTTP API 选项中的 DefaultHeaders / QueryParameters / PreSyncAuth 模板可能包含运行期函数（如 ${DateNow()}）或认证变量（${auth.token}），
+        // 因此此处仅对静态 BaseUrl 执行环境变量插值，其余模板深拷贝保留至请求执行时交由 ApiExpressionEvaluator 统一求值。
+        HttpApiDriverOptions srcApi = profile.Options.HttpApi ?? new HttpApiDriverOptions();
+        HttpApiAuthOptions srcAuth = srcApi.PreSyncAuth ?? new HttpApiAuthOptions();
+        var resolvedHttpApi = new HttpApiDriverOptions
+        {
+            BaseUrl = interpolator.Interpolate(srcApi.BaseUrl, environment),
+            DefaultHeaders = new Dictionary<string, string>(srcApi.DefaultHeaders, StringComparer.OrdinalIgnoreCase),
+            DefaultQueryParameters = new Dictionary<string, string>(srcApi.DefaultQueryParameters, StringComparer.OrdinalIgnoreCase),
+            RequestTimeoutSeconds = srcApi.RequestTimeoutSeconds > 0 ? srcApi.RequestTimeoutSeconds : 60,
+            FollowRedirects = srcApi.FollowRedirects,
+            PreSyncAuth = new HttpApiAuthOptions
+            {
+                Mode = srcAuth.Mode,
+                AuthUrl = srcAuth.AuthUrl,
+                HttpMethod = string.IsNullOrWhiteSpace(srcAuth.HttpMethod) ? "POST" : srcAuth.HttpMethod,
+                ContentType = string.IsNullOrWhiteSpace(srcAuth.ContentType) ? "application/json" : srcAuth.ContentType,
+                Headers = new Dictionary<string, string>(srcAuth.Headers, StringComparer.OrdinalIgnoreCase),
+                BodyTemplate = srcAuth.BodyTemplate,
+                TokenJsonPath = srcAuth.TokenJsonPath,
+                ExtractFields = new Dictionary<string, string>(srcAuth.ExtractFields, StringComparer.OrdinalIgnoreCase),
+                InjectLocation = srcAuth.InjectLocation,
+                InjectName = string.IsNullOrWhiteSpace(srcAuth.InjectName) ? "Authorization" : srcAuth.InjectName,
+                InjectValueTemplate = string.IsNullOrWhiteSpace(srcAuth.InjectValueTemplate) ? "Bearer ${auth.token}" : srcAuth.InjectValueTemplate,
+                ExpiresInJsonPath = srcAuth.ExpiresInJsonPath,
+                DefaultCacheSeconds = srcAuth.DefaultCacheSeconds
+            }
+        };
+
         var resolvedOptions = new DriverProfileOptions
         {
             CommandTimeoutSeconds = profile.Options.CommandTimeoutSeconds,
@@ -113,8 +146,13 @@ public sealed class ResolvedConnectionContext
                 StreamLoadTimeoutSeconds = profile.Options.Doris.StreamLoadTimeoutSeconds,
                 MaxFilterRatio = profile.Options.Doris.MaxFilterRatio,
                 ProbeConnectTimeoutMilliseconds = profile.Options.Doris.ProbeConnectTimeoutMilliseconds
-            }
+            },
+            HttpApi = resolvedHttpApi
         };
+
+        var envVars = environment?.Variables is not null
+            ? new Dictionary<string, string>(environment.Variables, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         // 批次大小与命令超时遵循“越贴近具体表任务优先级越高”的覆盖链：Task -> DataSource -> Environment -> 全局安全默认
         int effectiveBatchSize = taskBatchSize is > 0
@@ -148,6 +186,7 @@ public sealed class ResolvedConnectionContext
             DefaultSchema = interpolator.Interpolate(profile.DefaultSchema, environment),
             Username = interpolator.Interpolate(profile.Username, environment) ?? string.Empty,
             DecryptedPassword = decryptedPassword,
+            EnvironmentVariables = envVars,
             Options = resolvedOptions,
             EffectiveBatchSize = effectiveBatchSize,
             EffectiveCommandTimeoutSeconds = effectiveCommandTimeout,

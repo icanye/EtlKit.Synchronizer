@@ -80,6 +80,14 @@ public static class SchemaEndpoints
             return targetErr!;
         }
 
+        if (targetCtx.Engine == DbEngine.HttpApi)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Unsupported target engine",
+                detail: "HTTP API 数据源仅支持作为同步源端，不能作为目标数据库。");
+        }
+
         SyncTableTask ephemeralTask = BuildEphemeralTask(request);
         try
         {
@@ -141,6 +149,14 @@ public static class SchemaEndpoints
             return targetErr!;
         }
 
+        if (targetCtx.Engine == DbEngine.HttpApi)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Unsupported target engine",
+                detail: "HTTP API 数据源仅支持作为同步源端，不能作为目标数据库。");
+        }
+
         SyncTableTask ephemeralTask = BuildEphemeralTask(request);
         try
         {
@@ -186,19 +202,23 @@ public static class SchemaEndpoints
     {
         string targetTable = request.TargetTable.Trim();
         bool isCustomSql = request.SourceKind == SyncSourceKind.CustomSql;
+        bool isHttpApi = request.SourceKind == SyncSourceKind.HttpApi;
         string? normalizedSql = isCustomSql && !string.IsNullOrWhiteSpace(request.SourceQuerySql)
             ? CustomQuerySqlGuard.ValidateReadOnlyQuery(request.SourceQuerySql)
             : null;
         string sourceTable = isCustomSql
             ? (string.IsNullOrWhiteSpace(request.SourceTable) ? $"[SQL] {targetTable}" : request.SourceTable.Trim())
-            : request.SourceTable.Trim();
+            : isHttpApi
+                ? (string.IsNullOrWhiteSpace(request.SourceTable) ? $"[API] {targetTable}" : request.SourceTable.Trim())
+                : request.SourceTable.Trim();
 
         return new SyncTableTask
         {
             SourceDataSourceId = request.SourceDataSourceId,
             SourceKind = request.SourceKind,
             SourceQuerySql = normalizedSql,
-            SourceSchema = isCustomSql || string.IsNullOrWhiteSpace(request.SourceSchema) ? null : request.SourceSchema.Trim(),
+            SourceApiConfig = isHttpApi ? request.SourceApiConfig : null,
+            SourceSchema = (isCustomSql || isHttpApi) || string.IsNullOrWhiteSpace(request.SourceSchema) ? null : request.SourceSchema.Trim(),
             SourceTable = sourceTable,
             TargetDataSourceId = request.TargetDataSourceId,
             TargetSchema = string.IsNullOrWhiteSpace(request.TargetSchema) ? null : request.TargetSchema.Trim(),

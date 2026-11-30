@@ -155,15 +155,23 @@ public sealed class SyncRunExecutor
         try
         {
             // 运行期二次安全防线：在任何 SQL 拼接前复用 FilterSqlGuard 与 CustomQuerySqlGuard 复检过滤谓词及自定义查询，防止绕过 API 或历史脏配置注入。
-            string? filterError = FilterSqlGuard.Validate(task.ParameterizedFilterSql);
-            if (filterError is not null)
+            if (task.SourceKind != SyncSourceKind.HttpApi)
             {
-                throw new ArgumentException(filterError, nameof(task));
+                string? filterError = FilterSqlGuard.Validate(task.ParameterizedFilterSql);
+                if (filterError is not null)
+                {
+                    throw new ArgumentException(filterError, nameof(task));
+                }
             }
 
             if (task.SourceKind == SyncSourceKind.CustomSql)
             {
                 _ = CustomQuerySqlGuard.ValidateReadOnlyQuery(task.SourceQuerySql);
+            }
+            else if (task.SourceKind == SyncSourceKind.HttpApi &&
+                     (task.SourceApiConfig is null || string.IsNullOrWhiteSpace(task.SourceApiConfig.EndpointPath)))
+            {
+                throw new ArgumentException("HttpApi 任务缺少有效的 SourceApiConfig.EndpointPath 配置。", nameof(task));
             }
 
             if (!dataSources.TryGetValue(task.SourceDataSourceId, out DataSourceProfile? sourceProfile))

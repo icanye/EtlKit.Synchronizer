@@ -168,6 +168,113 @@ public sealed class DriverProfileOptionsDto
     /// Apache Doris Stream Load 专属 HTTP 端口与拓扑参数。
     /// </summary>
     public DorisDriverOptionsDto? Doris { get; init; }
+
+    /// <summary>
+    /// HTTP/REST API 数据源基础地址、默认请求头、默认查询参数与同步前认证接口配置。
+    /// </summary>
+    public HttpApiDriverOptionsDto? HttpApi { get; init; }
+}
+
+/// <summary>
+/// HTTP/REST API 数据源驱动选项 DTO。
+/// </summary>
+public sealed class HttpApiDriverOptionsDto
+{
+    /// <summary>可选完整基础 URL（为空时自动按 Host/Port/UseSsl 推导）。</summary>
+    public string? BaseUrl { get; init; }
+
+    /// <summary>数据源级默认自定义 HTTP 请求头。</summary>
+    public Dictionary<string, string> DefaultHeaders { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>数据源级默认附加 URL 查询参数。</summary>
+    public Dictionary<string, string> DefaultQueryParameters { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>单次 HTTP 请求超时秒数（默认 60 秒）。</summary>
+    public int RequestTimeoutSeconds { get; init; } = 60;
+
+    /// <summary>是否允许自动跟随 HTTP 重定向（默认 false）。</summary>
+    public bool FollowRedirects { get; init; }
+
+    /// <summary>同步前认证接口与默认认证头自动填充配置。</summary>
+    public HttpApiAuthOptionsDto? PreSyncAuth { get; init; }
+}
+
+/// <summary>
+/// HTTP/REST API 同步前认证与默认认证头配置 DTO。
+/// </summary>
+public sealed class HttpApiAuthOptionsDto
+{
+    /// <summary>认证模式。</summary>
+    public HttpApiAuthMode Mode { get; init; } = HttpApiAuthMode.None;
+
+    /// <summary>同步前认证接口 URL 或相对路径。</summary>
+    public string? AuthUrl { get; init; }
+
+    /// <summary>认证接口 HTTP 方法（GET 或 POST，默认 POST）。</summary>
+    public string HttpMethod { get; init; } = "POST";
+
+    /// <summary>认证请求体内容类型（默认 application/json）。</summary>
+    public string ContentType { get; init; } = "application/json";
+
+    /// <summary>认证请求自定义 Header。</summary>
+    public Dictionary<string, string> Headers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>认证请求体模板（支持 ${USERNAME}、${PASSWORD} 与函数占位符）。</summary>
+    public string? BodyTemplate { get; init; }
+
+    /// <summary>主令牌 JSON 提取路径（如 data.access_token）或 $header:HeaderName。</summary>
+    public string? TokenJsonPath { get; init; }
+
+    /// <summary>额外提取的认证字段映射（键为变量名，值为 JSON 路径或 $header:HeaderName）。</summary>
+    public Dictionary<string, string> ExtractFields { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>认证令牌注入位置（Header 或 Query）。</summary>
+    public HttpApiAuthInjectLocation InjectLocation { get; init; } = HttpApiAuthInjectLocation.Header;
+
+    /// <summary>自动填充的认证头或查询参数名称（默认 Authorization）。</summary>
+    public string InjectName { get; init; } = "Authorization";
+
+    /// <summary>自动填充的认证值模板（默认 Bearer ${auth.token}）。</summary>
+    public string InjectValueTemplate { get; init; } = "Bearer ${auth.token}";
+
+    /// <summary>令牌有效期（秒）JSON 路径（可选）。</summary>
+    public string? ExpiresInJsonPath { get; init; }
+
+    /// <summary>令牌默认内存缓存秒数（0 表示每次同步实时认证）。</summary>
+    public int DefaultCacheSeconds { get; init; }
+}
+
+/// <summary>
+/// 探查 HTTP/REST API 接口第一页样本并推断列结构的请求载荷（<c>POST /api/datasources/{id}/api/schema</c>）。
+/// </summary>
+public sealed class InspectApiSchemaRequest
+{
+    /// <summary>HTTP API 端点、参数占位符、分页及深度节点/数组展平配置。</summary>
+    public HttpApiSourceConfig ApiConfig { get; init; } = new();
+
+    /// <summary>可选的运行环境 Key 覆盖值。</summary>
+    public string? EnvironmentKey { get; init; }
+
+    /// <summary>可选的虚拟表名提示。</summary>
+    public string? VirtualTableName { get; init; }
+}
+
+/// <summary>
+/// HTTP/REST API 接口探查响应（包含推断的表结构、展平样本行预览与解析后的请求 URL 路径）。
+/// </summary>
+public sealed class InspectApiSchemaResponse
+{
+    /// <summary>推断出的跨库标准表结构。</summary>
+    public TableSchemaResponse Schema { get; init; } = new();
+
+    /// <summary>展平后的一维样本行预览（最多返回采样上限条数）。</summary>
+    public IReadOnlyList<Dictionary<string, object?>> SampleRows { get; init; } = [];
+
+    /// <summary>完成占位符替换后的请求路径摘要。</summary>
+    public string ResolvedUrl { get; init; } = string.Empty;
+
+    /// <summary>第一页原始记录条数。</summary>
+    public int RawItemCount { get; init; }
 }
 
 /// <summary>

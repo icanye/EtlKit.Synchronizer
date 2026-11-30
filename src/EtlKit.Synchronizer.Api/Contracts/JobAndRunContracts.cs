@@ -100,6 +100,11 @@ public sealed class UpsertSyncTableTaskRequest
     public string? SourceQuerySql { get; init; }
 
     /// <summary>
+    /// HTTP/REST API 源端接口、参数占位符、分页与深度节点/数组展平配置（当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.HttpApi"/> 时必填）。
+    /// </summary>
+    public HttpApiSourceConfig? SourceApiConfig { get; init; }
+
+    /// <summary>
     /// 可选源表 Schema（自定义 SQL 模式下忽略）。
     /// </summary>
     public string? SourceSchema { get; init; }
@@ -400,6 +405,11 @@ public sealed class SyncTableTaskResponse
 
     /// <summary>当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时配置的自定义只读查询 SQL。</summary>
     public string? SourceQuerySql { get; init; }
+
+    /// <summary>
+    /// HTTP/REST API 源端接口、参数占位符、分页与深度节点/数组展平配置（当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.HttpApi"/> 时必填）。
+    /// </summary>
+    public HttpApiSourceConfig? SourceApiConfig { get; init; }
 
     /// <summary>可选源表 Schema 覆盖值。</summary>
     public string? SourceSchema { get; init; }

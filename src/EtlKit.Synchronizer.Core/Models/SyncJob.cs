@@ -53,7 +53,7 @@ public sealed class SyncJob
 }
 
 /// <summary>
-/// 定义 <see cref="SyncJob"/> 内部单张源表到目标表的同步配置、批次边界、水位线与跨库兼容策略。
+/// 定义 <see cref="SyncJob"/> 内部单张源表（或自定义 SQL / HTTP API 接口）到目标表的同步配置、批次边界、水位线与跨库兼容策略。
 /// </summary>
 public sealed class SyncTableTask
 {
@@ -81,16 +81,19 @@ public sealed class SyncTableTask
     /// <summary>源数据源 <see cref="DataSourceProfile.Id"/>。</summary>
     public Guid SourceDataSourceId { get; set; }
 
-    /// <summary>源数据提取类型（默认 <see cref="SyncSourceKind.Table"/> 物理源表；设为 <see cref="SyncSourceKind.CustomSql"/> 时从只读 SQL 结果集同步）。</summary>
+    /// <summary>源数据提取类型（默认 <see cref="SyncSourceKind.Table"/> 物理源表；支持 <see cref="SyncSourceKind.CustomSql"/> 与 <see cref="SyncSourceKind.HttpApi"/>）。</summary>
     public SyncSourceKind SourceKind { get; set; } = SyncSourceKind.Table;
 
     /// <summary>当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时执行的自定义只读查询 SQL（以 <c>SELECT</c> 或 <c>WITH</c> 开头）。</summary>
     public string? SourceQuerySql { get; set; }
 
-    /// <summary>可选源表 Schema 覆盖值（为空时回退使用数据源默认 Schema；自定义 SQL 模式下忽略）。</summary>
+    /// <summary>当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.HttpApi"/> 时的接口端点、参数化占位符、分页与深度节点展平配置。</summary>
+    public HttpApiSourceConfig? SourceApiConfig { get; set; }
+
+    /// <summary>可选源表 Schema 覆盖值（为空时回退使用数据源默认 Schema；自定义 SQL / HTTP API 模式下忽略）。</summary>
     public string? SourceSchema { get; set; }
 
-    /// <summary>未加引号的源表名；当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时作为运行日志与列表展示别名（如 <c>[SQL] target_table</c>）。</summary>
+    /// <summary>未加引号的源表名；当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 或 <see cref="SyncSourceKind.HttpApi"/> 时作为运行日志与列表展示别名。</summary>
     public string SourceTable { get; set; } = string.Empty;
 
     /// <summary>
@@ -166,7 +169,13 @@ public sealed class SyncTableTask
             errors.Add(queryError ?? "CustomSql 模式必须提供合法的只读查询 SQL。");
         }
 
-        // 数据一致性硬性护栏：无物理主键且未指定逻辑键的源表/自定义查询结果集无法安全去重，若放行增量或重试会导致目标端产生无法清理的重复脏数据，故强制限定为 FullOverwrite
+        if (SourceKind == SyncSourceKind.HttpApi &&
+            (SourceApiConfig is null || string.IsNullOrWhiteSpace(SourceApiConfig.EndpointPath)))
+        {
+            errors.Add("HttpApi 模式必须配置 SourceApiConfig 且 EndpointPath 不能为空。");
+        }
+
+        // 数据一致性硬性护栏：无物理主键且未指定逻辑键的源表/自定义查询/API 结果集无法安全去重，若放行增量或重试会导致目标端产生无法清理的重复脏数据，故强制限定为 FullOverwrite
         bool hasEffectiveKeys = sourceSchema.HasPrimaryKey || LogicalKeyColumns.Count > 0;
         if (!hasEffectiveKeys && SyncMode != SyncMode.FullOverwrite)
         {
