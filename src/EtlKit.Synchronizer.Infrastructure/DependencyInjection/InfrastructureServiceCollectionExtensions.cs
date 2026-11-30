@@ -3,7 +3,6 @@ using EtlKit.Synchronizer.Infrastructure.Orchestration;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,7 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace EtlKit.Synchronizer.Infrastructure.DependencyInjection;
 
 /// <summary>
-/// 基础设施层（Layer 3）依赖注入注册扩展：集中装配数据保护密钥环、SQLite WAL 上下文工厂、连接串卫士与原生作业编排器。
+/// 基础设施层（Layer 3）依赖注入注册扩展：集中装配数据保护密钥环、多引擎可热切换元数据库上下文工厂、连接串卫士与原生作业编排器。
 /// </summary>
 public static class InfrastructureServiceCollectionExtensions
 {
@@ -33,12 +32,6 @@ public static class InfrastructureServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
 
-        string sqliteConnectionString = configuration.GetConnectionString("SynchronizerMetadata")
-            ?? configuration["Synchronizer:SqliteConnectionString"]
-            ?? DefaultSqliteConnectionString;
-
-        EnsureSqliteDirectoryExists(sqliteConnectionString);
-
         string keysDirectory = configuration["Synchronizer:DataProtectionKeysPath"]
             ?? Path.Combine("App_Data", "keys");
         Directory.CreateDirectory(keysDirectory);
@@ -47,15 +40,17 @@ public static class InfrastructureServiceCollectionExtensions
             .SetApplicationName("EtlKit.Synchronizer")
             .PersistKeysToFileSystem(new DirectoryInfo(keysDirectory));
 
+        services.AddSingleton<ICredentialProtector, DataProtectionCredentialProtector>();
         services.AddSingleton<SqlitePragmaConnectionInterceptor>();
+        services.AddSingleton<MetadataBootstrapStore>();
 
-        // 同时提供 Singleton 的 IDbContextFactory（供后台并发分支隔离借用）与 Scoped 的 SynchronizerDbContext（供单次 API 请求使用）。
-        services.AddDbContextFactory<SynchronizerDbContext>((sp, options) =>
-        {
-            options
-                .UseSqlite(sqliteConnectionString)
-                .AddInterceptors(sp.GetRequiredService<SqlitePragmaConnectionInterceptor>());
-        });
+        // 统一通过 DynamicSynchronizerDbContextFactory 提供 Singleton 工厂与 Scoped DbContext：
+        // 首次引导向导执行 SwitchActiveDatabase 热切换后，下一次 API 请求与后台编排任务立即命中新元数据库，无需重启进程。
+        services.AddSingleton<DynamicSynchronizerDbContextFactory>();
+        services.AddSingleton<IDbContextFactory<SynchronizerDbContext>>(
+            sp => sp.GetRequiredService<DynamicSynchronizerDbContextFactory>());
+        services.AddScoped<SynchronizerDbContext>(
+            sp => sp.GetRequiredService<IDbContextFactory<SynchronizerDbContext>>().CreateDbContext());
 
         var authOptions = new AuthOptions();
         configuration.GetSection(AuthOptions.SectionName).Bind(authOptions);
@@ -63,7 +58,6 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<Pbkdf2PasswordHasher>();
         services.AddSingleton<IPasswordHasher>(sp => sp.GetRequiredService<Pbkdf2PasswordHasher>());
 
-        services.AddSingleton<ICredentialProtector, DataProtectionCredentialProtector>();
         services.AddSingleton<IEnvironmentInterpolator, EnvironmentInterpolator>();
         services.AddSingleton<IConnectionStringGuard, ConnectionStringGuard>();
 
@@ -76,22 +70,5 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddHostedService<SyncSchedulerHostedService>();
 
         return services;
-    }
-
-    private static void EnsureSqliteDirectoryExists(string connectionString)
-    {
-        var builder = new SqliteConnectionStringBuilder(connectionString);
-        if (builder.Mode == SqliteOpenMode.Memory ||
-            string.IsNullOrWhiteSpace(builder.DataSource) ||
-            string.Equals(builder.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        string? directory = Path.GetDirectoryName(Path.GetFullPath(builder.DataSource));
-        if (!string.IsNullOrWhiteSpace(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
     }
 }

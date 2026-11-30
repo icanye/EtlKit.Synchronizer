@@ -16,11 +16,8 @@ namespace EtlKit.Synchronizer.Api.Endpoints;
 /// </summary>
 public static class AuthEndpoints
 {
-    // 串行化首次部署初始化请求，防止并发调用 POST /api/auth/setup 时产生双管理员竞态。
-    private static readonly SemaphoreSlim SetupGate = new(1, 1);
-
     /// <summary>
-    /// 注册引导状态查询、首次管理员初始化、登录、登出、当前用户信息查询与修改密码端点。
+    /// 注册引导状态查询、目标元数据库测试、首次管理员初始化与热切换、登录、登出、当前用户信息查询与修改密码端点。
     /// </summary>
     /// <param name="app">端点路由构建器。</param>
     /// <returns>认证路由组构建器。</returns>
@@ -29,14 +26,21 @@ public static class AuthEndpoints
         RouteGroupBuilder group = app.MapGroup("/api/auth")
             .WithTags("Auth");
 
-        group.MapGet("/bootstrap-status", GetBootstrapStatusAsync)
+        group.MapGet("/bootstrap-status", AuthBootstrapHandler.GetBootstrapStatusAsync)
             .AllowAnonymous()
-            .WithSummary("查询系统是否已完成初始管理员引导及会话有效时长")
+            .WithSummary("查询系统初始化引导状态、当前元数据库引擎及支持的多引擎列表")
             .Produces<AuthBootstrapStatusResponse>(StatusCodes.Status200OK);
 
-        group.MapPost("/setup", SetupInitialAdminAsync)
+        group.MapPost("/setup/test-database", AuthBootstrapHandler.TestMetadataDatabaseAsync)
             .AllowAnonymous()
-            .WithSummary("首次部署初始化系统管理员账号并自动签发 Bearer 会话令牌")
+            .WithSummary("首次初始化前测试候选元数据库连通性并探测是否已有用户（初始化后返回 409）")
+            .Produces<MetadataDatabaseTestResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/setup", AuthBootstrapHandler.SetupInitialAdminAsync)
+            .AllowAnonymous()
+            .WithSummary("首次部署初始化系统管理员账号，支持可选多引擎元数据库自动建表与免重启热切换")
             .Produces<AuthLoginResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status409Conflict);
@@ -72,104 +76,6 @@ public static class AuthEndpoints
             .Produces<IReadOnlyList<ShareableUserResponse>>(StatusCodes.Status200OK);
 
         return group;
-    }
-
-    private static async Task<IResult> GetBootstrapStatusAsync(
-        SynchronizerDbContext db,
-        AuthOptions authOptions,
-        CancellationToken ct)
-    {
-        bool isInitialized = await db.UserAccounts.AsNoTracking().AnyAsync(ct);
-        return Results.Ok(new AuthBootstrapStatusResponse
-        {
-            IsInitialized = isInitialized,
-            SessionTimeoutHours = authOptions.EffectiveSessionHours
-        });
-    }
-
-    private static async Task<IResult> SetupInitialAdminAsync(
-        SetupAdminRequest request,
-        SynchronizerDbContext db,
-        IPasswordHasher passwordHasher,
-        AuthOptions authOptions,
-        CancellationToken ct)
-    {
-        if (!OpaqueBearerTokenHelper.IsValidUsername(request.Username))
-        {
-            return Results.Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "用户名格式无效",
-                detail: "用户名长度须为 3..64 位，且仅允许字母、数字及 . _ - 字符。");
-        }
-
-        if (!OpaqueBearerTokenHelper.IsValidPassword(request.Password))
-        {
-            return Results.Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "密码不符合长度要求",
-                detail: $"密码长度必须介于 {OpaqueBearerTokenHelper.MinPasswordLength} 到 {OpaqueBearerTokenHelper.MaxPasswordLength} 个字符之间。");
-        }
-
-        string trimmedUsername = request.Username.Trim();
-        string displayName = string.IsNullOrWhiteSpace(request.DisplayName)
-            ? trimmedUsername
-            : request.DisplayName.Trim();
-        if (displayName.Length > OpaqueBearerTokenHelper.MaxDisplayNameLength)
-        {
-            return Results.Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "展示名称过长",
-                detail: $"展示名称长度不得超过 {OpaqueBearerTokenHelper.MaxDisplayNameLength} 个字符。");
-        }
-
-        await SetupGate.WaitAsync(ct);
-        try
-        {
-            if (await db.UserAccounts.AsNoTracking().AnyAsync(ct))
-            {
-                return Results.Problem(
-                    statusCode: StatusCodes.Status409Conflict,
-                    title: "系统已完成初始化",
-                    detail: "系统已存在管理员账号，无法重复执行首次引导初始化。");
-            }
-
-            DateTime nowUtc = DateTime.UtcNow;
-            var admin = new UserAccount
-            {
-                Id = Guid.NewGuid(),
-                Username = trimmedUsername,
-                NormalizedUsername = OpaqueBearerTokenHelper.NormalizeUsername(trimmedUsername),
-                DisplayName = displayName,
-                PasswordHash = passwordHasher.HashPassword(request.Password),
-                Role = UserRole.Admin,
-                IsEnabled = true,
-                MustChangePassword = false,
-                FailedLoginAttempts = 0,
-                CreatedAtUtc = nowUtc,
-                UpdatedAtUtc = nowUtc,
-                LastLoginAtUtc = nowUtc
-            };
-
-            (AuthSession session, string rawToken) = IssueSession(admin.Id, nowUtc, authOptions);
-            db.UserAccounts.Add(admin);
-            db.AuthSessions.Add(session);
-            await db.SaveChangesAsync(ct);
-
-            // 若老版 SQLite 库启动时尚无任何用户账号，首次引导创建管理员后立即认领存量未归属数据源与同步作业。
-            await SynchronizerDatabaseInitializer.ClaimUnownedAssetsAsync(db, admin.Id, ct);
-
-            return Results.Created("/api/auth/me", new AuthLoginResponse
-            {
-                AccessToken = rawToken,
-                TokenType = AuthPolicies.SchemeName,
-                ExpiresAtUtc = session.ExpiresAtUtc,
-                User = ApiDtoMapper.ToResponse(admin)
-            });
-        }
-        finally
-        {
-            SetupGate.Release();
-        }
     }
 
     private static async Task<IResult> LoginAsync(
@@ -429,7 +335,7 @@ public static class AuthEndpoints
         return Guid.TryParse(rawId, out sessionId);
     }
 
-    private static (AuthSession Session, string RawToken) IssueSession(
+    internal static (AuthSession Session, string RawToken) IssueSession(
         Guid userId,
         DateTime nowUtc,
         AuthOptions authOptions)

@@ -5,7 +5,8 @@ using Microsoft.EntityFrameworkCore;
 namespace EtlKit.Synchronizer.Infrastructure.Persistence;
 
 /// <summary>
-/// EtlKit.Synchronizer 嵌入式 SQLite 元数据库上下文，统一管理环境、数据源、同步作业、子表任务、运行日志、用户认证会话以及作业共享授权共 9 张核心表。
+/// EtlKit.Synchronizer 多引擎关系型元数据库上下文（兼容 SQLite / PostgreSQL / MySQL / SQL Server / Oracle），
+/// 统一管理环境、数据源、同步作业、子表任务、运行日志、用户认证会话以及作业共享授权共 9 张核心表。
 /// </summary>
 public sealed class SynchronizerDbContext : DbContext
 {
@@ -170,7 +171,9 @@ public sealed class SynchronizerDbContext : DbContext
             .IsRequired()
             .HasMaxLength(32)
             .HasDefaultValue(SyncSourceKind.Table);
-        entity.Property(x => x.SourceQuerySql).HasMaxLength(16384);
+        // 跨五库兼容原因：Oracle VARCHAR2 上限为 4000 字节，不可对长 SQL 列设置 > 4000 的 HasMaxLength；
+        // 去掉上限后由五库驱动自然映射到 TEXT / nvarchar(max) / longtext / NCLOB，具体 16KB 长度红线由 ApiInputValidator 校验。
+        entity.Property(x => x.SourceQuerySql);
         entity.Property(x => x.SourceSchema).HasMaxLength(128);
         entity.Property(x => x.SourceTable).IsRequired().HasMaxLength(256);
         entity.Property(x => x.ParameterizedFilterSql).HasMaxLength(2048);
