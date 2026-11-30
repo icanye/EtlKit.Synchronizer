@@ -35,16 +35,38 @@ builder.Services.Configure<RouteHandlerOptions>(options =>
     options.ThrowOnBadRequest = true;
 });
 
-string[] configuredOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
-    ?? ["http://localhost:5173", "http://127.0.0.1:5173"];
+// 支持通过 appsettings.json 数组（Cors:AllowedOrigins）或逗号分隔环境变量配置允许的跨域来源；
+// 未配置、留空或包含 "*" 时允许所有域名跨域访问（系统采用显式 Bearer Token 鉴权、不依赖 Cookie，故安全支持 AllowAnyOrigin）。
+string[]? configuredOriginsArray = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+string? configuredOriginsRaw = builder.Configuration["Cors:AllowedOrigins"];
+string[] configuredOrigins = configuredOriginsArray is { Length: > 0 }
+    ? configuredOriginsArray
+        .Where(origin => !string.IsNullOrWhiteSpace(origin))
+        .Select(origin => origin.Trim())
+        .ToArray()
+    : !string.IsNullOrWhiteSpace(configuredOriginsRaw)
+        ? configuredOriginsRaw
+            .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        : ["*"];
+
+bool allowAnyOrigin = configuredOrigins.Length == 0 ||
+    configuredOrigins.Any(origin => string.Equals(origin, "*", StringComparison.Ordinal));
 
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("FrontendCors", policy =>
     {
         // 全站接口严格限定仅使用 GET / POST（外加浏览器 CORS 预检 OPTIONS），避免企业防火墙拦截 PUT/PATCH/DELETE。
-        policy.WithOrigins(configuredOrigins)
-            .AllowAnyHeader()
+        if (allowAnyOrigin)
+        {
+            policy.AllowAnyOrigin();
+        }
+        else
+        {
+            policy.WithOrigins(configuredOrigins);
+        }
+
+        policy.AllowAnyHeader()
             .WithMethods("GET", "POST", "OPTIONS");
     });
 });

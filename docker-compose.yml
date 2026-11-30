@@ -11,6 +11,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       ASPNETCORE_ENVIRONMENT: Production
+      # 跨域白名单：默认 "*" 允许所有域名；生产如需收紧可改为逗号分隔域名，如 "https://etl.example.com"
+      Cors__AllowedOrigins: "*"
     volumes:
       # 持久化元数据库配置 (bootstrap.json)、DataProtection 加密密钥环 (keys/) 与默认 SQLite 文件
       - ./App_Data:/app/App_Data
