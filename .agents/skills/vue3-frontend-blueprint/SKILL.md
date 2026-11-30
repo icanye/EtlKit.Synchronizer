@@ -54,7 +54,7 @@ web/
     ├── constants/
     │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、安全参数白名单与黑名单
-    │   └── syncPolicies.ts                  # SyncMode、SchemaSyncPolicy、浏览器默认时区构造、Oracle/高精度策略与过滤 SQL 预检
+    │   └── syncPolicies.ts                  # SyncMode、SyncSourceKind、SchemaSyncPolicy、浏览器默认时区构造、Oracle/高精度策略、过滤与自定义只读 SQL 词法预检
     ├── utils/
     │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
     ├── composables/
@@ -109,8 +109,8 @@ web/
         │   ├── ColumnMappingTable.vue       # 源列 -> 目标列映射、PK/自增/ALWAYS 标记与类型覆盖表
         │   ├── JobShareModal.vue            # 480px 作业共享成员管理与 Admin 负责人过户弹窗
         │   ├── SchemaPlanModal.vue          # /api/schema/plan DDL 预览与 409 破坏性变更阻断弹窗
-        │   ├── StageTaskCard.vue            # 分阶段同步表任务行卡片（支持内联只读快照渲染）
-        │   └── TaskConfigDrawer.vue         # 单表元数据探查、源库分组、目标库过滤只读源与只读快照抽屉
+        │   ├── StageTaskCard.vue            # 分阶段同步任务行卡片（含自定义 SQL 徽章悬浮预览与内联只读快照）
+        │   └── TaskConfigDrawer.vue         # 表/自定义 SQL 源端切换、只读 SQL 列结构解析、源库分组、目标过滤只读源与只读快照抽屉
         ├── runs/
         │   └── DiagnosticDrawer.vue         # 8 KB diagnosticExcerpt 等宽日志查看与导出抽屉
         └── users/
@@ -159,16 +159,19 @@ web/
 5. **表单抽屉/弹窗独立实例与防误关护栏**：所有编辑型抽屉与确认弹窗（`DataSourceFormDrawer`、`TaskConfigDrawer`、`SchemaPlanModal`）严禁作为常驻单例跨次复用表单状态，必须由父级按独立会话 key（`v-if` + `:key` + `@after-leave` 销毁）在每次打开时挂载全新实例，并配置 `:mask-closable="false"` 防止点击空白遮罩丢失已填配置；保存成功后需先释放 `saving` 锁再显式关闭抽屉；`SchemaPlanModal` 在 `applying === true` 期间必须通过 `:closable="!applying"`、`:close-on-esc="!applying"` 与 `@update:show` 阻断所有关闭动作。
 
 ### Step 3: 表结构预览与同步作业编排 (`JobsListView` & `JobEditorView`)
-1. **级联元数据加载、竞态防护与水位线防回退保真**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`。切换源数据源或源表时必须清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步清空 `sourceSchema`），并为源/目标表列表与 Schema 探查维护独立递增序号防止慢响应覆盖；目标 Schema 同样配备刷新按钮，确认保存任务时校验至少保留 1 个有效映射列且已纳入列的目标列名非空。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。
-2. **无主键源表防呆护栏**：当探查发现 `!sourceSchema.hasPrimaryKey` 且未配置 `logicalKeyColumns` 时，前端自动锁定 `syncMode = FullOverwrite`，禁用 `IncrementalUpsert` **与** `IncrementalAppend`（对齐后端 `SyncTableTask.ValidateAgainstSourceSchema`）；当选择 `IncrementalAppend` 时标记 `watermarkColumn` 必填。
+1. **级联元数据加载、自定义只读 SQL 列探查、竞态防护与水位线防回退保真**：
+   - **数据表模式 (`sourceKind === 'Table'`)**：选择源数据源 -> 加载表列表 (`GET /api/datasources/{id}/tables`) -> 选择表后加载列详情 (`GET .../schema`)，按大小写不敏感自动填充 `columnMappings`，高亮主键（`PK`）、自增（`AutoInc`）及 Oracle `isIdentityAlways`；
+   - **自定义 SQL 模式 (`sourceKind === 'CustomSql'`)**：在 `TaskConfigDrawer` 源端区块顶部通过分段切换器切换至 `自定义 SQL 查询`（切换时平滑清空旧源 Schema、列映射、逻辑键与水位线），隐藏源 Schema/源表下拉，提供可选查询标识名称（留空自动回退展示 `[SQL] 目标表名`）与 `JetBrains Mono` 等宽 SQL 编辑器；实时调用 `validateCustomQuerySql` 镜像后端只读词法预检（非空、`<= 16384`、首词 `SELECT`/`WITH`、禁 `;`/`#`/`/*!`/未闭合引号注释/写与外带关键字、括号平衡）；点击「解析查询列」调用 `POST /api/datasources/{id}/query/schema`（独立 `querySchemaSeq` 防竞态）填充 `sourceSchemaInfo`、自动匹配目标列生成 `columnMappings` 并记录 `lastParsedQuerySql`，若解析后修改 SQL 则展示琥珀色脏态提示条；只读/Viewer 态等宽只读展示 `sourceQuerySql` 且不发任何实时库请求；
+   - 切换源数据源或源表时必须清空旧 `logicalKeyColumns`、`watermarkColumn` 与 `columnMappings`（换源库同步清空 `sourceSchema`），并为源/目标表列表、表 Schema 与 SQL 列探查维护独立递增序号防止慢响应覆盖；目标 Schema 同样配备刷新按钮，确认保存任务时校验至少保留 1 个有效映射列且已纳入列的目标列名非空。编辑保存作业时，**强制原样回传已有 `task.id` 且提交 `lastWatermarkValue: null`**（本地仅用于 `TaskConfigDrawer` 只读展示），让后端直接继承数据库内最新的实时 `LastWatermarkValue`，防止保存表单意外回退并发运行推进的水位线；仅在用户显式开启 `resetWatermark: true` 并确认后才重置。
+2. **无主键源表 / 自定义 SQL 防呆护栏**：自定义 SQL 结果集默认无物理主键（提示默认全量覆盖，指定逻辑主键列与水位线列后可解锁增量），数据表探查发现 `!sourceSchema.hasPrimaryKey` 且未配置 `logicalKeyColumns` 时同样自动锁定 `syncMode = FullOverwrite`，禁用 `IncrementalUpsert` **与** `IncrementalAppend`（对齐后端 `SyncTableTask.ValidateAgainstSourceSchema`）；当选择 `IncrementalAppend` 时标记 `watermarkColumn` 必填。
 3. **路由切换重置、浏览器默认时区、保存并触发与 404 兜底 (`JobEditorView.vue` & `JobsListView.vue` & `syncPolicies.ts`)**：
    - `JobEditorView` 必须 `watch(jobId, ..., { immediate: true })`（配合递增 `loadSeq`）在切换作业或返回 `/jobs/new` 前完整重置表单/任务/阶段状态；初始 `form.timeZoneId` 与 `resetEditorState()` 统一调用 `getClientDefaultTimeZone()` 读取 Web Client 浏览器 IANA 时区（失败回退 `'UTC'`），时区下拉绑定 `computed(() => buildTimeZoneOptions(form.timeZoneId))` 并开启 `filterable`（自动置顶标注「当前浏览器时区」并动态补入编辑态非常用已保存时区，忠实回显服务端 `detail.timeZoneId`）；
    - 新建态“保存并触发”在 `POST /api/jobs` 成功并水合后、调用 `trigger` 前立即 `router.replace('/jobs/:id/edit')`，若触发失败明确提示“作业已保存，但触发失败”，防止再次保存触发 `409` 重名冲突；
    - 编辑态加载 `404`/异常时记录 `loadError`，展示 `<NEmpty>` 兜底与重试/返回按钮并禁用顶部保存与触发按钮；
    - `JobsListView` 的环境覆盖触发浮层使用受控 `openTriggerPopoverId`，点击任意触发项后立即关闭。
 4. **可配置批次大小 (`BatchSize`)**：提供快捷分段 `1000`、`2000`（默认）、`5000`、`10000` 及自定义数值输入，并展示默认 `32 MiB`（`maxBatchBytes`）双阈值说明。
-5. **分阶段拓扑编排 (`executionStage`)**：以 `StageTaskCard.vue` 按阶段分组列表（Stage 1 并行表 -> Stage 2 并行表）呈现父子表同步先后关系，不引入自由连线画布。
-6. **DDL 预览、应用后重刷与破坏性变更 409 熔断 (`SchemaPlanModal.vue`)**：调用 `POST /api/schema/plan` 借助 `CodeViewer.vue` 展示同构/异构 DDL 与 `effectiveTargetSchema`；`canProceed === true` 且含安全操作时由用户勾选确认后调用 `POST /api/schema/apply`（`allowDestructive: false`），执行成功后立即重新调用 `loadPlan()` 刷新最新结构对比态并通过 `@applied` 联动 `JobEditorView` 刷新已打开 `TaskConfigDrawer` 的目标表缓存；当 `canProceed === false`（含破坏性变更或策略阻断）时红框阻断并禁用自动执行（对齐后端 `409 Conflict` 熔断，无法绕过）。
+5. **分阶段拓扑编排 (`executionStage`)**：以 `StageTaskCard.vue` 按阶段分组列表（Stage 1 并行表 -> Stage 2 并行表）呈现父子表同步先后关系，不引入自由连线画布；自定义 SQL 任务在源名称旁展示蓝色/青色 `SQL` 标签并支持悬浮 `NTooltip` 等宽预览前 300 字符 SQL。
+6. **DDL 预览、应用后重刷与破坏性变更 409 熔断 (`SchemaPlanModal.vue`)**：调用 `POST /api/schema/plan`（支持数据表与 `CustomSql` 透传 `sourceKind`/`sourceQuerySql`）借助 `CodeViewer.vue` 展示同构/异构 DDL 与 `effectiveTargetSchema`；`canProceed === true` 且含安全操作时由用户勾选确认后调用 `POST /api/schema/apply`（`allowDestructive: false`），执行成功后立即重新调用 `loadPlan()` 刷新最新结构对比态并通过 `@applied` 联动 `JobEditorView` 刷新已打开 `TaskConfigDrawer` 的目标表缓存；当 `canProceed === false`（含破坏性变更或策略阻断）时红框阻断并禁用自动执行（对齐后端 `409 Conflict` 熔断，无法绕过）。
 
 ### Step 4: 实时运行监控 (`RunsMonitorView` & `RunDetailView`)
 1. **自适应轮询、卸载防复活与分页防竞态 (`useAdaptivePolling.ts` & `RunsMonitorView.vue`)**：仅当运行状态为 `Queued` 或 `Running` 时每 `2 秒` 串行轮询 `GET /api/runs/{runId}` 并显示 `2s 轮询` 与 `取消运行`（`POST /api/runs/{runId}/cancel`）；进入终态（`Succeeded` / `Failed` / `Cancelled` / `PartiallyFailed`）后立即停止定时器并隐藏轮询标签与取消按钮。`useAdaptivePolling` 必须维护永久 `disposed` 卸载熔断（卸载后 `start()`/`scheduleNext()` 均为无操作），`RunDetailView` 配合递增 `requestSeq` 与卸载守卫丢弃过期在途响应，杜绝轮询复活与 `visibilitychange` 监听泄漏；`RunsMonitorView` 分页/筛选通过递增 `loadSeq` 丢弃过期响应。

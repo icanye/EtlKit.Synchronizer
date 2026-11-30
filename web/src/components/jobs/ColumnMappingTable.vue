@@ -15,8 +15,15 @@ const props = withDefaults(
     sourceColumns?: ColumnSchema[];
     targetColumns?: ColumnSchema[];
     disabled?: boolean;
+    /** 无映射列时的空态提示文案（便于区分数据表与自定义 SQL 模式） */
+    emptyText?: string;
   }>(),
-  { sourceColumns: () => [], targetColumns: () => [], disabled: false },
+  {
+    sourceColumns: () => [],
+    targetColumns: () => [],
+    disabled: false,
+    emptyText: '请先选择源表以自动加载字段映射；若留空则同步全部源列。',
+  },
 );
 
 const emit = defineEmits<{ 'update:modelValue': [value: ColumnMapping[]] }>();
@@ -111,7 +118,7 @@ function formatSourceType(col?: ColumnSchema): string {
     </div>
 
     <div v-if="modelValue.length === 0" class="col-map__empty muted-text">
-      请先选择源表以自动加载字段映射；若留空则同步全部源列。
+      {{ emptyText }}
     </div>
 
     <div v-else class="col-map__scroll">

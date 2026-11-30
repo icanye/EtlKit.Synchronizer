@@ -8,6 +8,7 @@ type Schemas = components['schemas'];
 /* ===================== 领域枚举类型（严格派生自 OpenAPI） ===================== */
 export type DbEngine = Schemas['DbEngine'];
 export type SyncMode = Schemas['SyncMode'];
+export type SyncSourceKind = Schemas['SyncSourceKind'];
 export type SyncRunStatus = Schemas['SyncRunStatus'];
 export type SchemaSyncPolicy = Schemas['SchemaSyncPolicy'];
 export type SchemaDiffType = Schemas['SchemaDiffType'];
@@ -70,6 +71,9 @@ export type TableSummary = Schemas['TableSummary'];
 export type ColumnSchema = Schemas['ColumnSchema'];
 export type TableSchema = Schemas['TableSchema'];
 export type TableSchemaResponse = Schemas['TableSchemaResponse'];
+/** 自定义只读 SQL 列结构探查请求体：从路径契约派生以兼容后端 OpenAPI 重生 */
+export type InspectQuerySchemaRequest =
+  paths['/api/datasources/{id}/query/schema']['post']['requestBody']['content']['application/json'];
 export type ColumnMapping = Schemas['ColumnMapping'];
 export type SchemaDiffItem = Schemas['SchemaDiffItem'];
 export type SchemaPlanRequest = Schemas['SchemaPlanRequest'];

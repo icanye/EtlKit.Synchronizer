@@ -174,6 +174,7 @@ onUnmounted(() => {
         <template v-if="plan">
           <div class="plan-header__engines">
             <EngineBadge :engine="plan.sourceEngine" size="small" compact />
+            <NTag v-if="request?.sourceKind === 'CustomSql'" size="tiny" :bordered="false" type="info" class="mono">SQL</NTag>
             <ArrowRight :size="13" class="muted-text" />
             <EngineBadge :engine="plan.targetEngine" size="small" compact />
           </div>
