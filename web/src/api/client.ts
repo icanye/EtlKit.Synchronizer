@@ -12,6 +12,7 @@ import {
 const AUTH_401_EXEMPT_PATHS = new Set<string>([
   '/api/auth/login',
   '/api/auth/setup',
+  '/api/auth/setup/test-database',
   '/api/auth/change-password',
   '/api/auth/logout',
 ]);

@@ -90,8 +90,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * /api/auth/setup · 首次部署初始化系统管理员账号并自动签发 Bearer 会话令牌
-         * @description 首次部署初始化系统管理员账号并自动签发 Bearer 会话令牌
+         * /api/auth/setup · 首次部署初始化元数据库与系统管理员账号并自动签发 Bearer 会话令牌
+         * @description 首次部署初始化元数据库与系统管理员账号并自动签发 Bearer 会话令牌
          */
         post: {
             parameters: {
@@ -113,6 +113,67 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["AuthLoginResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/setup/test-database": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * /api/auth/setup/test-database · 首次部署初始化前测试平台元数据库连通性与空库状态
+         * @description 首次部署初始化前测试平台元数据库连通性与空库状态
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MetadataDatabaseSetupRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MetadataDatabaseTestResponse"];
                     };
                 };
                 /** @description Bad Request */
@@ -2941,6 +3002,9 @@ export interface components {
             isInitialized?: boolean;
             /** Format: int32 */
             sessionTimeoutHours?: number;
+            metadataProvider?: components["schemas"]["MetadataDbProvider"];
+            isDatabaseConfigured?: boolean;
+            supportedMetadataProviders?: components["schemas"]["MetadataDbProvider"][];
         };
         AuthLoginResponse: {
             accessToken?: string;
@@ -3158,6 +3222,29 @@ export interface components {
             username?: string;
             password?: string;
         };
+        MetadataDatabaseSetupRequest: {
+            provider: components["schemas"]["MetadataDbProvider"];
+            sqliteFilePath?: string | null;
+            host?: string | null;
+            /** Format: int32 */
+            port?: number | null;
+            databaseName?: string | null;
+            username?: string | null;
+            password?: string | null;
+            useSsl?: boolean;
+            trustServerCertificate?: boolean;
+        };
+        MetadataDatabaseTestResponse: {
+            isSuccess?: boolean;
+            provider?: components["schemas"]["MetadataDbProvider"];
+            serverVersion?: string | null;
+            /** Format: int64 */
+            latencyMs?: number;
+            hasExistingUsers?: boolean;
+            errorMessage?: string | null;
+        };
+        /** @enum {unknown} */
+        MetadataDbProvider: "Sqlite" | "Postgres" | "MySql" | "SqlServer" | "Oracle";
         /** @enum {unknown|null} */
         NullableOfCanonicalDataType: "Boolean" | "Int16" | "Int32" | "Int64" | "Int128" | "Float" | "Double" | "Decimal" | "String" | "Bytes" | "DateOnly" | "TimeOnly" | "DateTimeUnspecified" | "DateTimeUtc" | "Guid" | "Json" | null;
         /** @enum {unknown|null} */
@@ -3269,6 +3356,7 @@ export interface components {
             username?: string;
             displayName?: string | null;
             password?: string;
+            database?: components["schemas"]["MetadataDatabaseSetupRequest"] | null;
         };
         SetUserEnabledRequest: {
             isEnabled?: boolean;

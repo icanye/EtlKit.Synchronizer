@@ -147,8 +147,9 @@ flowchart LR
 | | `GET` | `/api/runs/active-count` | — | `useHealthStore` 已认证时按用户可见作业范围拉取精确活跃运行数，驱动侧边栏与顶栏蓝点 |
 | | `GET` | `/api/runs/{runId}` | path `runId` | `RunDetailView` 详情与活跃态 `2s` 串行轮询（含运行级与表级日志） |
 | | `POST` | `/api/runs/{runId}/cancel` | — | `RunsMonitorView` / `RunDetailView` 活跃态取消运行（仅 `Operate`/`Owner`/`Admin` 展示） |
-| 认证 (7) | `GET` | `/api/auth/bootstrap-status` | — | `useAuthStore.ensureSessionChecked()` 首次启动探测是否已初始化管理员 |
-| | `POST` | `/api/auth/setup` | `SetupInitialAdminRequest` | `LoginView` 首次部署创建首个 `Admin` 账号并签发 Token（`201`） |
+| 认证 (8) | `GET` | `/api/auth/bootstrap-status` | — | `useAuthStore.ensureSessionChecked()` 首次启动探测初始化状态、当前平台元数据库类型与支持清单 |
+| | `POST` | `/api/auth/setup/test-database` | `MetadataDatabaseSetupRequest` | `MetadataDbSetupStep` 首次安装向导 Step 1 测试 5 种平台元数据库连通性、版本延迟与空库状态（`hasExistingUsers`） |
+| | `POST` | `/api/auth/setup` | `SetupInitialAdminRequest`（含可选 `database`） | `LoginView` 首次安装向导 Step 2 提交元数据库配置并创建首个 `Admin` 账号，免重启热切换生效并签发 Token（`201`） |
 | | `POST` | `/api/auth/login` | `AuthLoginRequest` | `LoginView` 账号密码登录并签发 Bearer Token（处理 `401` / `429`） |
 | | `POST` | `/api/auth/logout` | — | `AppShell` 退出登录，吊销后端令牌并清空本地环境/数据源缓存与停止健康轮询 |
 | | `GET` | `/api/auth/me` | — | `useAuthStore.ensureSessionChecked()` 校验既有 Token 并恢复当前用户信息与角色 |
@@ -259,10 +260,12 @@ flowchart LR
   - **表级明细表 (`tableLogs`)**：全宽不挤压展示 `Stage`、`源表 → 目标表`、`模式`、`状态`、`重试 (attemptCount)`、`读 / 写行数 (batchesProcessed 悬浮)`、`推进水位线 (newWatermarkValue)`、`自增校准 (autoIncrementReseededTo)`、`诊断` 按钮。
   - **诊断日志抽屉 (`DiagnosticDrawer.vue`, `480px` 全视口遮罩)**：仅展示真实 `errorSummary` 与最多 `8 KB` 的 `diagnosticExcerpt`（`#0F172A` 等宽面板 + `自动换行` / `复制` / `导出 .log`）。
 
-### 5.5 身份认证、行级数据权限、双向作业共享与离职交接 (`LoginView` + `JobShareModal` + `UsersView`)
-- **独立认证页 (`/login`)**：不挂载 `AppShell`，提供浅色/暗黑切换按钮；自动探测 `GET /api/auth/bootstrap-status`：
-  - `isInitialized === false`：展示“首次部署 · 初始化管理员账号”表单（默认用户名 `admin`、显示名称、密码 `>= 8` 位、确认密码），提交后自动登录跳转 `/jobs`；
-  - `isInitialized === true`：展示标准登录表单，支持回车提交，清晰呈现 `401` 凭据/禁用提示与 `429` 登录频控锁定提示；
+### 5.5 身份认证、首次 2 步安装向导、行级数据权限、双向作业共享与离职交接 (`LoginView` + `MetadataDbSetupStep` + `JobShareModal` + `UsersView`)
+- **独立认证与首次 2 步安装向导页 (`/login`)**：不挂载 `AppShell`，提供浅色/暗黑切换按钮；自动探测 `GET /api/auth/bootstrap-status`（同步获取 `metadataProvider`、`isDatabaseConfigured`、`supportedMetadataProviders`）：
+  - `isInitialized === false`（首次部署安装向导）：卡片拓宽至 `560px`（`max-width: min(560px, 94vw)`），顶部以 `NSteps` 引导 2 步流程：
+    - **Step 1（配置元数据库，`MetadataDbSetupStep.vue`）**：提供 `SQLite`（默认内置免部署，默认路径 `App_Data/synchronizer.db`）、`PostgreSQL`（`5432`）、`MySQL`（`3306`）、`SQL Server`（`1433`）与 `Oracle`（`1521`，库名标注「服务名 / PDB」）5 种关系型元数据库切换卡片；切换时若端口未手工修改则自动填充默认端口并清空上次测通结果；严禁裸连接串输入，仅提供结构化字段（SQLite 仅文件路径与 WAL 说明；外部库提供主机、端口、库名/服务名、用户名、密码、`启用 SSL`、`信任自签证书`）；提供「测试连通」（`POST /api/auth/setup/test-database`）展示绿条成功（版本 + 延迟）、琥珀告警（`hasExistingUsers === true` 阻断）或红条失败（脱敏错误）；外部库未测通或存在既有管理员记录时阻断进入下一步；
+    - **Step 2（创建管理员账号）**：顶部展示紧凑的「目标元数据库摘要栏」（引擎徽章 + 路径或 `host:port/db` + 「返回修改」链接），下方填写管理员用户名（默认 `admin`）、显示名称、密码（`>= 8` 位）、确认密码；点击「完成初始化并进入控制台」提交 `POST /api/auth/setup`（含 `database`），后端免重启热切换生效并自动登录跳转 `/jobs`；
+  - `isInitialized === true`（常规登录态）：保持简洁 `420px` 登录卡片，支持回车提交，清晰呈现 `401` 凭据/禁用提示与 `429` 登录频控锁定提示，底部极简展示当前运行元数据库标识（如 `元数据库：SQLite` / `PostgreSQL`）与会话有效期；
   - 后端离线时展示错误提示与“重新检测服务状态”按钮。
 - **强制改密弹窗 (`ChangePasswordModal.vue`)**：当 `authStore.mustChangePassword === true` 时以不可关闭模式（禁遮罩、禁 ESC、禁关闭按钮）强制弹出，修改成功后自动轮换 Bearer Token 并解除限制（同步提供“退出登录”以便切换账号）。
 - **行级权限统一消费 `effectiveAccess` (`Admin` | `Owner` | `Operate` | `ReadOnly`)**：
@@ -319,6 +322,7 @@ web/
     ├── constants/
     │   ├── auth.ts                          # 三角色 RBAC 标签/色系/选项元数据（Admin/Operator/Viewer）
     │   ├── engines.ts                       # 5 库默认端口/Schema/徽章色、参数白/黑名单
+    │   ├── metadataDb.ts                    # 5 种平台元数据库元数据、结构化校验、序列化与摘要格式化
     │   └── syncPolicies.ts                  # SyncMode、SyncSourceKind、SchemaSyncPolicy、Oracle/高精度策略、过滤 SQL 与自定义只读 SQL 词法预检
     ├── utils/
     │   └── feedback.ts                      # 全局 Naive UI message 桥接（供路由守卫与 401 拦截器复用）
@@ -348,7 +352,8 @@ web/
     │   └── UsersView.vue                    # /users 系统用户与三角色权限管理页（仅 Admin）
     └── components/
         ├── auth/
-        │   └── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
+        │   ├── ChangePasswordModal.vue      # 主动修改密码与 mustChangePassword 强制改密不可关闭弹窗
+        │   └── MetadataDbSetupStep.vue      # 首次安装向导 Step 1：5 种平台元数据库切换、结构化表单与连通/空库检测
         ├── common/
         │   ├── CodeViewer.vue               # 等宽 SQL / 日志查看器（换行/复制/导出 .log）
         │   ├── EngineBadge.vue              # 5 库统一引擎徽章
