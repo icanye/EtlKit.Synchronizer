@@ -146,8 +146,9 @@
 | :--- | :--- | :--- |
 | `GET` | `/api/datasources/{id}/tables` | 列出可见数据源下的所有表（他人私有库返 `404`） |
 | `GET` | `/api/datasources/{id}/tables/{tableName}/schema` | 探查可见数据源单表完整列结构、主键顺序、自增属性与当前最大自增值（他人私有库返 `404`） |
-| `POST` | `/api/schema/plan` | 对比源表与目标表 DDL 预演（校验源库 `CanUseAsSource` 与目标库可见性，他人私有返 `404`） |
-| `POST` | `/api/schema/apply` | 在目标库执行经确认的安全建表或增量 `ALTER TABLE` 计划（校验源库 `CanUseAsSource` 与目标库 **`CanUseAsTarget`**，对 `SharedReadOnly` 目标库返 `403`，他人私有返 `404`，破坏性差异返 `409`） |
+| `POST` | `/api/datasources/{id}/query/schema` | 探查可见数据源上自定义只读 SQL 查询结果集的列定义与标准中间类型（零行扫描，请求体 `InspectQuerySchemaRequest { querySql, environmentKey? }`，返回 `TableSchemaResponse`；非法 SQL 返 `400`、`Viewer` 返 `403`、他人私有库返 `404`） |
+| `POST` | `/api/schema/plan` | 对比源表（或 `sourceKind = "CustomSql"` 自定义只读 SQL 结果集）与目标表 DDL 预演（校验源库 `CanUseAsSource` 与目标库可见性，他人私有返 `404`） |
+| `POST` | `/api/schema/apply` | 在目标库执行经确认的安全建表或增量 `ALTER TABLE` 计划（支持 `Table` 与 `CustomSql` 两种源模式；校验源库 `CanUseAsSource` 与目标库 **`CanUseAsTarget`**，对 `SharedReadOnly` 目标库返 `403`，他人私有返 `404`，破坏性差异返 `409`） |
 
 **表结构计划响应示例 (`POST /api/schema/plan`)**：
 ```json
@@ -229,6 +230,8 @@
       "executionStage": 1,
       "isEnabled": true,
       "sourceDataSourceId": "11111111-1111-1111-1111-111111111111",
+      "sourceKind": "Table",
+      "sourceQuerySql": null,
       "sourceSchema": "dbo",
       "sourceTable": "Orders",
       "parameterizedFilterSql": null,
@@ -254,7 +257,7 @@
   ]
 }
 ```
-> 注：更新作业（`POST /api/jobs/{id}/update`）时务必原样回传已有任务的 `id`（且 `resetWatermark: false`），否则后端将视作新任务而无法继承原有的 `lastWatermarkValue`。
+> 注：更新作业（`POST /api/jobs/{id}/update`）时务必原样回传已有任务的 `id`（且 `resetWatermark: false`），否则后端将视作新任务而无法继承原有的 `lastWatermarkValue`。当 `sourceKind` 设为 `"CustomSql"` 时，需提供通过只读安全校验的 `sourceQuerySql`（仅允许单条 `SELECT` / `WITH` 查询，上限 `16384` 字符），`sourceTable` 可留空由后端自动生成 `"[SQL] {targetTable}"` 展示别名。
 
 ---
 

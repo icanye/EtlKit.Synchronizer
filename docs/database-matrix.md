@@ -201,3 +201,28 @@ $$\text{maxRowsPerStatement} = \max\!\left(1,\; \min\!\left(\text{batch.RowCount
 $$\text{maxBytesPerStatement} = \min\!\left(4\text{ MB},\; 0.5 \times \text{max\_allowed\_packet}\right)$$
 
 立即提前封包执行当前子批次，并在同一个 `MySqlTransaction` 内循环直至该 `RowBatch` 全部落盘（`IncrementalUpsert` 自动追加 `ON DUPLICATE KEY UPDATE col = VALUES(col)` / 别名语法）。
+
+---
+
+## 6. 自定义只读 SQL 查询同步 (`SyncSourceKind.CustomSql`) 五库适配规范
+
+当任务配置 `SourceKind = CustomSql` 时，系统通过 `CustomQuerySqlGuard` 词法校验、零行结果集结构探查（`InspectQuerySchemaAsync`）与方言查询包装器（`SqlDialectHelper.BuildCustomQuerySelectSql`）将任意只读 `SELECT` / `WITH` 查询结果集无缝接入既有 `5x5` 管道与目标库建表/写入能力：
+
+### 6.1 五库零行结果集结构探查 (`InspectQuerySchemaAsync`)
+| 数据库引擎 | 零行元数据探查机制 | 特殊方言处理 |
+| :--- | :--- | :--- |
+| **`SqlServer`** | `ExecuteReaderAsync(CommandBehavior.SchemaOnly)` + `GetColumnSchemaAsync` | 剥离用户自定义类型前缀，按 `DataTypeName` + CLR 兜底映射 |
+| **`Postgres`** | `ExecuteReaderAsync(CommandBehavior.SchemaOnly)` + `GetColumnSchemaAsync` | 同时兼容 `format_type`（如 `timestamp with time zone`、`character varying`）与内部 `typname` |
+| **`Oracle`** | `ExecuteReaderAsync(CommandBehavior.SchemaOnly)` + `GetColumnSchemaAsync` | 严禁带尾分号；聚合表达式 `NumericScale = -127` 归零为无固定刻度 `Decimal` |
+| **`MySql`** | 优先 `CommandBehavior.SchemaOnly`，若返回空列则自动回退 `SELECT * FROM (\n{sql}\n) AS \`_etl_meta\` WHERE 1 = 0` | 兼容代理或特定版本 `SchemaOnly` 不下发列定义的场景 |
+| **`Doris`** | 统一执行 `SELECT * FROM (\n{sql}\n) AS \`_etl_meta\` WHERE 1 = 0`（先 `SchemaOnly` 后空列回退） | 规避部分 Doris FE MySQL 协议版本忽略 `SchemaOnly` 截断导致全表扫描，同时兼容 `WITH` CTE |
+
+- 所有引擎统一经 `SqlDialectHelper.BuildSchemaFromDbColumns` 强校验：**至少 1 列、无空列名（未命名表达式需 `AS` 别名）、无大小写重复列名**，并将结果集 `IsPrimaryKey = false`、`IsAutoIncrement = false`、`SourceEngine = engine`。
+- 在 `SchemaSynchronizer` 中，`CustomSql` 任务目标表缺失时**即便源目同引擎也始终走 `GenerateHeterogeneousCreateTableDdlAsync`**，绝不调用 `SHOW CREATE TABLE` 或 `DBMS_METADATA.GET_DDL`。
+
+### 6.2 五库流式查询包装与直通优化 (`BuildCustomQuerySelectSql`)
+1. **零包装直通优化**：当无需外层 `WHERE`（无水位线与 `ParameterizedFilterSql`）、无需外层水位线 `ORDER BY` 且读取列投影与结果集全列顺序及表达式完全一致时，**直接执行规范化后的原 SQL**（零派生表开销，天然保留各库 CTE、窗口函数与顶层 `ORDER BY`）。
+2. **外层过滤/水位线/精度转换包装**：
+   - **Oracle**：派生表别名前**严禁**写 `AS`（`FROM (\n{sql}\n) "_etl_src"`），避免 `ORA-00933`；水位线通过 `:watermark` 配合 `BindByName = true` 绑定。
+   - **MySQL / Doris / PostgreSQL**：使用 `FROM (\n{sql}\n) AS {quotedAlias}` 包装，水位线通过 `@watermark` 绑定。
+   - **SQL Server `WITH` CTE 改写与顶层 `ORDER BY` 防护**：由于 SQL Server 禁止派生表内部嵌套 `WITH` CTE，检测到 `WITH` 开头时通过词法扫描定位括号深度 `0` 的主 `SELECT` 起点，改写为 `WITH <ctes>,\n[_etl_src] AS (\n<finalSelect>\n)\nSELECT <proj> FROM [_etl_src] [WHERE ...] [ORDER BY ...]`；若包装体顶层存在未配合 `TOP`/`OFFSET` 的 `ORDER BY`（窗口函数 `OVER (ORDER BY ...)` 深度 `>= 1` 不受影响），抛出明确中文指引提示移除外层 `ORDER BY`。

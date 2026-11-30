@@ -2,6 +2,7 @@ using System.Data.Common;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Pipeline;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
@@ -69,10 +70,26 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
         string? sourceSchemaName = string.IsNullOrWhiteSpace(task.SourceSchema) ? source.DefaultSchema : task.SourceSchema;
         string? targetSchemaName = ResolveEffectiveTargetSchemaName(target, task.TargetSchema);
 
-        var sourceSchema = preloadedSourceSchema
-            ?? await sourceDialect.InspectTableSchemaAsync(source, sourceSchemaName, task.SourceTable, ct).ConfigureAwait(false)
-            ?? throw new InvalidOperationException(
-                $"源表 '{sourceDialect.FormatTableName(sourceSchemaName, task.SourceTable)}' 不存在，无法制定结构同步计划。");
+        TableSchema sourceSchema;
+        if (preloadedSourceSchema is not null)
+        {
+            sourceSchema = preloadedSourceSchema;
+        }
+        else if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            string validatedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(task.SourceQuerySql);
+            sourceSchema = await sourceDialect
+                .InspectQuerySchemaAsync(source, validatedSql, task.TargetTable, ct)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            sourceSchema = await sourceDialect
+                .InspectTableSchemaAsync(source, sourceSchemaName, task.SourceTable, ct)
+                .ConfigureAwait(false)
+                ?? throw new InvalidOperationException(
+                    $"源表 '{sourceDialect.FormatTableName(sourceSchemaName, task.SourceTable)}' 不存在，无法制定结构同步计划。");
+        }
 
         var desiredTargetSchema = _rowNormalizer.ProjectTargetSchema(sourceSchema, task, target.Engine, targetSchemaName);
         var existingTargetSchema = await targetDialect
@@ -186,7 +203,9 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
     {
         // 当目标表包含自增主键（尤其是 Doris 必须在 CREATE TABLE 阶段写入 AUTO_INCREMENT(max + 1) 初始种子）时，预先查询源表当前最大自增值
         long? autoIncrementSeed = null;
-        if (sourceSchema.AutoIncrementColumn is { } srcAutoCol && desiredTargetSchema.AutoIncrementColumn is not null)
+        if (task.SourceKind != SyncSourceKind.CustomSql &&
+            sourceSchema.AutoIncrementColumn is { } srcAutoCol &&
+            desiredTargetSchema.AutoIncrementColumn is not null)
         {
             long? maxId = await sourceDialect.GetMaxAutoIncrementValueAsync(
                 source,
@@ -201,7 +220,10 @@ public sealed class SchemaSynchronizer : ISchemaSynchronizer
             }
         }
 
-        bool useHomogeneousClone = source.Engine == target.Engine &&
+        // 自定义 SQL 结果集不存在物理源表，即使源库与目标库同属一种引擎也严禁调用 SHOW CREATE TABLE / DBMS_METADATA.GET_DDL，
+        // 必须始终基于推断后的标准中间列结构走 GenerateHeterogeneousCreateTableDdlAsync 生成目标建表 DDL。
+        bool useHomogeneousClone = task.SourceKind != SyncSourceKind.CustomSql &&
+                                   source.Engine == target.Engine &&
                                    !HasCustomColumnProjection(task) &&
                                    (sourceSchema.HasPrimaryKey || task.LogicalKeyColumns.Count == 0);
 

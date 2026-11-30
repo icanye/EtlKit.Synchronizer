@@ -571,6 +571,8 @@ public static class JobEndpoints
                 tracked.ExecutionStage = mapped.ExecutionStage;
                 tracked.IsEnabled = mapped.IsEnabled;
                 tracked.SourceDataSourceId = mapped.SourceDataSourceId;
+                tracked.SourceKind = mapped.SourceKind;
+                tracked.SourceQuerySql = mapped.SourceQuerySql;
                 tracked.SourceSchema = mapped.SourceSchema;
                 tracked.SourceTable = mapped.SourceTable;
                 tracked.ParameterizedFilterSql = mapped.ParameterizedFilterSql;

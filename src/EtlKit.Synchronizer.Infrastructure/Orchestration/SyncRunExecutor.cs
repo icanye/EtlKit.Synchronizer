@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Doris;
 using EtlKit.Synchronizer.Infrastructure.Security;
 using Microsoft.Extensions.DependencyInjection;
@@ -153,11 +154,16 @@ public sealed class SyncRunExecutor
 
         try
         {
-            // 运行期二次安全防线：在任何 SQL 拼接前复用 FilterSqlGuard 校验过滤谓词，防止绕过 API 或历史脏配置注入。
+            // 运行期二次安全防线：在任何 SQL 拼接前复用 FilterSqlGuard 与 CustomQuerySqlGuard 复检过滤谓词及自定义查询，防止绕过 API 或历史脏配置注入。
             string? filterError = FilterSqlGuard.Validate(task.ParameterizedFilterSql);
             if (filterError is not null)
             {
                 throw new ArgumentException(filterError, nameof(task));
+            }
+
+            if (task.SourceKind == SyncSourceKind.CustomSql)
+            {
+                _ = CustomQuerySqlGuard.ValidateReadOnlyQuery(task.SourceQuerySql);
             }
 
             if (!dataSources.TryGetValue(task.SourceDataSourceId, out DataSourceProfile? sourceProfile))

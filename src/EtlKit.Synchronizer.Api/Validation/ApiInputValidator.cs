@@ -3,6 +3,7 @@ using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Infrastructure.Orchestration;
 using EtlKit.Synchronizer.Infrastructure.Security;
 
@@ -299,9 +300,36 @@ public static partial class ApiInputValidator
             return "Both SourceDataSourceId and TargetDataSourceId must be specified.";
         }
 
-        if (string.IsNullOrWhiteSpace(request.SourceTable) || string.IsNullOrWhiteSpace(request.TargetTable))
+        if (!Enum.IsDefined(request.SourceKind))
         {
-            return "SourceTable and TargetTable are required.";
+            return $"Invalid SourceKind value '{request.SourceKind}'.";
+        }
+
+        if (string.IsNullOrWhiteSpace(request.TargetTable))
+        {
+            return "TargetTable is required.";
+        }
+
+        string sourceLabel;
+        if (request.SourceKind == SyncSourceKind.CustomSql)
+        {
+            if (!CustomQuerySqlGuard.TryValidateReadOnlyQuery(request.SourceQuerySql, out _, out string? sqlError))
+            {
+                return sqlError;
+            }
+
+            sourceLabel = string.IsNullOrWhiteSpace(request.SourceTable)
+                ? $"[SQL] {request.TargetTable.Trim()}"
+                : request.SourceTable.Trim();
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(request.SourceTable))
+            {
+                return "SourceTable and TargetTable are required.";
+            }
+
+            sourceLabel = request.SourceTable.Trim();
         }
 
         string? enumError = ValidateSyncTaskEnums(
@@ -314,13 +342,13 @@ public static partial class ApiInputValidator
             return enumError;
         }
 
-        string? logicalKeyError = ValidateLogicalKeyColumns(request.LogicalKeyColumns, request.SourceTable);
+        string? logicalKeyError = ValidateLogicalKeyColumns(request.LogicalKeyColumns, sourceLabel);
         if (logicalKeyError is not null)
         {
             return logicalKeyError;
         }
 
-        return ValidateColumnMappings(request.ColumnMappings, request.SourceTable);
+        return ValidateColumnMappings(request.ColumnMappings, sourceLabel);
     }
 
     /// <summary>
@@ -451,9 +479,40 @@ public static partial class ApiInputValidator
             return "Both SourceDataSourceId and TargetDataSourceId must be specified.";
         }
 
-        if (string.IsNullOrWhiteSpace(task.SourceTable) || string.IsNullOrWhiteSpace(task.TargetTable))
+        if (!Enum.IsDefined(task.SourceKind))
         {
-            return "Both SourceTable and TargetTable must not be empty.";
+            return $"Invalid SourceKind value '{task.SourceKind}'.";
+        }
+
+        if (string.IsNullOrWhiteSpace(task.TargetTable))
+        {
+            return "TargetTable must not be empty.";
+        }
+
+        string sourceLabel;
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            if (!CustomQuerySqlGuard.TryValidateReadOnlyQuery(task.SourceQuerySql, out _, out string? sqlError))
+            {
+                return sqlError;
+            }
+
+            sourceLabel = string.IsNullOrWhiteSpace(task.SourceTable)
+                ? $"[SQL] {task.TargetTable.Trim()}"
+                : task.SourceTable.Trim();
+            if (sourceLabel.Length > 256)
+            {
+                return "SourceTable display alias must not exceed 256 characters.";
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(task.SourceTable))
+            {
+                return "Both SourceTable and TargetTable must not be empty.";
+            }
+
+            sourceLabel = task.SourceTable.Trim();
         }
 
         string? enumError = ValidateSyncTaskEnums(
@@ -468,26 +527,26 @@ public static partial class ApiInputValidator
 
         if (task.BatchSize <= 0)
         {
-            return $"BatchSize must be positive for table '{task.SourceTable}'.";
+            return $"BatchSize must be positive for table '{sourceLabel}'.";
         }
 
         if (task.MaxBatchBytes <= 0)
         {
-            return $"MaxBatchBytes must be positive for table '{task.SourceTable}'.";
+            return $"MaxBatchBytes must be positive for table '{sourceLabel}'.";
         }
 
         if (task.SyncMode == SyncMode.IncrementalAppend && string.IsNullOrWhiteSpace(task.WatermarkColumn))
         {
-            return $"Table '{task.SourceTable}' uses IncrementalAppend mode and must specify a WatermarkColumn.";
+            return $"Table '{sourceLabel}' uses IncrementalAppend mode and must specify a WatermarkColumn.";
         }
 
-        string? logicalKeyError = ValidateLogicalKeyColumns(task.LogicalKeyColumns, task.SourceTable);
+        string? logicalKeyError = ValidateLogicalKeyColumns(task.LogicalKeyColumns, sourceLabel);
         if (logicalKeyError is not null)
         {
             return logicalKeyError;
         }
 
-        string? mappingError = ValidateColumnMappings(task.ColumnMappings, task.SourceTable);
+        string? mappingError = ValidateColumnMappings(task.ColumnMappings, sourceLabel);
         if (mappingError is not null)
         {
             return mappingError;

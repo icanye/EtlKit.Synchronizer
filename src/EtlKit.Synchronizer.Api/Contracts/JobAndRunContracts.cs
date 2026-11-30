@@ -90,12 +90,22 @@ public sealed class UpsertSyncTableTaskRequest
     public Guid SourceDataSourceId { get; init; }
 
     /// <summary>
-    /// 可选源表 Schema。
+    /// 源数据提取类型（默认 <see cref="SyncSourceKind.Table"/> 物理源表；设为 <see cref="SyncSourceKind.CustomSql"/> 时从只读 SQL 结果集同步）。
+    /// </summary>
+    public SyncSourceKind SourceKind { get; init; } = SyncSourceKind.Table;
+
+    /// <summary>
+    /// 自定义只读 SQL 查询语句（当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时必填，仅允许单条 <c>SELECT</c>/<c>WITH</c> 只读查询）。
+    /// </summary>
+    public string? SourceQuerySql { get; init; }
+
+    /// <summary>
+    /// 可选源表 Schema（自定义 SQL 模式下忽略）。
     /// </summary>
     public string? SourceSchema { get; init; }
 
     /// <summary>
-    /// 源表名称。
+    /// 源表名称（物理表模式必填；自定义 SQL 模式下留空时后端自动生成 <c>[SQL] 目标表名</c> 作为展示别名）。
     /// </summary>
     public string SourceTable { get; init; } = string.Empty;
 
@@ -385,10 +395,16 @@ public sealed class SyncTableTaskResponse
     /// <summary>源数据源引擎类型只读快照。</summary>
     public DbEngine? SourceEngine { get; init; }
 
+    /// <summary>源数据提取类型（物理表或自定义只读 SQL）。</summary>
+    public SyncSourceKind SourceKind { get; init; } = SyncSourceKind.Table;
+
+    /// <summary>当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时配置的自定义只读查询 SQL。</summary>
+    public string? SourceQuerySql { get; init; }
+
     /// <summary>可选源表 Schema 覆盖值。</summary>
     public string? SourceSchema { get; init; }
 
-    /// <summary>未加引号的源表名。</summary>
+    /// <summary>未加引号的源表名；自定义 SQL 模式下为展示别名。</summary>
     public string SourceTable { get; init; } = string.Empty;
 
     /// <summary>可选附加 <c>WHERE</c> 过滤条件片段。</summary>

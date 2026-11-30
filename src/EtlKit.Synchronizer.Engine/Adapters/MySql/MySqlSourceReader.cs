@@ -139,6 +139,28 @@ public sealed class MySqlSourceReader : IDbSourceReader
                 : quoted;
         }
 
+        var cmd = new MySqlCommand { Connection = conn, CommandTimeout = source.EffectiveCommandTimeoutSeconds };
+
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            cmd.CommandText = SqlDialectHelper.BuildCustomQuerySelectSql(
+                DbEngine.MySql,
+                task.SourceQuerySql ?? string.Empty,
+                projections,
+                QuoteMySqlIdentifier,
+                task,
+                sourceSchema,
+                "@watermark",
+                out object? watermarkValue);
+
+            if (watermarkValue is not null)
+            {
+                cmd.Parameters.AddWithValue("@watermark", CoerceParsedWatermarkParameter(watermarkValue));
+            }
+
+            return cmd;
+        }
+
         string effectiveDb = !string.IsNullOrWhiteSpace(task.SourceSchema)
             ? task.SourceSchema
             : (!string.IsNullOrWhiteSpace(sourceSchema.SchemaName) ? sourceSchema.SchemaName : source.DatabaseName);
@@ -149,7 +171,6 @@ public sealed class MySqlSourceReader : IDbSourceReader
         var sql = new StringBuilder();
         sql.Append("SELECT ").Append(string.Join(", ", projections)).Append(" FROM ").Append(formattedTable);
 
-        var cmd = new MySqlCommand { Connection = conn, CommandTimeout = source.EffectiveCommandTimeoutSeconds };
         var predicates = new List<string>(2);
 
         if (SqlDialectHelper.ValidateParameterizedFilterSql(task.ParameterizedFilterSql) is { } safeFilter)
@@ -206,7 +227,7 @@ public sealed class MySqlSourceReader : IDbSourceReader
     {
         if (task.ColumnMappings.Count == 0)
         {
-            return sourceSchema.Columns;
+            return sourceSchema.Columns.OrderBy(c => c.Ordinal).ToList();
         }
 
         var colMap = sourceSchema.Columns.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
@@ -237,16 +258,16 @@ public sealed class MySqlSourceReader : IDbSourceReader
         return selected;
     }
 
-    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType)
-    {
-        object parsed = SqlDialectHelper.ParseWatermarkValue(rawValue, canonicalType);
-        return parsed switch
+    private static object CoerceWatermarkParameter(string rawValue, CanonicalDataType canonicalType) =>
+        CoerceParsedWatermarkParameter(SqlDialectHelper.ParseWatermarkValue(rawValue, canonicalType));
+
+    private static object CoerceParsedWatermarkParameter(object parsed) =>
+        parsed switch
         {
             DateTimeOffset dto => dto.UtcDateTime,
             Int128 i128 => i128.ToString(CultureInfo.InvariantCulture),
             _ => parsed
         };
-    }
 
     private static string QuoteMySqlIdentifier(string identifier)
     {

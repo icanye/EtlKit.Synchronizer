@@ -58,23 +58,43 @@ public sealed class SqlServerSourceReader : IDbSourceReader
         ArgumentNullException.ThrowIfNull(sourceSchema);
 
         var selectedColumns = SqlDialectHelper.ResolveSourceReadColumns(task, sourceSchema);
-        string effectiveSchema = string.IsNullOrWhiteSpace(task.SourceSchema)
-            ? (string.IsNullOrWhiteSpace(source.DefaultSchema) ? (sourceSchema.SchemaName ?? "dbo") : source.DefaultSchema)
-            : task.SourceSchema;
-
-        string qualifiedTable = $"{SqlServerSchemaProvider.QuoteSqlServerIdentifier(effectiveSchema)}.{SqlServerSchemaProvider.QuoteSqlServerIdentifier(sourceSchema.TableName)}";
         var projectedCols = selectedColumns
             .Select(c => SqlServerSchemaProvider.QuoteSqlServerIdentifier(c.Name))
             .ToList();
 
-        string selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
-            qualifiedTable,
-            projectedCols,
-            SqlServerSchemaProvider.QuoteSqlServerIdentifier,
-            task,
-            sourceSchema,
-            "@watermark",
-            out object? watermarkValue);
+        string selectSql;
+        object? watermarkValue;
+        string sourceLabel;
+        if (task.SourceKind == SyncSourceKind.CustomSql)
+        {
+            sourceLabel = string.IsNullOrWhiteSpace(task.SourceTable) ? $"[SQL] {task.TargetTable}" : task.SourceTable;
+            selectSql = SqlDialectHelper.BuildCustomQuerySelectSql(
+                DbEngine.SqlServer,
+                task.SourceQuerySql ?? string.Empty,
+                projectedCols,
+                SqlServerSchemaProvider.QuoteSqlServerIdentifier,
+                task,
+                sourceSchema,
+                "@watermark",
+                out watermarkValue);
+        }
+        else
+        {
+            string effectiveSchema = string.IsNullOrWhiteSpace(task.SourceSchema)
+                ? (string.IsNullOrWhiteSpace(source.DefaultSchema) ? (sourceSchema.SchemaName ?? "dbo") : source.DefaultSchema)
+                : task.SourceSchema;
+
+            string qualifiedTable = $"{SqlServerSchemaProvider.QuoteSqlServerIdentifier(effectiveSchema)}.{SqlServerSchemaProvider.QuoteSqlServerIdentifier(sourceSchema.TableName)}";
+            sourceLabel = qualifiedTable;
+            selectSql = SqlDialectHelper.BuildParameterizedSelectSql(
+                qualifiedTable,
+                projectedCols,
+                SqlServerSchemaProvider.QuoteSqlServerIdentifier,
+                task,
+                sourceSchema,
+                "@watermark",
+                out watermarkValue);
+        }
 
         int effectiveBatchSize = task.BatchSize > 0 ? task.BatchSize : source.EffectiveBatchSize;
 
@@ -93,7 +113,7 @@ public sealed class SqlServerSourceReader : IDbSourceReader
             BindWatermarkParameter(cmd, watermarkValue, wmCol);
         }
 
-        _logger.LogDebug("开始流式读取 SQL Server 源表 {Table}, BatchSize={BatchSize}", qualifiedTable, effectiveBatchSize);
+        _logger.LogDebug("开始流式读取 SQL Server 源 {Source}, BatchSize={BatchSize}", sourceLabel, effectiveBatchSize);
 
         await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
         await foreach (var batch in SqlDialectHelper.PackReaderBatchesAsync(

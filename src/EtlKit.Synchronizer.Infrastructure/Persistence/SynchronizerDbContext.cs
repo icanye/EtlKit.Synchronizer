@@ -1,3 +1,4 @@
+using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using Microsoft.EntityFrameworkCore;
 
@@ -164,6 +165,12 @@ public sealed class SynchronizerDbContext : DbContext
         entity.HasIndex(x => x.SourceDataSourceId);
         entity.HasIndex(x => x.TargetDataSourceId);
 
+        entity.Property(x => x.SourceKind)
+            .HasConversion<string>()
+            .IsRequired()
+            .HasMaxLength(32)
+            .HasDefaultValue(SyncSourceKind.Table);
+        entity.Property(x => x.SourceQuerySql).HasMaxLength(16384);
         entity.Property(x => x.SourceSchema).HasMaxLength(128);
         entity.Property(x => x.SourceTable).IsRequired().HasMaxLength(256);
         entity.Property(x => x.ParameterizedFilterSql).HasMaxLength(2048);

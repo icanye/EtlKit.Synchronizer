@@ -1,9 +1,12 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
@@ -244,6 +247,77 @@ public sealed class SqlServerSchemaProvider : IDbDialectSchemaProvider
         return columns.Count == 0
             ? null
             : new TableSchema { Engine = DbEngine.SqlServer, SchemaName = actualSchema ?? effectiveSchema, TableName = actualTable ?? tableName, Columns = columns };
+    }
+
+    /// <summary>在不扫描表数据的前提下，通过 <see cref="CommandBehavior.SchemaOnly"/> 探查 SQL Server 自定义查询的结果集列结构。</summary>
+    public async Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        string normalizedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(querySql);
+
+        await using var conn = new SqlConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new SqlCommand(normalizedSql, conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        };
+
+        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SchemaOnly, ct).ConfigureAwait(false);
+        var dbColumns = await reader.GetColumnSchemaAsync(ct).ConfigureAwait(false);
+
+        return SqlDialectHelper.BuildSchemaFromDbColumns(
+            DbEngine.SqlServer,
+            dbColumns.ToList(),
+            virtualTableName ?? "custom_query",
+            MapDbColumnToSchema);
+    }
+
+    private static ColumnSchema MapDbColumnToSchema(DbColumn col)
+    {
+        string rawType = (col.DataTypeName ?? string.Empty).Trim().ToLowerInvariant();
+        int dotIdx = rawType.LastIndexOf('.');
+        string baseType = dotIdx >= 0 ? rawType[(dotIdx + 1)..] : rawType;
+        int parenIdx = baseType.IndexOf('(');
+        if (parenIdx >= 0)
+        {
+            baseType = baseType[..parenIdx].Trim();
+        }
+
+        CanonicalDataType canonical = string.IsNullOrWhiteSpace(baseType)
+            ? SqlDialectHelper.MapClrTypeToCanonicalType(col.DataType)
+            : MapToCanonicalType(baseType);
+
+        int? maxLength = null;
+        if (canonical is CanonicalDataType.String or CanonicalDataType.Bytes or CanonicalDataType.Json)
+        {
+            maxLength = col.ColumnSize switch
+            {
+                null => null,
+                <= 0 or >= 1_000_000 => -1,
+                var v => v
+            };
+        }
+
+        int? precision = col.NumericPrecision is > 0 ? col.NumericPrecision : null;
+        int? scale = col.NumericScale is >= 0 && col.NumericScale != 255 ? col.NumericScale : null;
+        string nativeType = string.IsNullOrWhiteSpace(baseType)
+            ? canonical.ToString().ToLowerInvariant()
+            : FormatSqlServerNativeType(baseType, maxLength, (byte)Math.Clamp(precision ?? 0, 0, 255), (byte)Math.Clamp(scale ?? 0, 0, 255));
+
+        return new ColumnSchema
+        {
+            Name = col.ColumnName ?? string.Empty,
+            NativeType = nativeType,
+            CanonicalType = canonical,
+            MaxLength = maxLength,
+            Precision = precision,
+            Scale = scale,
+            IsNullable = col.AllowDBNull ?? true
+        };
     }
 
     /// <summary>查询自增列当前最大值（空表返回 <see langword="null"/>，存在 <c>0</c> 值时精确返回 <c>0</c>）。</summary>

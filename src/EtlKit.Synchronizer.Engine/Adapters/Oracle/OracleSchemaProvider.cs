@@ -1,3 +1,5 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -5,6 +7,7 @@ using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using Oracle.ManagedDataAccess.Client;
@@ -232,6 +235,98 @@ public sealed partial class OracleSchemaProvider : IDbDialectSchemaProvider
         }
 
         return await QueryTableColumnsAsync(conn, owner, tableName, exactMatch: false, connection.EffectiveCommandTimeoutSeconds, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>在不扫描业务行的前提下，通过 <see cref="CommandBehavior.SchemaOnly"/> 探查 Oracle 自定义查询结果集的列元数据。</summary>
+    public async Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        string normalizedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(querySql);
+
+        await using var conn = new OracleConnection(_connectionStringGuard.BuildSafeConnectionString(connection));
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        // ODP.NET 执行单条 SQL 严禁带末尾分号（CustomQuerySqlGuard 已剥离），SchemaOnly 仅解析游标元数据不拉取数据行。
+        await using var cmd = new OracleCommand(normalizedSql, conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        };
+
+        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SchemaOnly, ct).ConfigureAwait(false);
+        var dbColumns = await reader.GetColumnSchemaAsync(ct).ConfigureAwait(false);
+
+        return SqlDialectHelper.BuildSchemaFromDbColumns(
+            DbEngine.Oracle,
+            dbColumns.ToList(),
+            virtualTableName ?? "custom_query",
+            MapDbColumnToSchema);
+    }
+
+    private static ColumnSchema MapDbColumnToSchema(DbColumn col)
+    {
+        string rawType = (col.DataTypeName ?? string.Empty).Trim().ToUpperInvariant();
+        int? precision = col.NumericPrecision is > 0 and <= 38 ? col.NumericPrecision : null;
+        // ODP.NET 对聚合/无刻度 NUMBER 表达式常返回 NumericScale = -127，此时视为无固定小数位交由 Decimal 承载。
+        int? scale = col.NumericScale is >= 0 and <= 38 ? col.NumericScale : null;
+        CanonicalDataType canonical = MapOracleQueryTypeToCanonical(rawType, precision, scale, col.DataType);
+
+        int? maxLength = null;
+        if (canonical is CanonicalDataType.String or CanonicalDataType.Bytes or CanonicalDataType.Json)
+        {
+            maxLength = col.ColumnSize switch
+            {
+                null or <= 0 or >= 1_000_000 => null,
+                var v => v
+            };
+        }
+
+        string nativeType = string.IsNullOrWhiteSpace(rawType)
+            ? canonical.ToString().ToUpperInvariant()
+            : FormatOracleNativeType(rawType, maxLength, precision, scale);
+
+        return new ColumnSchema
+        {
+            Name = col.ColumnName ?? string.Empty,
+            NativeType = nativeType,
+            CanonicalType = canonical,
+            MaxLength = maxLength,
+            Precision = precision,
+            Scale = scale,
+            IsNullable = col.AllowDBNull ?? true
+        };
+    }
+
+    private static CanonicalDataType MapOracleQueryTypeToCanonical(
+        string rawType,
+        int? precision,
+        int? scale,
+        Type? clrType)
+    {
+        if (string.IsNullOrWhiteSpace(rawType))
+        {
+            return SqlDialectHelper.MapClrTypeToCanonicalType(clrType);
+        }
+
+        return rawType switch
+        {
+            "INT16" => CanonicalDataType.Int16,
+            "INT32" => CanonicalDataType.Int32,
+            "INT64" => CanonicalDataType.Int64,
+            "SINGLE" or "BINARYFLOAT" or "BINARY_FLOAT" => CanonicalDataType.Float,
+            "DOUBLE" or "BINARYDOUBLE" or "BINARY_DOUBLE" or "FLOAT" => CanonicalDataType.Double,
+            "DECIMAL" or "NUMBER" => MapOracleToCanonicalType("NUMBER", precision, scale),
+            "TIMESTAMPTZ" or "TIMESTAMPLTZ" => CanonicalDataType.DateTimeUtc,
+            "TIMESTAMP" or "DATE" => CanonicalDataType.DateTimeUnspecified,
+            "RAW" or "BLOB" or "LONG RAW" or "BFILE" => CanonicalDataType.Bytes,
+            "JSON" => CanonicalDataType.Json,
+            _ when rawType.Contains("TIME ZONE", StringComparison.OrdinalIgnoreCase) => CanonicalDataType.DateTimeUtc,
+            _ when rawType.StartsWith("TIMESTAMP", StringComparison.OrdinalIgnoreCase) => CanonicalDataType.DateTimeUnspecified,
+            "VARCHAR2" or "NVARCHAR2" or "CHAR" or "NCHAR" or "CLOB" or "NCLOB" or "LONG" or "XMLTYPE" => CanonicalDataType.String,
+            _ => SqlDialectHelper.MapClrTypeToCanonicalType(clrType)
+        };
     }
 
     internal static string BuildInspectTableColumnsSql(bool exactMatch) => exactMatch

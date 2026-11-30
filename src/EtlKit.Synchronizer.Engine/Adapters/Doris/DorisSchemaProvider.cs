@@ -1,3 +1,5 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -5,6 +7,7 @@ using System.Text.RegularExpressions;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Engine.Adapters.Common;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
@@ -333,6 +336,93 @@ public sealed class DorisSchemaProvider : IDbDialectSchemaProvider
             Comment = string.IsNullOrWhiteSpace(tableComment) ? null : tableComment,
             Columns = columns,
             NativeCreateTableDdl = nativeDdl
+        };
+    }
+
+    /// <summary>
+    /// 探查 Apache Doris 自定义只读 SQL 查询结果集的列结构：
+    /// 由于 Doris FE MySQL 协议部分版本不支持直接对原查询应用 <see cref="CommandBehavior.SchemaOnly"/> 截断，
+    /// 统一包装为 <c>SELECT * FROM (...) AS `_etl_meta` WHERE 1 = 0</c>（同时兼容 CTE）以保证严格零行扫描并提取列元数据。
+    /// </summary>
+    public async Task<TableSchema> InspectQuerySchemaAsync(
+        ResolvedConnectionContext connection,
+        string querySql,
+        string? virtualTableName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        string normalizedSql = CustomQuerySqlGuard.ValidateReadOnlyQuery(querySql);
+
+        string connStr = _connectionStringGuard.BuildSafeConnectionString(connection);
+        await using var conn = new MySqlConnection(connStr);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        string zeroRowMetaSql = $"SELECT * FROM (\n{normalizedSql}\n) AS `_etl_meta` WHERE 1 = 0";
+        IReadOnlyList<DbColumn> dbColumns;
+
+        await using (var cmd = new MySqlCommand(zeroRowMetaSql, conn)
+        {
+            CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+        })
+        await using (var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SchemaOnly, ct).ConfigureAwait(false))
+        {
+            dbColumns = (await reader.GetColumnSchemaAsync(ct).ConfigureAwait(false)).ToList();
+        }
+
+        if (dbColumns.Count == 0)
+        {
+            // 若个别 Doris FE 版本在 SchemaOnly 行为下未下发列定义，以普通零行模式再执行一次相同 WHERE 1 = 0 查询。
+            await using var fallbackCmd = new MySqlCommand(zeroRowMetaSql, conn)
+            {
+                CommandTimeout = connection.EffectiveCommandTimeoutSeconds
+            };
+            await using var fallbackReader = await fallbackCmd.ExecuteReaderAsync(CommandBehavior.Default, ct).ConfigureAwait(false);
+            dbColumns = (await fallbackReader.GetColumnSchemaAsync(ct).ConfigureAwait(false)).ToList();
+        }
+
+        return SqlDialectHelper.BuildSchemaFromDbColumns(
+            DbEngine.Doris,
+            dbColumns,
+            virtualTableName ?? "custom_query",
+            MapDbColumnToSchema);
+    }
+
+    private static ColumnSchema MapDbColumnToSchema(DbColumn col)
+    {
+        string columnType = (col.DataTypeName ?? string.Empty).Trim();
+        int sepIdx = columnType.IndexOfAny(['(', ' ']);
+        string baseDataType = sepIdx > 0 ? columnType[..sepIdx] : columnType;
+
+        CanonicalDataType canonical = string.IsNullOrWhiteSpace(baseDataType)
+            ? SqlDialectHelper.MapClrTypeToCanonicalType(col.DataType)
+            : MapDorisToCanonical(baseDataType, columnType);
+
+        int? maxLength = null;
+        if (canonical is CanonicalDataType.String or CanonicalDataType.Bytes or CanonicalDataType.Json)
+        {
+            maxLength = baseDataType.Equals("string", StringComparison.OrdinalIgnoreCase) ||
+                        baseDataType.Equals("text", StringComparison.OrdinalIgnoreCase)
+                ? -1
+                : col.ColumnSize switch
+                {
+                    null or <= 0 => null,
+                    >= 65_533 => -1,
+                    var v => v
+                };
+        }
+
+        int? precision = col.NumericPrecision is > 0 ? col.NumericPrecision : null;
+        int? scale = col.NumericScale is >= 0 and <= 38 ? col.NumericScale : null;
+
+        return new ColumnSchema
+        {
+            Name = col.ColumnName ?? string.Empty,
+            NativeType = string.IsNullOrWhiteSpace(columnType) ? canonical.ToString().ToLowerInvariant() : columnType,
+            CanonicalType = canonical,
+            MaxLength = maxLength,
+            Precision = precision,
+            Scale = scale,
+            IsNullable = col.AllowDBNull ?? true
         };
     }
 

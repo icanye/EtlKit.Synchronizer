@@ -1,4 +1,5 @@
 using EtlKit.Synchronizer.Core.Enums;
+using EtlKit.Synchronizer.Core.Security;
 
 namespace EtlKit.Synchronizer.Core.Models;
 
@@ -80,10 +81,16 @@ public sealed class SyncTableTask
     /// <summary>源数据源 <see cref="DataSourceProfile.Id"/>。</summary>
     public Guid SourceDataSourceId { get; set; }
 
-    /// <summary>可选源表 Schema 覆盖值（为空时回退使用数据源默认 Schema）。</summary>
+    /// <summary>源数据提取类型（默认 <see cref="SyncSourceKind.Table"/> 物理源表；设为 <see cref="SyncSourceKind.CustomSql"/> 时从只读 SQL 结果集同步）。</summary>
+    public SyncSourceKind SourceKind { get; set; } = SyncSourceKind.Table;
+
+    /// <summary>当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时执行的自定义只读查询 SQL（以 <c>SELECT</c> 或 <c>WITH</c> 开头）。</summary>
+    public string? SourceQuerySql { get; set; }
+
+    /// <summary>可选源表 Schema 覆盖值（为空时回退使用数据源默认 Schema；自定义 SQL 模式下忽略）。</summary>
     public string? SourceSchema { get; set; }
 
-    /// <summary>未加引号的源表名。</summary>
+    /// <summary>未加引号的源表名；当 <see cref="SourceKind"/> 为 <see cref="SyncSourceKind.CustomSql"/> 时作为运行日志与列表展示别名（如 <c>[SQL] target_table</c>）。</summary>
     public string SourceTable { get; set; } = string.Empty;
 
     /// <summary>
@@ -153,7 +160,13 @@ public sealed class SyncTableTask
             errors.Add($"MaxBatchBytes 必须大于 0（当前值：{MaxBatchBytes}）。");
         }
 
-        // 数据一致性硬性护栏：无物理主键且未指定逻辑键的源表无法安全去重，若放行增量或重试会导致目标端产生无法清理的重复脏数据，故强制限定为 FullOverwrite
+        if (SourceKind == SyncSourceKind.CustomSql &&
+            !CustomQuerySqlGuard.TryValidateReadOnlyQuery(SourceQuerySql, out _, out string? queryError))
+        {
+            errors.Add(queryError ?? "CustomSql 模式必须提供合法的只读查询 SQL。");
+        }
+
+        // 数据一致性硬性护栏：无物理主键且未指定逻辑键的源表/自定义查询结果集无法安全去重，若放行增量或重试会导致目标端产生无法清理的重复脏数据，故强制限定为 FullOverwrite
         bool hasEffectiveKeys = sourceSchema.HasPrimaryKey || LogicalKeyColumns.Count > 0;
         if (!hasEffectiveKeys && SyncMode != SyncMode.FullOverwrite)
         {
@@ -167,7 +180,7 @@ public sealed class SyncTableTask
             errors.Add($"{nameof(SyncMode.IncrementalAppend)} 增量追加模式必须指定 WatermarkColumn 水位线列。");
         }
 
-        // 预先核对水位线列与逻辑主键列真实存在于源表元数据中，避免运行期动态拼接 SQL 时失败或引入非法列名
+        // 预先核对水位线列、逻辑主键列与列映射真实存在于源元数据中，避免运行期动态拼接 SQL 时失败或引入非法列名
         if (!string.IsNullOrWhiteSpace(WatermarkColumn) &&
             !sourceSchema.Columns.Any(c => string.Equals(c.Name, WatermarkColumn, StringComparison.OrdinalIgnoreCase)))
         {
@@ -179,6 +192,14 @@ public sealed class SyncTableTask
             if (!sourceSchema.Columns.Any(c => string.Equals(c.Name, keyCol, StringComparison.OrdinalIgnoreCase)))
             {
                 errors.Add($"配置的 LogicalKeyColumn '{keyCol}' 在源表 '{sourceSchema.TableName}' 中不存在。");
+            }
+        }
+
+        foreach (var mapping in ColumnMappings.Where(m => m.IsIncluded))
+        {
+            if (!sourceSchema.Columns.Any(c => string.Equals(c.Name, mapping.SourceColumn, StringComparison.OrdinalIgnoreCase)))
+            {
+                errors.Add($"列映射配置的源列 '{mapping.SourceColumn}' 在源表 '{sourceSchema.TableName}' 中不存在。");
             }
         }
 

@@ -3,6 +3,7 @@ using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
+using EtlKit.Synchronizer.Core.Security;
 using EtlKit.Synchronizer.Infrastructure.Orchestration;
 
 namespace EtlKit.Synchronizer.Api.Mapping;
@@ -243,9 +244,15 @@ public static class ApiDtoMapper
     {
         ArgumentNullException.ThrowIfNull(req);
 
-        string sourceTable = (req.SourceTable ?? string.Empty).Trim();
         string targetTable = (req.TargetTable ?? string.Empty).Trim();
-        string? sourceSchema = TrimOrNull(req.SourceSchema);
+        bool isCustomSql = req.SourceKind == SyncSourceKind.CustomSql;
+        string? normalizedQuerySql = isCustomSql && !string.IsNullOrWhiteSpace(req.SourceQuerySql)
+            ? CustomQuerySqlGuard.ValidateReadOnlyQuery(req.SourceQuerySql)
+            : null;
+        string sourceTable = isCustomSql
+            ? (string.IsNullOrWhiteSpace(req.SourceTable) ? $"[SQL] {targetTable}" : req.SourceTable.Trim())
+            : (req.SourceTable ?? string.Empty).Trim();
+        string? sourceSchema = isCustomSql ? null : TrimOrNull(req.SourceSchema);
         string? targetSchema = TrimOrNull(req.TargetSchema);
         string? watermarkColumn = TrimOrNull(req.WatermarkColumn);
 
@@ -257,8 +264,9 @@ public static class ApiDtoMapper
 
         if (allowPreserveExistingId && matchedExisting is null && existingTasks is not null)
         {
-            // 兜底匹配必须同时核对 SourceSchema 与 TargetSchema，避免同表名跨 Schema 串用其他任务的历史水位线。
+            // 兜底匹配必须同时核对 SourceKind、SourceSchema 与 TargetSchema，避免同表名跨模式或跨 Schema 串用其他任务的历史水位线。
             matchedExisting = existingTasks.FirstOrDefault(t =>
+                t.SourceKind == req.SourceKind &&
                 t.SourceDataSourceId == req.SourceDataSourceId &&
                 t.TargetDataSourceId == req.TargetDataSourceId &&
                 string.Equals(TrimOrNull(t.SourceSchema), sourceSchema, StringComparison.OrdinalIgnoreCase) &&
@@ -294,6 +302,8 @@ public static class ApiDtoMapper
             ExecutionStage = req.ExecutionStage,
             IsEnabled = req.IsEnabled,
             SourceDataSourceId = req.SourceDataSourceId,
+            SourceKind = req.SourceKind,
+            SourceQuerySql = normalizedQuerySql,
             SourceSchema = sourceSchema,
             SourceTable = sourceTable,
             ParameterizedFilterSql = TrimOrNull(req.ParameterizedFilterSql),
@@ -433,6 +443,8 @@ public static class ApiDtoMapper
             SourceDataSourceId = task.SourceDataSourceId,
             SourceDataSourceName = src?.Name,
             SourceEngine = src?.Engine,
+            SourceKind = task.SourceKind,
+            SourceQuerySql = task.SourceQuerySql,
             SourceSchema = task.SourceSchema,
             SourceTable = task.SourceTable,
             ParameterizedFilterSql = task.ParameterizedFilterSql,
