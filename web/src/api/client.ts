@@ -39,7 +39,18 @@ function resolveRequestPathname(url: string): string {
     return url;
   }
 }
-
+/**
+ * 補齊無 Body 的 POST 請求 Content-Type：
+ * 避免後端或防火牆因缺少 Content-Type 回傳 415 Unsupported Media Type。
+ */
+const contentTypeMiddleware: Middleware = {
+  onRequest({ request }) {
+    if (request.method.toUpperCase() === 'POST' && !request.headers.has('Content-Type')) {
+      request.headers.set('Content-Type', 'application/json');
+    }
+    return request;
+  },
+};
 /**
  * HTTP 动词安全门控中间件（AGENTS.md §3.6）：
  * 企业防火墙与后端 FrontendCors 策略严格限定全站仅允许 GET 与 POST，
@@ -96,6 +107,7 @@ export const apiClient = createClient<paths>({
 
 apiClient.use(methodGuardMiddleware);
 apiClient.use(authMiddleware);
+apiClient.use(contentTypeMiddleware);
 
 /**
  * 统一解包 openapi-fetch 响应：
