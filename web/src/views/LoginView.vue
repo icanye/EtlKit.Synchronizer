@@ -74,6 +74,10 @@ const loginForm = reactive({
 });
 
 const isSetupMode = computed(() => !authStore.bootstrapError && !authStore.isInitialized);
+/** 目标库探测到已有用户记录时，Step 2 切换为“验证已有管理员并接入历史元数据库”模式 */
+const isConnectingExistingDb = computed(
+  () => Boolean(dbTestResult.value?.isSuccess && dbTestResult.value?.hasExistingUsers),
+);
 
 const selectedDbMeta = computed(
   () => METADATA_DB_META[dbForm.value.provider] ?? METADATA_DB_META.Sqlite,
@@ -130,26 +134,39 @@ async function handleSetupSubmit() {
     errorBanner.value = '请输入管理员用户名';
     return;
   }
-  if (setupForm.password.length < 8) {
-    errorBannerType.value = 'warning';
-    errorBanner.value = '管理员密码长度不能少于 8 位';
-    return;
-  }
-  if (setupForm.password !== setupForm.confirmPassword) {
-    errorBannerType.value = 'warning';
-    errorBanner.value = '两次输入的密码不一致，请重新确认';
-    return;
+  if (isConnectingExistingDb.value) {
+    if (!setupForm.password) {
+      errorBannerType.value = 'warning';
+      errorBanner.value = '请输入历史元数据库中该管理员账号的登录密码';
+      return;
+    }
+  } else {
+    if (setupForm.password.length < 8) {
+      errorBannerType.value = 'warning';
+      errorBanner.value = '管理员密码长度不能少于 8 位';
+      return;
+    }
+    if (setupForm.password !== setupForm.confirmPassword) {
+      errorBannerType.value = 'warning';
+      errorBanner.value = '两次输入的密码不一致，请重新确认';
+      return;
+    }
   }
 
   submitting.value = true;
   try {
     await authStore.setupInitialAdmin({
       username,
-      displayName: setupForm.displayName.trim() || null,
+      displayName: isConnectingExistingDb.value ? null : (setupForm.displayName.trim() || null),
       password: setupForm.password,
       database: buildMetadataDatabaseRequest(dbForm.value),
+      connectExistingDatabase: isConnectingExistingDb.value,
     });
-    message.success('初始化完成，平台元数据库已热切换生效并自动登录');
+    message.success(
+      isConnectingExistingDb.value
+        ? '已验证历史管理员身份，平台元数据库热切换接入成功并自动登录'
+        : '初始化完成，平台元数据库已热切换生效并自动登录',
+    );
     await router.replace(resolveSafeRedirect(route.query.redirect, '/jobs'));
   } catch (err) {
     errorBannerType.value = 'error';
@@ -271,7 +288,7 @@ onMounted(() => {
         <div v-else-if="isSetupMode" class="setup-wizard">
           <NSteps :current="setupStep" size="small" class="setup-steps">
             <NStep title="配置元数据库" />
-            <NStep title="创建管理员账号" />
+            <NStep :title="isConnectingExistingDb ? '验证历史管理员并接入' : '创建管理员账号'" />
           </NSteps>
 
           <!-- Step 1：平台元数据库配置与连通性测试 -->
@@ -335,7 +352,11 @@ onMounted(() => {
               </NInput>
             </div>
 
-            <div class="auth-field">
+            <NAlert v-if="isConnectingExistingDb" type="info" :bordered="false">
+              目标库为已有历史元数据库，请输入该库中已启用的系统管理员账号与密码；验证通过后将直接热切换接入并完整保留历史作业与数据源。
+            </NAlert>
+
+            <div v-if="!isConnectingExistingDb" class="auth-field">
               <label for="setup-display-name">显示名称</label>
               <NInput
                 id="setup-display-name"
@@ -346,7 +367,7 @@ onMounted(() => {
             </div>
 
             <div class="auth-field">
-              <label for="setup-password">登录密码 *（至少 8 位）</label>
+              <label for="setup-password">{{ isConnectingExistingDb ? '历史管理员密码 *' : '登录密码 *（至少 8 位）' }}</label>
               <NInput
                 id="setup-password"
                 v-model:value="setupForm.password"
@@ -360,7 +381,7 @@ onMounted(() => {
               </NInput>
             </div>
 
-            <div class="auth-field">
+            <div v-if="!isConnectingExistingDb" class="auth-field">
               <label for="setup-confirm">确认密码 *</label>
               <NInput
                 id="setup-confirm"
@@ -382,7 +403,7 @@ onMounted(() => {
               :loading="submitting"
               class="auth-submit"
             >
-              完成初始化并进入控制台
+              {{ isConnectingExistingDb ? '验证管理员并接入历史库' : '完成初始化并进入控制台' }}
             </NButton>
           </form>
         </div>

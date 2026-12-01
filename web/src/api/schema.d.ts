@@ -3413,6 +3413,7 @@ export interface components {
             displayName?: string | null;
             password?: string;
             database?: components["schemas"]["MetadataDatabaseSetupRequest2"];
+            connectExistingDatabase?: boolean;
         };
         SetUserEnabledRequest: {
             isEnabled?: boolean;

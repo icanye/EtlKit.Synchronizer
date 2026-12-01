@@ -160,18 +160,13 @@ function handleNext() {
     return;
   }
 
-  if (props.testResult?.hasExistingUsers) {
-    localError.value = '目标库已存在系统管理员记录，请更换空数据库并重新测试连通';
-    return;
-  }
-
   if (props.testResult && props.testResult.isSuccess === false) {
     localError.value = '当前元数据库连通性检测未通过，请修正连接参数并重新测试';
     return;
   }
 
   if (!isSqlite.value && props.testResult?.isSuccess !== true) {
-    localError.value = '外部元数据库请先点击「测试连通」确认数据库可达且为空库后再进入下一步';
+    localError.value = '外部元数据库请先点击「测试连通」确认数据库可达后再进入下一步（支持空库初始化或接入历史元数据库）';
     return;
   }
 
@@ -373,7 +368,7 @@ function handleNext() {
         </template>
 
         <template v-else-if="testResult.isSuccess && testResult.hasExistingUsers">
-          <div class="meta-test-bar__title">目标库已存在系统管理员记录，请更换空数据库</div>
+          <div class="meta-test-bar__title">检测到历史元数据库（已存在系统账号），下一步验证管理员身份即可直接接入</div>
           <div
             v-if="testResult.serverVersion || testResult.latencyMs !== undefined"
             class="meta-test-bar__sub mono tabular-nums"
@@ -412,7 +407,7 @@ function handleNext() {
         :disabled="disabled || testing"
         @click="handleNext"
       >
-        下一步：创建管理员
+        {{ testResult?.hasExistingUsers ? '下一步：验证历史管理员' : '下一步：创建管理员' }}
         <template #icon><ArrowRight :size="14" /></template>
       </NButton>
     </div>

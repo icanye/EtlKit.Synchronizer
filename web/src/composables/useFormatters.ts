@@ -7,13 +7,33 @@ function pad2(value: number): string {
   return value < 10 ? `0${value}` : String(value);
 }
 
+/** 匹配不含时区后缀（Z / ±HH:mm）的 ISO-8601 日期时间字符串，如 2026-12-01T01:35:00 或 2026-12-01 01:35:00.123 */
+const NAIVE_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/**
+ * 将后端返回的 UTC ISO-8601 字符串安全解析为 Date 对象：
+ * 若历史接口或数据库驱动省略了末尾的 'Z' / 时区偏移，自动按 UTC 补齐 'Z'，
+ * 避免浏览器将其误判为本地时间而丢失时区偏移（例如北京时间 UTC+8 少加 8 小时）。
+ */
+export function parseUtcDate(iso?: string | null): Date | null {
+  if (!iso) {
+    return null;
+  }
+  const trimmed = iso.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const normalized = NAIVE_ISO_DATETIME_RE.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /** 将后端 UTC ISO-8601 字符串格式化为本地时间 YYYY-MM-DD HH:mm:ss */
 export function formatDateTime(iso?: string | null, fallback = '—'): string {
-  if (!iso) {
-    return fallback;
-  }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
+  const date = parseUtcDate(iso);
+  if (!date) {
     return fallback;
   }
   const y = date.getFullYear();
@@ -25,13 +45,10 @@ export function formatDateTime(iso?: string | null, fallback = '—'): string {
   return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
 }
 
-/** 仅展示时分秒（适用于高频心跳时间戳） */
+/** 仅展示本地时分秒（适用于高频心跳时间戳） */
 export function formatTimeOnly(iso?: string | null, fallback = '—'): string {
-  if (!iso) {
-    return fallback;
-  }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
+  const date = parseUtcDate(iso);
+  if (!date) {
     return fallback;
   }
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
@@ -39,11 +56,8 @@ export function formatTimeOnly(iso?: string | null, fallback = '—'): string {
 
 /** 格式化相对时间（如“刚刚”、“3 分钟前”、“2 小时后”） */
 export function formatRelativeTime(iso?: string | null, fallback = '—'): string {
-  if (!iso) {
-    return fallback;
-  }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
+  const date = parseUtcDate(iso);
+  if (!date) {
     return fallback;
   }
   const diffSec = Math.round((date.getTime() - Date.now()) / 1000);
@@ -74,15 +88,16 @@ export function formatDuration(
   finishedAtUtc?: string | null,
   fallback = '—',
 ): string {
-  if (!startedAtUtc) {
+  const startDate = parseUtcDate(startedAtUtc);
+  if (!startDate) {
     return fallback;
   }
-  const startMs = new Date(startedAtUtc).getTime();
-  const endMs = finishedAtUtc ? new Date(finishedAtUtc).getTime() : Date.now();
-  if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+  const endDate = finishedAtUtc ? parseUtcDate(finishedAtUtc) : null;
+  const endMs = finishedAtUtc ? (endDate ? endDate.getTime() : Number.NaN) : Date.now();
+  if (Number.isNaN(endMs)) {
     return fallback;
   }
-  const totalSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  const totalSec = Math.max(0, Math.floor((endMs - startDate.getTime()) / 1000));
   const hours = Math.floor(totalSec / 3600);
   const minutes = Math.floor((totalSec % 3600) / 60);
   const seconds = totalSec % 60;
@@ -120,6 +135,7 @@ export function formatBytes(bytes?: number | null, fallback = '—'): string {
 /** 组合式函数封装，方便在模板中解构使用 */
 export function useFormatters() {
   return {
+    parseUtcDate,
     formatDateTime,
     formatTimeOnly,
     formatRelativeTime,

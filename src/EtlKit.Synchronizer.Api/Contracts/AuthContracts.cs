@@ -151,6 +151,13 @@ public sealed class SetupAdminRequest
     /// 可选目标元数据库结构化配置；传入时自动完成建 9 表、加密落盘 <c>bootstrap.json</c> 与运行期免重启热切换，留空则沿用当前默认元数据库。
     /// </summary>
     public MetadataDatabaseSetupRequest? Database { get; init; }
+
+    /// <summary>
+    /// 是否以“接入已有历史元数据库”模式完成引导（默认 <see langword="false"/> 为全新初始化）：
+    /// 设为 <see langword="true"/> 时，后端将校验 <see cref="Username"/> 与 <see cref="Password"/> 为目标历史库中已启用的系统管理员，
+    /// 验证通过后直接执行幂等结构升级、落盘 <c>bootstrap.json</c> 并热切换接入，保留全部历史作业与数据源。
+    /// </summary>
+    public bool ConnectExistingDatabase { get; init; }
 }
 
 /// <summary>

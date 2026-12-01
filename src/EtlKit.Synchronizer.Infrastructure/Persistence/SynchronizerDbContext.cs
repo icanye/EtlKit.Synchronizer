@@ -1,6 +1,7 @@
 using EtlKit.Synchronizer.Core.Enums;
 using EtlKit.Synchronizer.Core.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace EtlKit.Synchronizer.Infrastructure.Persistence;
 
@@ -81,6 +82,41 @@ public sealed class SynchronizerDbContext : DbContext
         ConfigureUserAccounts(modelBuilder);
         ConfigureAuthSessions(modelBuilder);
         ConfigureSyncJobGrants(modelBuilder);
+        ApplyUtcDateTimeKindConvention(modelBuilder);
+    }
+
+    /// <summary>
+    /// 统一为 9 张元数据表中的所有 <see cref="DateTime"/> / <see cref="DateTime"/>? 列注入 UTC Kind 转换器：
+    /// SQL Server (datetime2)、MySQL (datetime)、Oracle (TIMESTAMP) 与 SQLite (TEXT) 读取回内存时默认返回
+    /// <see cref="DateTimeKind.Unspecified"/>，导致 System.Text.Json 序列化省略末尾 'Z'，前端按本地时间误解析少加时区偏移。
+    /// 强制标注 <see cref="DateTimeKind.Utc"/> 后，所有接口时间字段均输出标准带 'Z' 的 ISO-8601 UTC 字符串。
+    /// </summary>
+    private static void ApplyUtcDateTimeKindConvention(ModelBuilder modelBuilder)
+    {
+        var utcConverter = new ValueConverter<DateTime, DateTime>(
+            v => v.Kind == DateTimeKind.Local ? v.ToUniversalTime() : DateTime.SpecifyKind(v, DateTimeKind.Utc),
+            v => DateTime.SpecifyKind(v, DateTimeKind.Utc));
+
+        var nullableUtcConverter = new ValueConverter<DateTime?, DateTime?>(
+            v => v.HasValue
+                ? (v.Value.Kind == DateTimeKind.Local ? v.Value.ToUniversalTime() : DateTime.SpecifyKind(v.Value, DateTimeKind.Utc))
+                : null,
+            v => v.HasValue ? DateTime.SpecifyKind(v.Value, DateTimeKind.Utc) : null);
+
+        foreach (var entityType in modelBuilder.Model.GetEntityTypes())
+        {
+            foreach (var property in entityType.GetProperties())
+            {
+                if (property.ClrType == typeof(DateTime))
+                {
+                    property.SetValueConverter(utcConverter);
+                }
+                else if (property.ClrType == typeof(DateTime?))
+                {
+                    property.SetValueConverter(nullableUtcConverter);
+                }
+            }
+        }
     }
 
     private static void ConfigureEnvironmentProfiles(ModelBuilder modelBuilder)

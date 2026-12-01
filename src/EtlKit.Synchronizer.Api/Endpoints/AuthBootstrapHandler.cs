@@ -147,7 +147,25 @@ internal static class AuthBootstrapHandler
                 detail: "用户名长度须为 3..64 位，且仅允许字母、数字及 . _ - 字符。");
         }
 
-        if (!OpaqueBearerTokenHelper.IsValidPassword(request.Password))
+        if (request.ConnectExistingDatabase)
+        {
+            if (request.Database is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "缺少历史元数据库配置",
+                    detail: "接入已有历史元数据库时必须提供目标数据库连接配置。");
+            }
+
+            if (string.IsNullOrEmpty(request.Password))
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "请输入管理员密码",
+                    detail: "验证历史元数据库管理员身份时密码不能为空。");
+            }
+        }
+        else if (!OpaqueBearerTokenHelper.IsValidPassword(request.Password))
         {
             return Results.Problem(
                 statusCode: StatusCodes.Status400BadRequest,
@@ -200,6 +218,7 @@ internal static class AuthBootstrapHandler
                     trimmedUsername,
                     displayName,
                     request.Password,
+                    request.ConnectExistingDatabase,
                     dbContextFactory,
                     bootstrapStore,
                     databaseInitializer,
@@ -250,6 +269,7 @@ internal static class AuthBootstrapHandler
         string trimmedUsername,
         string displayName,
         string rawPassword,
+        bool connectExistingDatabase,
         DynamicSynchronizerDbContextFactory dbContextFactory,
         MetadataBootstrapStore bootstrapStore,
         SynchronizerDatabaseInitializer databaseInitializer,
@@ -270,16 +290,72 @@ internal static class AuthBootstrapHandler
             databaseRequest.Password,
             sqliteInterceptor);
 
-        // 防劫持前置核验：在执行任何建表或初始化写入前先探测目标库是否已有用户，绝不覆盖或接管已有系统数据库。
+        bool targetHasUsers;
         await using (var preCheckDb = new SynchronizerDbContext(targetOptions))
         {
-            if (await ProbeHasExistingUsersAsync(preCheckDb, ct))
+            targetHasUsers = await ProbeHasExistingUsersAsync(preCheckDb, ct);
+        }
+
+        if (connectExistingDatabase)
+        {
+            if (!targetHasUsers)
             {
                 return Results.Problem(
-                    statusCode: StatusCodes.Status409Conflict,
-                    title: "目标元数据库已存在用户账号",
-                    detail: "目标元数据库中已存在用户账号，为防止覆盖或劫持现有系统，禁止重复初始化。");
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "目标库为空数据库",
+                    detail: "目标元数据库中未检测到历史用户账号，请使用全新初始化模式创建系统管理员。");
             }
+
+            // 接入历史元数据库前执行幂等结构升级（如 SQLite 平滑补列）与悬挂运行清理，绝不覆盖已有数据。
+            await databaseInitializer.InitializeForOptionsAsync(targetOptions, ct, seedConfiguredAdmin: false);
+
+            await using var existingDb = new SynchronizerDbContext(targetOptions);
+            string normalizedUser = OpaqueBearerTokenHelper.NormalizeUsername(trimmedUsername);
+            UserAccount? existingAdmin = await existingDb.UserAccounts
+                .FirstOrDefaultAsync(u => u.NormalizedUsername == normalizedUser, ct);
+
+            // 防劫持硬门控：接入历史库必须通过目标库中既有启用管理员的真实密码校验，杜绝匿名接管他人数据库。
+            DateTime nowExistingUtc = DateTime.UtcNow;
+            if (existingAdmin is null ||
+                !existingAdmin.IsEnabled ||
+                existingAdmin.Role != UserRole.Admin ||
+                (existingAdmin.LockoutEndUtc.HasValue && existingAdmin.LockoutEndUtc.Value > nowExistingUtc) ||
+                !passwordHasher.VerifyPassword(rawPassword, existingAdmin.PasswordHash))
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status401Unauthorized,
+                    title: "历史库管理员身份验证失败",
+                    detail: "用户名或密码错误，或该账号不是目标历史元数据库中已启用的系统管理员。");
+            }
+
+            (AuthSession existingSession, string existingRawToken) = AuthEndpoints.IssueSession(
+                existingAdmin.Id, nowExistingUtc, authOptions);
+            existingAdmin.LastLoginAtUtc = nowExistingUtc;
+            existingAdmin.UpdatedAtUtc = nowExistingUtc;
+            existingDb.AuthSessions.Add(existingSession);
+            await existingDb.SaveChangesAsync(ct);
+
+            targetConfig.ConfiguredAtUtc = nowExistingUtc;
+            bootstrapStore.Save(targetConfig);
+            dbContextFactory.SwitchActiveDatabase(targetConfig, targetOptions);
+            await orchestrator.ReloadSchedulesAsync(ct);
+
+            return Results.Ok(new AuthLoginResponse
+            {
+                AccessToken = existingRawToken,
+                TokenType = AuthPolicies.SchemeName,
+                ExpiresAtUtc = existingSession.ExpiresAtUtc,
+                User = ApiDtoMapper.ToResponse(existingAdmin)
+            });
+        }
+
+        // 全新初始化防劫持前置核验：在执行任何建表或初始化写入前先探测目标库是否已有用户，绝不覆盖或接管已有系统数据库。
+        if (targetHasUsers)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "目标元数据库已存在用户账号",
+                detail: "目标元数据库中已存在用户账号，为防止覆盖或劫持现有系统，禁止重复初始化；如需接入该历史库请验证已有管理员身份。");
         }
 
         // 对新目标库执行自动建 9 表、SQLite WAL 激活（如适用）、悬挂记录清理与默认 Dev/Test/Prod 环境注入。
