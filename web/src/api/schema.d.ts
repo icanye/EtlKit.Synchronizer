@@ -3679,6 +3679,8 @@ export interface components {
             syncTableTaskId?: string;
             environmentKey?: string;
             triggerSource?: string;
+            title?: string | null;
+            description?: string | null;
             /** Format: int32 */
             executionStage?: number;
             sourceTable?: string;
@@ -3710,6 +3712,8 @@ export interface components {
             id?: string;
             /** Format: uuid */
             syncJobId?: string;
+            title?: string | null;
+            description?: string | null;
             /** Format: int32 */
             executionStage?: number;
             isEnabled?: boolean;
@@ -3870,6 +3874,8 @@ export interface components {
         UpsertSyncTableTaskRequest: {
             /** Format: uuid */
             id?: string | null;
+            title?: string | null;
+            description?: string | null;
             /** Format: int32 */
             executionStage?: number;
             isEnabled?: boolean;

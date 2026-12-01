@@ -73,6 +73,12 @@ public sealed class SyncTableTask
     /// 升序阶段编号（1, 2, 3...）。相同阶段的任务在 <see cref="SyncJob.MaxParallelTables"/> 并发度内并行执行，
     /// 全部完成后才进入下一阶段（用于保障主表/维表先于子表/事实表同步）。
     /// </summary>
+    /// <summary>单表同步任务标题（默认 <c>State N</c>，其中 <c>N</c> 为第几个任务）。</summary>
+    public string? Title { get; set; }
+
+    /// <summary>可选的单表同步任务业务描述（默认为空）。</summary>
+    public string? Description { get; set; }
+
     public int ExecutionStage { get; set; } = 1;
 
     /// <summary>父作业触发时是否启用本表任务。</summary>

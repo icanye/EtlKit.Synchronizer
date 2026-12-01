@@ -157,6 +157,10 @@ public sealed class SynchronizerDatabaseInitializer
             await EnsureDataScopeSchemaSqliteAsync(db, ct);
             await EnsureCustomSqlTaskSchemaSqliteAsync(db, ct);
         }
+        else
+        {
+            await EnsureTaskExtensionColumnsRelationalAsync(db, ct);
+        }
 
         await CleanupStaleRunsAsync(db, ct);
         await SeedDefaultEnvironmentsAsync(db, ct);
@@ -261,6 +265,51 @@ public sealed class SynchronizerDatabaseInitializer
         {
             await db.Database.ExecuteSqlRawAsync(
                 """ALTER TABLE "SyncTableTasks" ADD COLUMN "SourceApiConfigJson" TEXT NULL;""",
+                ct);
+        }
+
+        if (!taskColumns.Contains("Title"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncTableTasks" ADD COLUMN "Title" TEXT NULL;""",
+                ct);
+        }
+
+        if (!taskColumns.Contains("Description"))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE "SyncTableTasks" ADD COLUMN "Description" TEXT NULL;""",
+                ct);
+        }
+    }
+
+
+    private static async Task EnsureTaskExtensionColumnsRelationalAsync(SynchronizerDbContext db, CancellationToken ct)
+    {
+        // 兼容既有外部元数据库（SQL Server / PostgreSQL / MySQL）：EnsureCreatedAsync 不会为已存在的表补齐新增列，
+        // 此处通过幂等条件 DDL 自动补齐 SourceApiConfigJson / Title / Description，避免历史库升级后报无效列名错误。
+        string provider = db.Database.ProviderName ?? string.Empty;
+        if (provider.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                IF COL_LENGTH(N'SyncTableTasks', N'SourceApiConfigJson') IS NULL
+                    ALTER TABLE [SyncTableTasks] ADD [SourceApiConfigJson] NVARCHAR(MAX) NULL;
+                IF COL_LENGTH(N'SyncTableTasks', N'Title') IS NULL
+                    ALTER TABLE [SyncTableTasks] ADD [Title] NVARCHAR(128) NULL;
+                IF COL_LENGTH(N'SyncTableTasks', N'Description') IS NULL
+                    ALTER TABLE [SyncTableTasks] ADD [Description] NVARCHAR(512) NULL;
+                """,
+                ct);
+        }
+        else if (provider.Contains("Npgsql", StringComparison.OrdinalIgnoreCase))
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                ALTER TABLE "SyncTableTasks" ADD COLUMN IF NOT EXISTS "SourceApiConfigJson" text NULL;
+                ALTER TABLE "SyncTableTasks" ADD COLUMN IF NOT EXISTS "Title" character varying(128) NULL;
+                ALTER TABLE "SyncTableTasks" ADD COLUMN IF NOT EXISTS "Description" character varying(512) NULL;
+                """,
                 ct);
         }
     }

@@ -217,7 +217,7 @@ public static class JobEndpoints
             OwnerUserId = user.UserId,
             CreatedAtUtc = nowUtc,
             UpdatedAtUtc = nowUtc,
-            Tasks = request.Tasks.Select(t => ApiDtoMapper.ToTaskEntity(t, jobId, allowPreserveExistingId: false)).ToList()
+            Tasks = request.Tasks.Select((t, idx) => ApiDtoMapper.ToTaskEntity(t, jobId, allowPreserveExistingId: false, defaultTaskOrder: idx + 1)).ToList()
         };
 
         db.SyncJobs.Add(job);
@@ -587,11 +587,14 @@ public static class JobEndpoints
         var retainedIds = new HashSet<Guid>();
 
         // 就地更新已追踪子表实体而非先 Clear 再重绑相同主键的新对象，避免 EF Core ChangeTracker 报重复主键跟踪异常。
-        foreach (UpsertSyncTableTaskRequest reqTask in requestedTasks)
+        for (int taskIndex = 0; taskIndex < requestedTasks.Count; taskIndex++)
         {
-            SyncTableTask mapped = ApiDtoMapper.ToTaskEntity(reqTask, job.Id, existingById, snapshot);
+            UpsertSyncTableTaskRequest reqTask = requestedTasks[taskIndex];
+            SyncTableTask mapped = ApiDtoMapper.ToTaskEntity(reqTask, job.Id, existingById, snapshot, defaultTaskOrder: taskIndex + 1);
             if (existingById.TryGetValue(mapped.Id, out SyncTableTask? tracked) && retainedIds.Add(mapped.Id))
             {
+                tracked.Title = mapped.Title;
+                tracked.Description = mapped.Description;
                 tracked.ExecutionStage = mapped.ExecutionStage;
                 tracked.IsEnabled = mapped.IsEnabled;
                 tracked.SourceDataSourceId = mapped.SourceDataSourceId;

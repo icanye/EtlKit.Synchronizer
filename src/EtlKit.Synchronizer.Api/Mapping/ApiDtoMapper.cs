@@ -300,7 +300,8 @@ public static class ApiDtoMapper
         Guid jobId,
         IReadOnlyDictionary<Guid, SyncTableTask>? existingById = null,
         IReadOnlyList<SyncTableTask>? existingTasks = null,
-        bool allowPreserveExistingId = true)
+        bool allowPreserveExistingId = true,
+        int? defaultTaskOrder = null)
     {
         ArgumentNullException.ThrowIfNull(req);
 
@@ -362,6 +363,8 @@ public static class ApiDtoMapper
         {
             Id = effectiveId,
             SyncJobId = jobId,
+            Title = TrimOrNull(req.Title) ?? (defaultTaskOrder.HasValue ? $"State {defaultTaskOrder.Value}" : null),
+            Description = TrimOrNull(req.Description),
             ExecutionStage = req.ExecutionStage,
             IsEnabled = req.IsEnabled,
             SourceDataSourceId = req.SourceDataSourceId,
@@ -502,6 +505,8 @@ public static class ApiDtoMapper
         {
             Id = task.Id,
             SyncJobId = task.SyncJobId,
+            Title = task.Title,
+            Description = task.Description,
             ExecutionStage = task.ExecutionStage,
             IsEnabled = task.IsEnabled,
             SourceDataSourceId = task.SourceDataSourceId,

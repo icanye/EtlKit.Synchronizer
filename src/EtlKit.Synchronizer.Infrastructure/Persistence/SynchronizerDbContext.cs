@@ -202,6 +202,8 @@ public sealed class SynchronizerDbContext : DbContext
         entity.HasIndex(x => x.SourceDataSourceId);
         entity.HasIndex(x => x.TargetDataSourceId);
 
+        entity.Property(x => x.Title).HasMaxLength(128);
+        entity.Property(x => x.Description).HasMaxLength(512);
         entity.Property(x => x.SourceKind)
             .HasConversion<string>()
             .IsRequired()

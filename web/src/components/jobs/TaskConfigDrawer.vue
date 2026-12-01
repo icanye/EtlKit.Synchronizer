@@ -539,6 +539,8 @@ function handleConfirm() {
 
   emit('save', {
     ...draft,
+    title: draft.title?.trim() || null,
+    description: draft.description?.trim() || null,
     sourceKind: isHttpApi.value ? 'HttpApi' : (isCustomSql.value ? 'CustomSql' : 'Table'),
     sourceSchema: (isCustomSql.value || isHttpApi.value) ? null : (draft.sourceSchema?.trim() || null),
     sourceTable: draft.sourceTable?.trim() ?? '',
@@ -564,7 +566,7 @@ watch(() => [props.show, props.task] as const, ([visible, incoming]) => {
   if (!visible || !incoming) return;
   const incomingKind: SyncSourceKind = incoming.sourceKind ?? 'Table';
   Object.assign(draft, {
-    id: incoming.id ?? null, executionStage: incoming.executionStage ?? 1, isEnabled: incoming.isEnabled ?? true,
+    id: incoming.id ?? null, title: incoming.title ?? '', description: incoming.description ?? '', executionStage: incoming.executionStage ?? 1, isEnabled: incoming.isEnabled ?? true,
     sourceDataSourceId: incoming.sourceDataSourceId ?? '', sourceKind: incomingKind,
     sourceSchema: incomingKind === 'CustomSql' ? null : (incoming.sourceSchema ?? null),
     sourceTable: incoming.sourceTable ?? '',
@@ -634,6 +636,31 @@ defineExpose({ refreshTargetMetadata });
                   {{ opt.label }}
                 </NRadioButton>
               </NRadioGroup>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label>Job 标题</label>
+              <NInput
+                v-model:value="draft.title"
+                size="small"
+                :disabled="readonly"
+                maxlength="128"
+                clearable
+                placeholder="默认 State N（如 State 1）"
+              />
+            </div>
+            <div class="field">
+              <label>描述</label>
+              <NInput
+                v-model:value="draft.description"
+                size="small"
+                :disabled="readonly"
+                maxlength="512"
+                clearable
+                placeholder="可选，默认为空"
+              />
             </div>
           </div>
 

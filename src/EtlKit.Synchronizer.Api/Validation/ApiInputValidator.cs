@@ -495,6 +495,16 @@ public static partial class ApiInputValidator
             return $"ExecutionStage must be >= 1 (configured: {task.ExecutionStage}).";
         }
 
+        if (!string.IsNullOrWhiteSpace(task.Title) && task.Title.Trim().Length > 128)
+        {
+            return "Task Title must not exceed 128 characters.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.Description) && task.Description.Trim().Length > 512)
+        {
+            return "Task Description must not exceed 512 characters.";
+        }
+
         if (task.SourceDataSourceId == Guid.Empty || task.TargetDataSourceId == Guid.Empty)
         {
             return "Both SourceDataSourceId and TargetDataSourceId must be specified.";

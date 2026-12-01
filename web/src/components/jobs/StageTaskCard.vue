@@ -90,8 +90,19 @@ const canPreviewDdl = computed(() => {
 
 <template>
   <div class="task-card" :class="{ 'task-card--disabled': task.isEnabled === false }">
-    <!-- 左：源表 → 目标表流向 -->
+    <!-- 左：任务标题 + 源表 → 目标表流向 -->
     <div class="task-card__flow">
+      <NTooltip v-if="task.title?.trim() || task.description?.trim()" trigger="hover">
+        <template #trigger>
+          <NTag size="tiny" :bordered="false" type="primary" class="task-card__title-tag">
+            {{ task.title?.trim() || `Stage ${stageNumber}` }}
+          </NTag>
+        </template>
+        <div>
+          <div style="font-weight: 600">{{ task.title?.trim() || `Stage ${stageNumber}` }}</div>
+          <div v-if="task.description?.trim()" style="margin-top: 2px; opacity: 0.9">{{ task.description }}</div>
+        </div>
+      </NTooltip>
       <div class="task-card__endpoint">
         <EngineBadge :engine="resolvedSourceEngine" size="small" compact />
         <NTooltip v-if="isCustomSql" trigger="hover" :style="{ maxWidth: '420px' }">

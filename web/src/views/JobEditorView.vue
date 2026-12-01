@@ -119,11 +119,12 @@ const tasksInStage = (stage: number) => tasks.value.filter((e) => (e.data.execut
 function normalizeTask(src: Partial<SyncTableTaskResponse | UpsertSyncTableTaskRequest>, preserveIdentity: boolean): UpsertSyncTableTaskRequest {
   const sourceKind = src.sourceKind ?? 'Table';
   return {
-    id: preserveIdentity ? (src.id ?? null) : null, executionStage: src.executionStage ?? 1, isEnabled: src.isEnabled ?? true,
+    id: preserveIdentity ? (src.id ?? null) : null, title: src.title ?? '', description: src.description ?? '', executionStage: src.executionStage ?? 1, isEnabled: src.isEnabled ?? true,
     sourceDataSourceId: src.sourceDataSourceId ?? '', sourceKind,
     sourceSchema: sourceKind === 'CustomSql' ? null : (src.sourceSchema ?? null),
     sourceTable: src.sourceTable ?? '',
     sourceQuerySql: sourceKind === 'CustomSql' ? (src.sourceQuerySql ?? null) : null,
+    sourceApiConfig: sourceKind === 'HttpApi' ? (src.sourceApiConfig ?? null) : null,
     parameterizedFilterSql: src.parameterizedFilterSql ?? null, targetDataSourceId: src.targetDataSourceId ?? '',
     targetSchema: src.targetSchema ?? null, targetTable: src.targetTable ?? '', syncMode: src.syncMode ?? 'FullOverwrite',
     schemaSyncPolicy: src.schemaSyncPolicy ?? 'AutoSyncSafeAdditive', batchSize: src.batchSize ?? currentEnvBatchSize.value,
@@ -246,7 +247,7 @@ async function initPage() {
 
 function openNewTask(stage: number) {
   editingClientKey.value = null;
-  drawerTaskDraft.value = normalizeTask({ executionStage: stage }, false);
+  drawerTaskDraft.value = normalizeTask({ executionStage: stage, title: `State ${tasks.value.length + 1}`, description: '' }, false);
   drawerTaskSnapshot.value = null;
   drawerSessionKey.value += 1;
   drawerMounted.value = true;
@@ -361,7 +362,7 @@ function moveTaskStage(entry: EditorTaskEntry, delta: -1 | 1) {
 function cloneTask(entry: EditorTaskEntry) {
   tasks.value.push({
     clientKey: nextClientKey(),
-    data: normalizeTask(entry.data, false),
+    data: normalizeTask({ ...entry.data, title: `State ${tasks.value.length + 1}` }, false),
     snapshot: entry.snapshot ? { ...entry.snapshot } : undefined,
   });
   message.success('已复制表任务');
@@ -395,11 +396,13 @@ function buildPayload(): UpsertSyncJobRequest | null {
     maxRetryAttempts: Math.min(10, Math.max(0, form.maxRetryAttempts)), continueOnStageFailure: form.continueOnStageFailure,
     // 严禁丢失既有任务 id，且提交时必须置 lastWatermarkValue=null：
     // 否则后端 ApiDtoMapper 会用编辑器打开时的旧快照覆盖并发调度期间已推进的实时 DB 水位线。
-    tasks: tasks.value.map((e) => {
+    tasks: tasks.value.map((e, idx) => {
       const sourceKind = e.data.sourceKind ?? 'Table';
       return {
         ...e.data,
         id: e.data.id ?? null,
+        title: e.data.title?.trim() || `State ${idx + 1}`,
+        description: e.data.description?.trim() || null,
         sourceKind,
         sourceSchema: (sourceKind === 'CustomSql' || sourceKind === 'HttpApi') ? null : (e.data.sourceSchema?.trim() || null),
         sourceQuerySql: sourceKind === 'CustomSql' ? (e.data.sourceQuerySql?.trim() || null) : null,
