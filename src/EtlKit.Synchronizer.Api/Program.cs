@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using EtlKit.Synchronizer.Api.Contracts;
 using EtlKit.Synchronizer.Api.Endpoints;
+using EtlKit.Synchronizer.Api.OpenApi;
 using EtlKit.Synchronizer.Api.Security;
 using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Core.Enums;
@@ -19,6 +20,17 @@ using Microsoft.OpenApi.Models;
 using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// 支持通过启动参数 `--reset-bootstrap` 安全重置元数据库引导配置（仅删除 bootstrap.json，保留 App_Data/keys 密钥环），
+// 方便本地开发或服务器迁移时快速重新进入首次安装向导，而不必手动查找工作目录下的 App_Data 文件。
+if (args.Any(a => string.Equals(a, "--reset-bootstrap", StringComparison.OrdinalIgnoreCase)))
+{
+    var resetStore = new MetadataBootstrapStore(builder.Configuration);
+    if (resetStore.Delete())
+    {
+        Console.WriteLine($"[Bootstrap] 已按 --reset-bootstrap 删除引导配置文件：{Path.GetFullPath(resetStore.BootstrapFilePath!)}（已保留 App_Data/keys 密钥环）。");
+    }
+}
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -121,6 +133,9 @@ builder.Services.AddOpenApi("v1", options =>
     // 修复 .NET 9 Microsoft.AspNetCore.OpenApi 在同一 DTO 中多次声明相同元素类型集合（sourceDataSources / targetDataSources）时，
     // 第二个集合属性 targetDataSources.items 退化为空对象 {}（导致 openapi-typescript 生成 unknown[]）的框架缺陷：
     // 保留首个属性 sourceDataSources 原样触发 JobDataSourceRefResponse 提升至 components.schemas，仅修正 targetDataSources 的 items 引用。
+    // 注入项目编译生成的 XML 文档注释（EtlKit.Synchronizer.*.xml），使 Scalar 模型与枚举值完整展示中文说明。
+    options.AddSchemaTransformer(new XmlDocSchemaTransformer());
+
     options.AddSchemaTransformer((schema, context, _) =>
     {
         if (string.Equals(context.JsonPropertyInfo?.Name, "targetDataSources", StringComparison.Ordinal) &&
@@ -263,6 +278,23 @@ app.UseAuthorization();
 
 // 启动时初始化平台元数据库（按 bootstrap.json 或配置激活 5 种关系型元数据库之一，补建表结构、清理悬挂任务并注入默认环境）。
 await app.Services.GetRequiredService<SynchronizerDatabaseInitializer>().InitializeAsync();
+
+// 启动日志显式打印元数据库引导文件与密钥环的绝对路径，避免开发者误删 bin/ 却找不到真实 App_Data 持久化位置。
+{
+    var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("EtlKit.Synchronizer.Bootstrap");
+    var bootstrapStore = app.Services.GetRequiredService<MetadataBootstrapStore>();
+    var dbFactory = app.Services.GetRequiredService<DynamicSynchronizerDbContextFactory>();
+    string keysPath = Path.GetFullPath(builder.Configuration["Synchronizer:DataProtectionKeysPath"] ?? Path.Combine("App_Data", "keys"));
+    string bootstrapDisplay = string.IsNullOrWhiteSpace(bootstrapStore.BootstrapFilePath)
+        ? "(memory)"
+        : Path.GetFullPath(bootstrapStore.BootstrapFilePath);
+    startupLogger.LogInformation(
+        "元数据库就绪: Provider={Provider}, BootstrapFile={BootstrapFile} (Exists={Exists}), KeysDir={KeysDir}",
+        dbFactory.CurrentProvider,
+        bootstrapDisplay,
+        bootstrapStore.HasPersistedBootstrapFile,
+        keysPath);
+}
 
 app.MapOpenApi("/openapi/{documentName}.json").AllowAnonymous();
 // 默认开启 Scalar 交互式 API 预览界面，显式注册 v1 为默认文档、默认展开所有分组并适度加宽侧边栏，

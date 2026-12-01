@@ -129,6 +129,30 @@ public sealed class MetadataBootstrapStore
         }
     }
 
+    /// <summary>
+    /// 删除已持久化的 <c>bootstrap.json</c> 引导文件（保留 <c>App_Data/keys</c> 密钥环不变），
+    /// 供 <c>--reset-bootstrap</c> 启动参数安全重置元数据库引导状态。
+    /// </summary>
+    /// <returns>若文件存在并已删除返回 <see langword="true"/>，否则返回 <see langword="false"/>。</returns>
+    public bool Delete()
+    {
+        if (string.IsNullOrWhiteSpace(BootstrapFilePath))
+        {
+            return false;
+        }
+
+        lock (_fileLock)
+        {
+            if (!File.Exists(BootstrapFilePath))
+            {
+                return false;
+            }
+
+            File.Delete(BootstrapFilePath);
+            return true;
+        }
+    }
+
     internal static string? ResolveBootstrapFilePath(IConfiguration configuration)
     {
         string? explicitPath = configuration["Synchronizer:BootstrapConfigPath"];
