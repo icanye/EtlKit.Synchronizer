@@ -179,6 +179,8 @@ web/
 1. **自适应轮询、卸载防复活与分页防竞态 (`useAdaptivePolling.ts` & `RunsMonitorView.vue`)**：仅当运行状态为 `Queued` 或 `Running` 时每 `2 秒` 串行轮询 `GET /api/runs/{runId}` 并显示 `2s 轮询` 与 `取消运行`（`POST /api/runs/{runId}/cancel`）；进入终态（`Succeeded` / `Failed` / `Cancelled` / `PartiallyFailed`）后立即停止定时器并隐藏轮询标签与取消按钮。`useAdaptivePolling` 必须维护永久 `disposed` 卸载熔断（卸载后 `start()`/`scheduleNext()` 均为无操作），`RunDetailView` 配合递增 `requestSeq` 与卸载守卫丢弃过期在途响应，杜绝轮询复活与 `visibilitychange` 监听泄漏；`RunsMonitorView` 分页/筛选通过递增 `loadSeq` 丢弃过期响应。
 2. **全宽表格与 8 KB 诊断抽屉 (`DiagnosticDrawer.vue`)**：采用全视口遮罩覆盖（不挤压底层表列），复用 `CodeViewer.vue` 展示真实的 `errorSummary` 与 `diagnosticExcerpt`（支持自动换行、复制与导出 `.log`），表级明细清晰呈现 `newWatermarkValue` 与 `autoIncrementReseededTo`。
 
+- `RunsMonitorView` / `RunDetailView` 之外，管理员专属 `TransferView.vue`（`/transfer`）同时支持无密码脱敏导出（`Omit`）与口令整包二次加密导出（`PassphraseEncrypted`，消费 `TransferBundle.encryptedPayload` 与 `payloadCounts` 在解密前展示模块条数并强制提示输入导出保护口令，兼容 `v1` 旧包）。
+
 ---
 
 ## 4. 验证与活体技能自更新步骤 (Mandatory Skill Self-Update Step)

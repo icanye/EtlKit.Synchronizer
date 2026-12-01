@@ -100,23 +100,25 @@ public sealed class GlobalTransferService
             }).ToList();
         }
 
+        var dataSourcePlaintextSecrets = new Dictionary<int, string>();
         if (sel.IncludeDataSources)
         {
             List<DataSourceProfile> dataSources = await db.DataSourceProfiles.AsNoTracking().OrderBy(d => d.Name).ToListAsync(ct);
-            bundle.DataSources = dataSources.Select(d =>
+            var dsItems = new List<TransferDataSourceItem>(dataSources.Count);
+            for (int i = 0; i < dataSources.Count; i++)
             {
-                string? envelope = null;
+                DataSourceProfile d = dataSources[i];
                 if (request.SecretMode == TransferSecretMode.PassphraseEncrypted &&
                     !string.IsNullOrEmpty(d.EncryptedPassword))
                 {
                     string plaintext = _credentialProtector.Unprotect(d.EncryptedPassword);
                     if (!string.IsNullOrEmpty(plaintext))
                     {
-                        envelope = TransferPassphraseCrypto.Encrypt(plaintext, request.Passphrase!);
+                        dataSourcePlaintextSecrets[i] = plaintext;
                     }
                 }
 
-                return new TransferDataSourceItem
+                dsItems.Add(new TransferDataSourceItem
                 {
                     Id = d.Id,
                     Name = d.Name,
@@ -126,13 +128,15 @@ public sealed class GlobalTransferService
                     DatabaseName = d.DatabaseName,
                     DefaultSchema = d.DefaultSchema,
                     Username = d.Username,
-                    ProtectedPasswordEnvelope = envelope,
+                    ProtectedPasswordEnvelope = null,
                     EnvironmentKey = d.EnvironmentKey,
                     Options = d.Options,
                     OwnerUserId = d.OwnerUserId,
                     ShareScope = d.ShareScope
-                };
-            }).ToList();
+                });
+            }
+
+            bundle.DataSources = dsItems;
         }
 
         if (sel.IncludeJobs)
@@ -201,10 +205,17 @@ public sealed class GlobalTransferService
             }).ToList();
         }
 
+        // 当用户选择带口令导出时，以导出保护口令对整个数据载荷（含用户密码哈希与数据源密码）执行二次加密封箱；
+        // 无密码（Omit）导出保持原有明文 JSON 结构不变。
+        if (request.SecretMode == TransferSecretMode.PassphraseEncrypted)
+        {
+            TransferBundleEnvelopeCodec.Seal(bundle, dataSourcePlaintextSecrets, request.Passphrase!);
+        }
+
         return bundle;
     }
 
-    /// <summary>对导出包执行向后兼容校验、口令解密探测与各模块新建/覆盖/跳过统计预演（不修改数据库）。</summary>
+    /// <summary>对导出包执行向后兼容校验、整包/旧版口令解密探测与各模块新建/覆盖/跳过统计预演（不修改数据库）。</summary>
     public async Task<TransferPreviewResponse> PreviewImportAsync(
         TransferImportRequest request,
         CancellationToken ct = default)
@@ -215,9 +226,34 @@ public sealed class GlobalTransferService
 
         var errors = new List<string>();
         var warnings = new List<string>();
-        bool requiresPassphrase = RequiresPassphrase(bundle, sel);
+        bool requiresPassphrase = TransferBundleEnvelopeCodec.RequiresPassphrase(bundle, sel);
 
-        ValidateBundleBasics(bundle, sel, request.Passphrase, errors, warnings);
+        ResolvedTransferPayload? payload = TryResolvePayload(bundle, sel, request.Passphrase, errors, warnings);
+        if (payload is null)
+        {
+            // 尚未解密或版本不兼容时，依然按外层摘要回传模块条数，方便前端展示阻断提示与口令输入框
+            TransferBundlePayloadCounts outerCounts = TransferBundleEnvelopeCodec.GetOuterCounts(bundle);
+            return new TransferPreviewResponse
+            {
+                FormatVersion = bundle.FormatVersion,
+                ExportedAtUtc = bundle.ExportedAtUtc,
+                SecretMode = bundle.SecretMode,
+                RequiresPassphrase = requiresPassphrase,
+                CanImport = false,
+                Modules =
+                [
+                    ComputeStats("Environments", sel.IncludeEnvironments, outerCounts.Environments, 0, false),
+                    ComputeStats("Users", sel.IncludeUsers, outerCounts.Users, 0, false),
+                    ComputeStats("DataSources", sel.IncludeDataSources, outerCounts.DataSources, 0, false),
+                    ComputeStats("Jobs", sel.IncludeJobs, outerCounts.Jobs, 0, false),
+                    ComputeStats("JobGrants", sel.IncludeJobGrants, outerCounts.JobGrants, 0, false)
+                ],
+                Errors = errors,
+                Warnings = warnings
+            };
+        }
+
+        ValidatePayloadItems(payload, sel, errors);
 
         await using SynchronizerDbContext db = await _dbContextFactory.CreateDbContextAsync(ct);
 
@@ -231,31 +267,31 @@ public sealed class GlobalTransferService
 
         var modules = new List<TransferModuleStats>
         {
-            ComputeStats("Environments", sel.IncludeEnvironments, bundle.Environments.Count,
-                bundle.Environments.Count(e => existingEnvs.Any(x => x.Id == e.Id || string.Equals(x.Key, e.Key?.Trim(), StringComparison.OrdinalIgnoreCase))),
+            ComputeStats("Environments", sel.IncludeEnvironments, payload.Environments.Count,
+                payload.Environments.Count(e => existingEnvs.Any(x => x.Id == e.Id || string.Equals(x.Key, e.Key?.Trim(), StringComparison.OrdinalIgnoreCase))),
                 overwrite),
-            ComputeStats("Users", sel.IncludeUsers, bundle.Users.Count,
-                bundle.Users.Count(u => existingUsers.Any(x => x.Id == u.Id || string.Equals(x.NormalizedUsername, OpaqueBearerTokenHelper.NormalizeUsername(u.Username ?? string.Empty), StringComparison.Ordinal))),
+            ComputeStats("Users", sel.IncludeUsers, payload.Users.Count,
+                payload.Users.Count(u => existingUsers.Any(x => x.Id == u.Id || string.Equals(x.NormalizedUsername, OpaqueBearerTokenHelper.NormalizeUsername(u.Username ?? string.Empty), StringComparison.Ordinal))),
                 overwrite),
-            ComputeStats("DataSources", sel.IncludeDataSources, bundle.DataSources.Count,
-                bundle.DataSources.Count(d => existingDs.Any(x => x.Id == d.Id || string.Equals(x.Name, d.Name?.Trim(), StringComparison.OrdinalIgnoreCase))),
+            ComputeStats("DataSources", sel.IncludeDataSources, payload.DataSources.Count,
+                payload.DataSources.Count(d => existingDs.Any(x => x.Id == d.Id || string.Equals(x.Name, d.Name?.Trim(), StringComparison.OrdinalIgnoreCase))),
                 overwrite),
-            ComputeStats("Jobs", sel.IncludeJobs, bundle.Jobs.Count,
-                bundle.Jobs.Count(j => existingJobs.Any(x => x.Id == j.Id || string.Equals(x.Name, j.Name?.Trim(), StringComparison.OrdinalIgnoreCase))),
+            ComputeStats("Jobs", sel.IncludeJobs, payload.Jobs.Count,
+                payload.Jobs.Count(j => existingJobs.Any(x => x.Id == j.Id || string.Equals(x.Name, j.Name?.Trim(), StringComparison.OrdinalIgnoreCase))),
                 overwrite),
-            ComputeStats("JobGrants", sel.IncludeJobGrants, bundle.JobGrants.Count,
-                bundle.JobGrants.Count(g => existingGrants.Any(x => x.SyncJobId == g.SyncJobId && x.UserId == g.UserId)),
+            ComputeStats("JobGrants", sel.IncludeJobGrants, payload.JobGrants.Count,
+                payload.JobGrants.Count(g => existingGrants.Any(x => x.SyncJobId == g.SyncJobId && x.UserId == g.UserId)),
                 overwrite)
         };
 
-        if (sel.IncludeJobs && bundle.Jobs.Count > 0)
+        if (sel.IncludeJobs && payload.Jobs.Count > 0)
         {
-            warnings.Add($"安全策略：本次导入的 {bundle.Jobs.Count} 个同步作业落库后将全部强制置为「未启用」状态，请确认目标库后手动开启调度。");
+            warnings.Add($"安全策略：本次导入的 {payload.Jobs.Count} 个同步作业落库后将全部强制置为「未启用」状态，请确认目标库后手动开启调度。");
         }
 
-        if (sel.IncludeDataSources && bundle.SecretMode == TransferSecretMode.Omit && bundle.DataSources.Count > 0)
+        if (sel.IncludeDataSources && bundle.SecretMode == TransferSecretMode.Omit && payload.DataSources.Count > 0)
         {
-            warnings.Add("导出包采用脱敏模式（不含数据源密码）：新建数据源的密码将留空，导入后请前往「数据源」页面补填密码；覆盖既有同名数据源时会保留原有密码不变。");
+            warnings.Add("导出包采用无密码脱敏模式（不含数据源密码）：新建数据源的密码将留空，导入后请前往「数据源」页面补填密码；覆盖既有同名数据源时会保留原有密码不变。");
         }
 
         return new TransferPreviewResponse
@@ -283,25 +319,18 @@ public sealed class GlobalTransferService
 
         var errors = new List<string>();
         var warnings = new List<string>();
-        ValidateBundleBasics(bundle, sel, request.Passphrase, errors, warnings);
-        if (errors.Count > 0)
+        ResolvedTransferPayload? payload = TryResolvePayload(bundle, sel, request.Passphrase, errors, warnings);
+        if (payload is not null)
+        {
+            ValidatePayloadItems(payload, sel, errors);
+        }
+
+        if (errors.Count > 0 || payload is null)
         {
             throw new ArgumentException(string.Join(" ", errors), nameof(request));
         }
 
-        // 先在事务外解密所有数据源密码信封，防止口令错误触发无谓数据库写入
-        var decryptedPasswordsByIndex = new Dictionary<int, string>();
-        if (sel.IncludeDataSources && bundle.SecretMode == TransferSecretMode.PassphraseEncrypted)
-        {
-            for (int i = 0; i < bundle.DataSources.Count; i++)
-            {
-                string? envStr = bundle.DataSources[i].ProtectedPasswordEnvelope;
-                if (!string.IsNullOrEmpty(envStr))
-                {
-                    decryptedPasswordsByIndex[i] = TransferPassphraseCrypto.Decrypt(envStr, request.Passphrase!);
-                }
-            }
-        }
+        Dictionary<int, string> decryptedPasswordsByIndex = payload.DecryptedDataSourcePasswords;
 
         bool overwrite = request.ConflictPolicy == TransferConflictPolicy.OverwriteExisting;
         DateTime nowUtc = DateTime.UtcNow;
@@ -316,7 +345,7 @@ public sealed class GlobalTransferService
         int envCreated = 0, envOverwritten = 0, envSkipped = 0;
         if (sel.IncludeEnvironments)
         {
-            foreach (TransferEnvironmentItem item in bundle.Environments)
+            foreach (TransferEnvironmentItem item in payload.Environments)
             {
                 string key = item.Key.Trim();
                 EnvironmentProfile? existing = await db.EnvironmentProfiles
@@ -369,7 +398,7 @@ public sealed class GlobalTransferService
         {
             Module = "Environments",
             Selected = sel.IncludeEnvironments,
-            TotalInBundle = bundle.Environments.Count,
+            TotalInBundle = payload.Environments.Count,
             ToCreate = envCreated,
             ToOverwrite = envOverwritten,
             ToSkip = envSkipped
@@ -379,7 +408,7 @@ public sealed class GlobalTransferService
         int userCreated = 0, userOverwritten = 0, userSkipped = 0;
         if (sel.IncludeUsers)
         {
-            foreach (TransferUserItem item in bundle.Users)
+            foreach (TransferUserItem item in payload.Users)
             {
                 string username = item.Username.Trim();
                 string normalized = OpaqueBearerTokenHelper.NormalizeUsername(username);
@@ -456,7 +485,7 @@ public sealed class GlobalTransferService
         {
             Module = "Users",
             Selected = sel.IncludeUsers,
-            TotalInBundle = bundle.Users.Count,
+            TotalInBundle = payload.Users.Count,
             ToCreate = userCreated,
             ToOverwrite = userOverwritten,
             ToSkip = userSkipped
@@ -468,9 +497,9 @@ public sealed class GlobalTransferService
         int dsCreated = 0, dsOverwritten = 0, dsSkipped = 0;
         if (sel.IncludeDataSources)
         {
-            for (int i = 0; i < bundle.DataSources.Count; i++)
+            for (int i = 0; i < payload.DataSources.Count; i++)
             {
-                TransferDataSourceItem item = bundle.DataSources[i];
+                TransferDataSourceItem item = payload.DataSources[i];
                 string dsName = item.Name.Trim();
                 await EnsureEnvironmentExistsAsync(db, item.EnvironmentKey, nowUtc, warnings, ct);
 
@@ -548,7 +577,7 @@ public sealed class GlobalTransferService
         {
             Module = "DataSources",
             Selected = sel.IncludeDataSources,
-            TotalInBundle = bundle.DataSources.Count,
+            TotalInBundle = payload.DataSources.Count,
             ToCreate = dsCreated,
             ToOverwrite = dsOverwritten,
             ToSkip = dsSkipped
@@ -560,7 +589,7 @@ public sealed class GlobalTransferService
         int jobCreated = 0, jobOverwritten = 0, jobSkipped = 0;
         if (sel.IncludeJobs)
         {
-            foreach (TransferJobItem item in bundle.Jobs)
+            foreach (TransferJobItem item in payload.Jobs)
             {
                 string jobName = item.Name.Trim();
                 string envKey = string.IsNullOrWhiteSpace(item.EnvironmentKey) ? "Dev" : item.EnvironmentKey.Trim();
@@ -651,7 +680,7 @@ public sealed class GlobalTransferService
         {
             Module = "Jobs",
             Selected = sel.IncludeJobs,
-            TotalInBundle = bundle.Jobs.Count,
+            TotalInBundle = payload.Jobs.Count,
             ToCreate = jobCreated,
             ToOverwrite = jobOverwritten,
             ToSkip = jobSkipped
@@ -662,7 +691,7 @@ public sealed class GlobalTransferService
         if (sel.IncludeJobGrants)
         {
             HashSet<Guid> validJobIds = (await db.SyncJobs.AsNoTracking().Select(j => j.Id).ToListAsync(ct)).ToHashSet();
-            foreach (TransferJobGrantItem item in bundle.JobGrants)
+            foreach (TransferJobGrantItem item in payload.JobGrants)
             {
                 if (!validJobIds.Contains(item.SyncJobId) || !validUserIds.Contains(item.UserId))
                 {
@@ -708,7 +737,7 @@ public sealed class GlobalTransferService
         {
             Module = "JobGrants",
             Selected = sel.IncludeJobGrants,
-            TotalInBundle = bundle.JobGrants.Count,
+            TotalInBundle = payload.JobGrants.Count,
             ToCreate = grantCreated,
             ToOverwrite = grantOverwritten,
             ToSkip = grantSkipped
@@ -730,12 +759,11 @@ public sealed class GlobalTransferService
         };
     }
 
-    private static bool RequiresPassphrase(TransferBundle bundle, TransferSelection sel) =>
-        sel.IncludeDataSources &&
-        bundle.SecretMode == TransferSecretMode.PassphraseEncrypted &&
-        bundle.DataSources.Any(d => !string.IsNullOrEmpty(d.ProtectedPasswordEnvelope));
-
-    private static void ValidateBundleBasics(
+    /// <summary>
+    /// 校验导出包版本与模块依赖，并解封 v2 整包加密信封或解密 v1 旧版数据源凭据信封；
+    /// 当版本不受支持或缺少/错误口令导致无法还原载荷时返回 <see langword="null"/> 并写入阻断错误。
+    /// </summary>
+    private static ResolvedTransferPayload? TryResolvePayload(
         TransferBundle bundle,
         TransferSelection sel,
         string? passphrase,
@@ -746,7 +774,7 @@ public sealed class GlobalTransferService
         if (bundle.FormatVersion > TransferBundle.CurrentFormatVersion)
         {
             errors.Add($"导出包格式版本 (v{bundle.FormatVersion}) 高于当前系统支持版本 (v{TransferBundle.CurrentFormatVersion})，请升级系统后再导入。");
-            return;
+            return null;
         }
 
         if (bundle.FormatVersion <= 0)
@@ -765,7 +793,29 @@ public sealed class GlobalTransferService
             errors.Add("勾选导入「同步作业」时，必须同时勾选导入「数据源」。");
         }
 
-        if (RequiresPassphrase(bundle, sel))
+        // v2 整包二次加密路径：任何模块的预检与导入都必须先凭导出保护口令完成整包认证解密
+        if (bundle.HasEncryptedPayload)
+        {
+            if (string.IsNullOrEmpty(passphrase))
+            {
+                errors.Add("该导出包采用口令整包二次加密，请输入导出时设置的保护口令。");
+                return null;
+            }
+
+            try
+            {
+                return TransferBundleEnvelopeCodec.Unseal(bundle, passphrase);
+            }
+            catch (CryptographicException ex)
+            {
+                errors.Add(ex.Message);
+                return null;
+            }
+        }
+
+        // 无密码（Omit）导出及 v1 逐数据源加密旧包兼容路径
+        var decryptedPasswords = new Dictionary<int, string>();
+        if (TransferBundleEnvelopeCodec.RequiresPassphrase(bundle, sel))
         {
             if (string.IsNullOrEmpty(passphrase))
             {
@@ -775,8 +825,14 @@ public sealed class GlobalTransferService
             {
                 try
                 {
-                    string sampleEnvelope = bundle.DataSources.First(d => !string.IsNullOrEmpty(d.ProtectedPasswordEnvelope)).ProtectedPasswordEnvelope!;
-                    _ = TransferPassphraseCrypto.Decrypt(sampleEnvelope, passphrase);
+                    for (int i = 0; i < bundle.DataSources.Count; i++)
+                    {
+                        string? envStr = bundle.DataSources[i].ProtectedPasswordEnvelope;
+                        if (!string.IsNullOrEmpty(envStr))
+                        {
+                            decryptedPasswords[i] = TransferPassphraseCrypto.Decrypt(envStr, passphrase);
+                        }
+                    }
                 }
                 catch (CryptographicException ex)
                 {
@@ -785,9 +841,23 @@ public sealed class GlobalTransferService
             }
         }
 
+        return new ResolvedTransferPayload(
+            bundle.Environments,
+            bundle.Users,
+            bundle.DataSources,
+            bundle.Jobs,
+            bundle.JobGrants,
+            decryptedPasswords);
+    }
+
+    private static void ValidatePayloadItems(
+        ResolvedTransferPayload payload,
+        TransferSelection sel,
+        List<string> errors)
+    {
         if (sel.IncludeEnvironments)
         {
-            foreach (TransferEnvironmentItem env in bundle.Environments)
+            foreach (TransferEnvironmentItem env in payload.Environments)
             {
                 if (string.IsNullOrWhiteSpace(env.Key))
                 {
@@ -799,7 +869,7 @@ public sealed class GlobalTransferService
 
         if (sel.IncludeUsers)
         {
-            foreach (TransferUserItem u in bundle.Users)
+            foreach (TransferUserItem u in payload.Users)
             {
                 if (string.IsNullOrWhiteSpace(u.Username))
                 {
@@ -811,7 +881,7 @@ public sealed class GlobalTransferService
 
         if (sel.IncludeDataSources)
         {
-            foreach (TransferDataSourceItem ds in bundle.DataSources)
+            foreach (TransferDataSourceItem ds in payload.DataSources)
             {
                 if (string.IsNullOrWhiteSpace(ds.Name))
                 {
@@ -828,7 +898,7 @@ public sealed class GlobalTransferService
 
         if (sel.IncludeJobs)
         {
-            foreach (TransferJobItem job in bundle.Jobs)
+            foreach (TransferJobItem job in payload.Jobs)
             {
                 if (string.IsNullOrWhiteSpace(job.Name))
                 {

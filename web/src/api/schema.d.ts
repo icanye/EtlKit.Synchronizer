@@ -4040,12 +4040,26 @@ export interface components {
             ownerUserId?: string | null;
             shareScope?: components["schemas"]["DataSourceShareScope"] | null;
         };
+        TransferBundlePayloadCounts: {
+            /** Format: int32 */
+            environments?: number;
+            /** Format: int32 */
+            users?: number;
+            /** Format: int32 */
+            dataSources?: number;
+            /** Format: int32 */
+            jobs?: number;
+            /** Format: int32 */
+            jobGrants?: number;
+        };
         TransferBundle: {
             formatVersion?: number;
             appVersion?: string | null;
             exportedAtUtc?: string;
             exportedBy?: string | null;
             secretMode?: components["schemas"]["TransferSecretMode"];
+            payloadCounts?: components["schemas"]["TransferBundlePayloadCounts"] | null;
+            encryptedPayload?: string | null;
             environments?: Record<string, unknown>[];
             users?: Record<string, unknown>[];
             dataSources?: components["schemas"]["TransferDataSourceItem"][];

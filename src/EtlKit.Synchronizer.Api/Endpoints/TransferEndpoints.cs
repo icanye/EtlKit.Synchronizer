@@ -19,7 +19,7 @@ public static class TransferEndpoints
             .RequireAuthorization(AuthPolicies.RequireAdmin);
 
         group.MapPost("/export", ExportAsync)
-            .WithSummary("按勾选模块导出全局配置包 JSON（支持脱敏或口令加密数据源密码，绝不含登录会话）")
+            .WithSummary("按勾选模块导出全局配置包 JSON（支持无密码脱敏或口令整包二次加密，绝不含登录会话）")
             .Produces<TransferBundle>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status403Forbidden);

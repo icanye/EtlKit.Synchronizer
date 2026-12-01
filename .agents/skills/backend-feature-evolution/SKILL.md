@@ -98,3 +98,7 @@ dotnet test EtlKit.Synchronizer.sln --no-build
 - `DbEngine.HttpApi` 仅支持作为源端（`SyncSourceKind.HttpApi`），在 `SyncTableTasks` 通过 `SourceApiConfigJson`（无界文本，兼容 Oracle `NCLOB`）持久化，并在 `SynchronizerDatabaseInitializer` 中通过 `PRAGMA table_info` 幂等补列。
 - 所有 URL/Header/Body 占位符与函数求值必须统一走 `ApiExpressionEvaluator`（零反射白名单），严禁引入动态脚本编译；所有外发 URL 与 Header 必须经 `HttpApiUrlGuard` 校验防 SSRF 与 CRLF 注入。
 - 探查接口 `POST /api/datasources/{id}/api/schema` 返回推断 `TableSchema` 与展平样本行预览；修改后端 DTO 后，在具备 .NET 9 与 Node 环境时执行 `dotnet test EtlKit.Synchronizer.sln` 与 `web/` 下的 `npm run api:gen`。
+
+## 全局配置导入导出（`/api/transfer`）加密与兼容约定
+- `TransferBundle` 格式版本为 `v2`（向后兼容 `v1`）：无密码模式（`TransferSecretMode.Omit`）输出明文 JSON（不含数据源密码，保留用户原 PBKDF2 哈希）；带口令模式（`TransferSecretMode.PassphraseEncrypted`）由 `TransferBundleEnvelopeCodec` 使用导出保护口令经 `PBKDF2-SHA256 + AES-256-GCM` 对整个数据载荷（含数据源密码与用户密码哈希）执行整包二次加密并写入 `EncryptedPayload`，外层清空明文集合、仅保留 `PayloadCounts` 摘要。
+- `GlobalTransferService` 预检与单事务导入统一经 `TryResolvePayload` 解封 `v2` 整包密文（同时兼容 `v1` 逐数据源 `ProtectedPasswordEnvelope` 旧包），所有导入作业强制 `IsEnabled = false`。

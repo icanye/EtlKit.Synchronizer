@@ -121,19 +121,37 @@ const importing = ref(false);
 const previewResult = ref<TransferPreviewResponse | null>(null);
 const importResult = ref<TransferImportResultResponse | null>(null);
 
-const bundleCounts = computed(() => ({
-  environments: loadedBundle.value?.environments?.length ?? 0,
-  users: loadedBundle.value?.users?.length ?? 0,
-  dataSources: loadedBundle.value?.dataSources?.length ?? 0,
-  jobs: loadedBundle.value?.jobs?.length ?? 0,
-  jobGrants: loadedBundle.value?.jobGrants?.length ?? 0,
-}));
+const bundleIsWholeEncrypted = computed(() => Boolean(loadedBundle.value?.encryptedPayload));
+const hasKnownBundleCounts = computed(
+  () => !bundleIsWholeEncrypted.value || Boolean(loadedBundle.value?.payloadCounts),
+);
+
+const bundleCounts = computed(() => {
+  const counts = loadedBundle.value?.payloadCounts;
+  if (bundleIsWholeEncrypted.value && counts) {
+    return {
+      environments: counts.environments ?? 0,
+      users: counts.users ?? 0,
+      dataSources: counts.dataSources ?? 0,
+      jobs: counts.jobs ?? 0,
+      jobGrants: counts.jobGrants ?? 0,
+    };
+  }
+  return {
+    environments: loadedBundle.value?.environments?.length ?? 0,
+    users: loadedBundle.value?.users?.length ?? 0,
+    dataSources: loadedBundle.value?.dataSources?.length ?? 0,
+    jobs: loadedBundle.value?.jobs?.length ?? 0,
+    jobGrants: loadedBundle.value?.jobGrants?.length ?? 0,
+  };
+});
 
 const bundleNeedsPassphrase = computed(
   () =>
-    loadedBundle.value?.secretMode === 'PassphraseEncrypted' &&
-    importSelection.includeDataSources &&
-    (loadedBundle.value.dataSources ?? []).some((d) => Boolean(d.protectedPasswordEnvelope)),
+    bundleIsWholeEncrypted.value ||
+    (loadedBundle.value?.secretMode === 'PassphraseEncrypted' &&
+      importSelection.includeDataSources &&
+      (loadedBundle.value.dataSources ?? []).some((d) => Boolean(d.protectedPasswordEnvelope))),
 );
 
 // 强耦合联动：勾选导入作业时强制勾选并锁定数据源
@@ -178,12 +196,12 @@ async function handleFileSelected(event: Event) {
     importResult.value = null;
     importPassphrase.value = '';
 
-    // 按导出包内实际存在数据的模块默认勾选
-    importSelection.includeEnvironments = (parsed.environments?.length ?? 0) > 0;
-    importSelection.includeDataSources = (parsed.dataSources?.length ?? 0) > 0;
-    importSelection.includeJobs = (parsed.jobs?.length ?? 0) > 0;
-    importSelection.includeUsers = (parsed.users?.length ?? 0) > 0;
-    importSelection.includeJobGrants = (parsed.jobGrants?.length ?? 0) > 0;
+    // 按导出包内实际存在数据的模块默认勾选（v2 整包加密优先按外层 payloadCounts 自动勾选；缺失摘要时默认放开全部）
+    importSelection.includeEnvironments = !hasKnownBundleCounts.value || bundleCounts.value.environments > 0;
+    importSelection.includeDataSources = !hasKnownBundleCounts.value || bundleCounts.value.dataSources > 0;
+    importSelection.includeJobs = !hasKnownBundleCounts.value || bundleCounts.value.jobs > 0;
+    importSelection.includeUsers = !hasKnownBundleCounts.value || bundleCounts.value.users > 0;
+    importSelection.includeJobGrants = !hasKnownBundleCounts.value || bundleCounts.value.jobGrants > 0;
     if (importSelection.includeJobs) {
       importSelection.includeDataSources = true;
     }
@@ -247,7 +265,7 @@ async function handleExecuteImport() {
         <NTabPane name="export" tab="导出配置包">
           <div class="transfer-section">
             <NAlert type="info" :bordered="false">
-              导出内容严格遵循安全护栏：永不包含登录会话（AuthSessions）；默认不导出数据源密码，如需跨服务器无损迁移请选择「口令加密导出」。
+              导出内容严格遵循安全护栏：永不包含登录会话（AuthSessions）；无密码导出不含数据源密码；若需无损迁移并防止备份文件泄漏敏感配置或用户哈希，请选择「口令整包加密导出」。
             </NAlert>
 
             <div class="block">
@@ -267,7 +285,7 @@ async function handleExecuteImport() {
                   同步作业与子任务
                 </NCheckbox>
                 <NCheckbox v-model:checked="exportSelection.includeUsers">
-                  用户账号（保留 PBKDF2 哈希）
+                  用户账号（口令模式下随整包二次加密）
                 </NCheckbox>
                 <NCheckbox v-model:checked="exportSelection.includeJobGrants">
                   用户资产权限（作业共享授权）
@@ -276,14 +294,14 @@ async function handleExecuteImport() {
             </div>
 
             <div class="block">
-              <div class="block__title">2. 数据源密码导出策略</div>
+              <div class="block__title">2. 导出加密保护策略</div>
               <NRadioGroup v-model:value="exportSecretMode">
                 <NSpace vertical :size="8">
                   <NRadio value="Omit">
-                    脱敏安全导出（默认，不导出数据源密码；跨机导入后手动补填）
+                    无密码脱敏导出（默认，明文 JSON，不导出数据源密码；跨机导入后手动补填）
                   </NRadio>
                   <NRadio value="PassphraseEncrypted">
-                    口令加密导出（使用 AES-256-GCM 加密数据源密码，导入时输入同一口令解密）
+                    口令整包加密导出（使用导出密码经 PBKDF2-SHA256 + AES-256-GCM 对整个导出数据二次加密，外层不暴露明文与用户哈希）
                   </NRadio>
                 </NSpace>
               </NRadioGroup>
@@ -296,7 +314,7 @@ async function handleExecuteImport() {
                     type="password"
                     show-password-on="click"
                     size="small"
-                    placeholder="请设置用于加密数据源密码的保护口令"
+                    placeholder="请设置用于整包加密导出数据的保护口令"
                   />
                 </div>
                 <div class="field">
@@ -351,10 +369,16 @@ async function handleExecuteImport() {
                 </NTag>
                 <NTag
                   size="small"
-                  :type="loadedBundle.secretMode === 'PassphraseEncrypted' ? 'warning' : 'default'"
+                  :type="bundleIsWholeEncrypted || loadedBundle.secretMode === 'PassphraseEncrypted' ? 'warning' : 'default'"
                   :bordered="false"
                 >
-                  凭据模式：{{ loadedBundle.secretMode === 'PassphraseEncrypted' ? '口令加密（需输入口令解密）' : '脱敏（无密码）' }}
+                  加密模式：{{
+                    bundleIsWholeEncrypted
+                      ? '口令整包二次加密（需输入口令解密）'
+                      : loadedBundle.secretMode === 'PassphraseEncrypted'
+                        ? '旧版口令加密（需输入口令解密）'
+                        : '无密码脱敏（不含数据源密码）'
+                  }}
                 </NTag>
               </div>
             </div>
@@ -365,34 +389,34 @@ async function handleExecuteImport() {
                 <div class="checkbox-grid">
                   <NCheckbox
                     v-model:checked="importSelection.includeEnvironments"
-                    :disabled="bundleCounts.environments === 0"
+                    :disabled="hasKnownBundleCounts && bundleCounts.environments === 0"
                   >
-                    环境配置（{{ bundleCounts.environments }} 条）
+                    环境配置（{{ hasKnownBundleCounts ? `${bundleCounts.environments} 条` : '待解密查看' }}）
                   </NCheckbox>
                   <NCheckbox
                     v-model:checked="importSelection.includeDataSources"
-                    :disabled="bundleCounts.dataSources === 0 || importSelection.includeJobs"
+                    :disabled="(hasKnownBundleCounts && bundleCounts.dataSources === 0) || importSelection.includeJobs"
                   >
-                    数据源（{{ bundleCounts.dataSources }} 条）
+                    数据源（{{ hasKnownBundleCounts ? `${bundleCounts.dataSources} 条` : '待解密查看' }}）
                     <span v-if="importSelection.includeJobs" class="muted-text">（勾选作业时必选）</span>
                   </NCheckbox>
                   <NCheckbox
                     v-model:checked="importSelection.includeJobs"
-                    :disabled="bundleCounts.jobs === 0"
+                    :disabled="hasKnownBundleCounts && bundleCounts.jobs === 0"
                   >
-                    同步作业（{{ bundleCounts.jobs }} 条，导入后默认不启用）
+                    同步作业（{{ hasKnownBundleCounts ? `${bundleCounts.jobs} 条，` : '' }}导入后默认不启用）
                   </NCheckbox>
                   <NCheckbox
                     v-model:checked="importSelection.includeUsers"
-                    :disabled="bundleCounts.users === 0"
+                    :disabled="hasKnownBundleCounts && bundleCounts.users === 0"
                   >
-                    用户账号（{{ bundleCounts.users }} 条）
+                    用户账号（{{ hasKnownBundleCounts ? `${bundleCounts.users} 条` : '待解密查看' }}）
                   </NCheckbox>
                   <NCheckbox
                     v-model:checked="importSelection.includeJobGrants"
-                    :disabled="bundleCounts.jobGrants === 0"
+                    :disabled="hasKnownBundleCounts && bundleCounts.jobGrants === 0"
                   >
-                    用户资产权限（{{ bundleCounts.jobGrants }} 条）
+                    用户资产权限（{{ hasKnownBundleCounts ? `${bundleCounts.jobGrants} 条` : '待解密查看' }}）
                   </NCheckbox>
                 </div>
 
@@ -423,7 +447,9 @@ async function handleExecuteImport() {
                   </NSpace>
 
                   <div v-if="bundleNeedsPassphrase" class="field" style="max-width: 380px">
-                    <label>导出保护口令 *（用于解密数据源密码）</label>
+                    <label>
+                      导出保护口令 *（{{ bundleIsWholeEncrypted ? '用于解密整包导出数据' : '用于解密数据源密码' }}）
+                    </label>
                     <NInput
                       v-model:value="importPassphrase"
                       type="password"

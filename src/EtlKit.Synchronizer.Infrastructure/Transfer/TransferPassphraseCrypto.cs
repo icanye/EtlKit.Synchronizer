@@ -4,9 +4,9 @@ using System.Text;
 namespace EtlKit.Synchronizer.Infrastructure.Transfer;
 
 /// <summary>
-/// 全局导出包敏感凭据的口令信封加解密工具：
+/// 全局导出包口令信封加解密工具：
 /// 基于 .NET 原生 <c>PBKDF2-SHA256</c>（100,000 次迭代）+ <c>AES-256-GCM</c> 认证加密，
-/// 支持将数据源密码安全跨机导出并在导入时通过口令解密后由目标机 <c>ICredentialProtector</c> 重新加密落库。
+/// 用于对带口令导出的全局配置包整包载荷（含数据源密码与用户密码哈希）及 v1 旧版数据源凭据执行安全二次加密与跨机解密。
 /// </summary>
 public static class TransferPassphraseCrypto
 {

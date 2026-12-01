@@ -304,6 +304,14 @@
 | `POST` | `/api/users/{id}/grants/sync` | 原子同步指定用户被授权作业列表 `SyncUserJobGrantsRequest { grants: [{ syncJobId, permission }] }` -> `200 SyncJobGrantResponse[]`（对 `Viewer` 拒绝 `Operate` 返 `400`） |
 | `POST` | `/api/users/{id}/transfer-assets` | 单事务将指定用户名下全部数据源与作业一键过户给目标启用 `Admin`/`Operator`：`TransferUserAssetsRequest { targetUserId }` -> `200 TransferUserAssetsResponse { transferredDataSources, transferredJobs }` |
 
+### 3.8 全局配置导入导出（仅 `Admin`）
+
+| Method | Path | 描述 |
+| :--- | :--- | :--- |
+| `POST` | `/api/transfer/export` | 按勾选模块导出全局配置包 `TransferBundle`（格式版本 `v2`，永不含 `AuthSessions`）：`SecretMode = Omit`（无密码脱敏导出，明文 JSON、不含数据源密码、保留用户原 PBKDF2 哈希）；`SecretMode = PassphraseEncrypted`（口令整包二次加密，使用导出保护口令经 PBKDF2-SHA256 + AES-256-GCM 加密完整载荷写入 `encryptedPayload`，外层仅留元数据与各模块条数摘要 `payloadCounts`，零明文与零哈希暴露） |
+| `POST` | `/api/transfer/preview` | 预检导入包（向后兼容 `v1`/`v2` 包；对整包加密包或旧版逐数据源加密包强制校验保护口令，返回各模块新建/覆盖/跳过统计及阻断错误，不修改数据库） |
+| `POST` | `/api/transfer/import` | 单事务按拓扑顺序执行全局配置导入（保持原 GUID、所有导入作业强制置为未启用、数据源密码经目标机 `ICredentialProtector` 重新加密落库） |
+
 ---
 
 ## 4. Phase 2 独立前端 (`Vue 3 latest`) 集成指南

@@ -4,15 +4,15 @@ using EtlKit.Synchronizer.Core.Enums;
 namespace EtlKit.Synchronizer.Core.Models;
 
 /// <summary>
-/// 全局导出包中数据源敏感凭据的导出策略。
+/// 全局导出包的加密保护与凭据导出策略。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TransferSecretMode
 {
-    /// <summary>脱敏安全模式（默认）：不导出数据源密码，导入新建时留空并列出待补填清单。</summary>
+    /// <summary>无密码脱敏模式（默认）：明文 JSON 导出，不含数据源密码（保留原用户 PBKDF2 哈希），导入新建数据源时密码留空并列出待补填清单。</summary>
     Omit = 0,
 
-    /// <summary>口令加密信封模式：使用一次性导出保护口令经 PBKDF2-SHA256 + AES-256-GCM 加密数据源密码，跨机导入时输入相同口令解密。</summary>
+    /// <summary>口令整包加密模式：使用用户导出时输入的保护口令经 PBKDF2-SHA256 + AES-256-GCM 对整个导出数据体（含数据源密码与用户哈希）执行二次加密，外层仅留元数据与各模块条数摘要。</summary>
     PassphraseEncrypted = 1
 }
 
@@ -55,10 +55,10 @@ public sealed class TransferSelection
 /// </summary>
 public sealed class TransferBundle
 {
-    /// <summary>当前系统支持的最高导出包格式版本号。</summary>
-    public const int CurrentFormatVersion = 1;
+    /// <summary>当前系统支持的最高导出包格式版本号（v2 支持口令整包二次加密信封，同时向后兼容 v1 导出包）。</summary>
+    public const int CurrentFormatVersion = 2;
 
-    /// <summary>导出包格式版本号（当前为 <c>1</c>；大于系统支持版本时拒绝导入）。</summary>
+    /// <summary>导出包格式版本号（当前为 <c>2</c>；大于系统支持版本时拒绝导入）。</summary>
     public int FormatVersion { get; set; } = CurrentFormatVersion;
 
     /// <summary>导出时的应用版本标识（可选）。</summary>
@@ -70,23 +70,60 @@ public sealed class TransferBundle
     /// <summary>执行导出的管理员用户名。</summary>
     public string? ExportedBy { get; set; }
 
-    /// <summary>本导出包中数据源密码的保护模式。</summary>
+    /// <summary>本导出包的加密保护与凭据导出模式。</summary>
     public TransferSecretMode SecretMode { get; set; } = TransferSecretMode.Omit;
 
-    /// <summary>环境配置列表。</summary>
+    /// <summary>
+    /// 整包加密导出包外层暴露的各模块记录条数摘要（仅在存在 <see cref="EncryptedPayload"/> 时填充），
+    /// 供导入端在解密前展示模块数量与勾选状态，不包含任何明文配置或敏感凭据。
+    /// </summary>
+    public TransferBundlePayloadCounts? PayloadCounts { get; set; }
+
+    /// <summary>
+    /// 经用户导出保护口令（PBKDF2-SHA256 + AES-256-GCM）整包二次加密后的完整数据载荷信封（<c>enc:v1:...</c>）。
+    /// 当该字段非空时，顶层各模块列表为空，所有环境、用户（含密码哈希）、数据源（含数据库密码）、作业与权限数据均封装在密文内。
+    /// </summary>
+    public string? EncryptedPayload { get; set; }
+
+    /// <summary>判断该导出包是否采用 v2 整包二次加密信封格式。</summary>
+    [JsonIgnore]
+    public bool HasEncryptedPayload => !string.IsNullOrWhiteSpace(EncryptedPayload);
+
+    /// <summary>环境配置列表（整包加密模式下为空，数据位于 <see cref="EncryptedPayload"/> 内）。</summary>
     public List<TransferEnvironmentItem> Environments { get; set; } = [];
 
-    /// <summary>用户账号列表（不含 AuthSessions）。</summary>
+    /// <summary>用户账号列表（不含 AuthSessions；整包加密模式下为空，数据位于 <see cref="EncryptedPayload"/> 内）。</summary>
     public List<TransferUserItem> Users { get; set; } = [];
 
-    /// <summary>数据源配置列表。</summary>
+    /// <summary>数据源配置列表（整包加密模式下为空，数据位于 <see cref="EncryptedPayload"/> 内）。</summary>
     public List<TransferDataSourceItem> DataSources { get; set; } = [];
 
-    /// <summary>同步作业及其分阶段子任务列表。</summary>
+    /// <summary>同步作业及其分阶段子任务列表（整包加密模式下为空，数据位于 <see cref="EncryptedPayload"/> 内）。</summary>
     public List<TransferJobItem> Jobs { get; set; } = [];
 
-    /// <summary>用户作业共享授权列表。</summary>
+    /// <summary>用户作业共享授权列表（整包加密模式下为空，数据位于 <see cref="EncryptedPayload"/> 内）。</summary>
     public List<TransferJobGrantItem> JobGrants { get; set; } = [];
+}
+
+/// <summary>
+/// 整包加密导出包外层公开的各模块记录条数摘要（零明文配置与零凭据泄漏）。
+/// </summary>
+public sealed class TransferBundlePayloadCounts
+{
+    /// <summary>环境配置条数。</summary>
+    public int Environments { get; set; }
+
+    /// <summary>用户账号条数。</summary>
+    public int Users { get; set; }
+
+    /// <summary>数据源配置条数。</summary>
+    public int DataSources { get; set; }
+
+    /// <summary>同步作业条数。</summary>
+    public int Jobs { get; set; }
+
+    /// <summary>用户资产权限条数。</summary>
+    public int JobGrants { get; set; }
 }
 
 /// <summary>导出包中的单个运行环境配置项。</summary>
@@ -170,7 +207,7 @@ public sealed class TransferDataSourceItem
     public string? Username { get; set; }
 
     /// <summary>
-    /// 经一次性口令 AES-256-GCM 加密的凭据信封（仅在 <see cref="TransferSecretMode.PassphraseEncrypted"/> 模式下填充）。
+    /// 经一次性口令 AES-256-GCM 加密的凭据信封（仅用于兼容 v1 导出包的逐项数据源加密格式；v2 整包加密时敏感凭据统一封装在 <see cref="TransferBundle.EncryptedPayload"/> 内）。
     /// </summary>
     public string? ProtectedPasswordEnvelope { get; set; }
 
@@ -325,7 +362,7 @@ public sealed class TransferExportRequest
     /// <summary>要导出的模块勾选项。</summary>
     public TransferSelection Selection { get; init; } = new();
 
-    /// <summary>数据源凭据导出策略（默认脱敏不导出密码）。</summary>
+    /// <summary>导出保护模式（默认无密码脱敏导出；选 <see cref="TransferSecretMode.PassphraseEncrypted"/> 时使用口令整包二次加密）。</summary>
     public TransferSecretMode SecretMode { get; init; } = TransferSecretMode.Omit;
 
     /// <summary>当 <see cref="SecretMode"/> 为 <see cref="TransferSecretMode.PassphraseEncrypted"/> 时必填的保护口令（长度 ≥ 8）。</summary>
@@ -344,7 +381,7 @@ public sealed class TransferImportRequest
     /// <summary>同 GUID 或同名冲突策略（默认跳过已存在）。</summary>
     public TransferConflictPolicy ConflictPolicy { get; init; } = TransferConflictPolicy.SkipExisting;
 
-    /// <summary>当导出包采用 <see cref="TransferSecretMode.PassphraseEncrypted"/> 时用于解密数据源密码的口令。</summary>
+    /// <summary>当导出包采用口令整包加密（v2）或旧版数据源密码加密（v1）时用于解密的保护口令。</summary>
     public string? Passphrase { get; init; }
 
     /// <summary>导入作业时是否保留导出包中的历史水位线（默认 false，清空水位线防止新库错位）。</summary>
@@ -388,7 +425,7 @@ public sealed class TransferPreviewResponse
     /// <summary>导出包凭据保护模式。</summary>
     public TransferSecretMode SecretMode { get; init; }
 
-    /// <summary>是否需要用户输入保护口令才能解密数据源密码。</summary>
+    /// <summary>是否需要用户输入保护口令才能解密导出包或数据源密码。</summary>
     public bool RequiresPassphrase { get; init; }
 
     /// <summary>是否通过全部前置校验可直接执行导入。</summary>

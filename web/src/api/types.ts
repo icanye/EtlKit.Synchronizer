@@ -127,6 +127,7 @@ export type ActiveRunsCountResponse =
 export type TransferSecretMode = Schemas['TransferSecretMode'];
 export type TransferConflictPolicy = Schemas['TransferConflictPolicy'];
 export type TransferSelection = Schemas['TransferSelection'];
+export type TransferBundlePayloadCounts = Schemas['TransferBundlePayloadCounts'];
 export type TransferBundle = Schemas['TransferBundle'];
 export type TransferExportRequest = Schemas['TransferExportRequest'];
 export type TransferImportRequest = Schemas['TransferImportRequest'];
