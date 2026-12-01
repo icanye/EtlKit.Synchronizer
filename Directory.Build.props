@@ -3,6 +3,8 @@
     <TargetFramework>net9.0</TargetFramework>
     <RollForward>LatestMajor</RollForward>
     <LangVersion>latest</LangVersion>
+    <Version>1.0.0-rc1</Version>
+    <InformationalVersion>1.0-rc1</InformationalVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

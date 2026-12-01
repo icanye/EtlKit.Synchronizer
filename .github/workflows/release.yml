@@ -1,0 +1,88 @@
+name: Build and Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Package and Publish Release Zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION="${TAG_NAME#v}"
+          ZIP_NAME="EtlKit.Synchronizer ${VERSION} release.zip"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore, build and test .NET solution
+        run: |
+          dotnet restore EtlKit.Synchronizer.sln
+          dotnet build EtlKit.Synchronizer.sln -c Release --no-restore
+          dotnet test EtlKit.Synchronizer.sln -c Release --no-build --verbosity minimal
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Vue 3 frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Publish unified API + SPA release bundle
+        shell: bash
+        run: |
+          rm -rf release_staging
+          mkdir -p release_staging
+          dotnet publish src/EtlKit.Synchronizer.Api/EtlKit.Synchronizer.Api.csproj \
+            -c Release \
+            -o release_staging
+          mkdir -p release_staging/wwwroot
+          cp -r web/dist/. release_staging/wwwroot/
+          cp README.md release_staging/
+          (cd release_staging && zip -r "../${{ steps.meta.outputs.zip_name }}" .)
+          ls -lh "${{ steps.meta.outputs.zip_name }}"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "EtlKit.Synchronizer ${{ steps.meta.outputs.version }}"
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.zip_name }}
