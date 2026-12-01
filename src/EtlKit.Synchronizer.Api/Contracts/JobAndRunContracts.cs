@@ -75,9 +75,6 @@ public sealed class UpsertSyncTableTaskRequest
     public Guid? Id { get; init; }
 
     /// <summary>
-    /// 分阶段执行序号（从 1 开始升序执行）。
-    /// </summary>
-    /// <summary>
     /// 任务标题（默认 <c>State N</c>，<c>N</c> 为第几个任务）。
     /// </summary>
     public string? Title { get; init; }
@@ -87,12 +84,9 @@ public sealed class UpsertSyncTableTaskRequest
     /// </summary>
     public string? Description { get; init; }
 
-    /// <summary>任务标题（默认 <c>State N</c>）。</summary>
-    public string? Title { get; init; }
-
-    /// <summary>可选任务描述。</summary>
-    public string? Description { get; init; }
-
+    /// <summary>
+    /// 分阶段执行序号（从 1 开始升序执行）。
+    /// </summary>
     public int ExecutionStage { get; init; } = 1;
 
     /// <summary>
@@ -400,6 +394,12 @@ public sealed class SyncTableTaskResponse
 
     /// <summary>所属父作业 ID。</summary>
     public Guid SyncJobId { get; init; }
+
+    /// <summary>任务标题（默认 <c>State N</c>）。</summary>
+    public string? Title { get; init; }
+
+    /// <summary>可选任务描述。</summary>
+    public string? Description { get; init; }
 
     /// <summary>升序阶段编号（1, 2, 3...）。</summary>
     public int ExecutionStage { get; init; }
