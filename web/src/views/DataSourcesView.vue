@@ -62,6 +62,7 @@ const scopedEngineCounts = computed<Record<DbEngine, number>>(() => {
     Doris: 0,
     Oracle: 0,
     Postgres: 0,
+    HttpApi: 0,
   };
   for (const ds of scopeFilteredRows.value) {
     if (ds.engine && ds.engine in counts) counts[ds.engine] += 1;

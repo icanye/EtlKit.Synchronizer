@@ -31,6 +31,10 @@ public static class JobEndpoints
             .WithSummary("获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态")
             .Produces<IReadOnlyList<SyncJobSummaryResponse>>(StatusCodes.Status200OK);
 
+        group.MapGet("/paged", GetPagedJobsAsync)
+            .WithSummary("按筛选条件分页获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态")
+            .Produces<PagedJobsResponse>(StatusCodes.Status200OK);
+
         group.MapGet("/{id:guid}", GetJobByIdAsync)
             .WithSummary("获取单个可见同步作业完整配置、内联数据源快照及所有分阶段子表任务")
             .Produces<SyncJobDetailResponse>(StatusCodes.Status200OK)
@@ -98,6 +102,94 @@ public static class JobEndpoints
             .OrderBy(j => j.Name)
             .ToListAsync(ct);
 
+        IReadOnlyList<SyncJobSummaryResponse> responses = await BuildJobSummaryResponsesAsync(
+            jobs, user, db, accessGuard, orchestrator, ct);
+
+        return Results.Ok(responses);
+    }
+
+    private static async Task<IResult> GetPagedJobsAsync(
+        string? keyword,
+        string? environmentKey,
+        string? scope,
+        ClaimsPrincipal principal,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        ISyncJobOrchestrator orchestrator,
+        CancellationToken ct,
+        int page = 1,
+        int pageSize = 20)
+    {
+        CurrentUserContext user = accessGuard.ResolveCurrentUser(principal);
+        IQueryable<SyncJob> query = accessGuard.ScopeVisibleJobs(db, user).AsNoTracking();
+
+        string? normalizedScope = scope?.Trim();
+        if (string.Equals(normalizedScope, "MINE", StringComparison.OrdinalIgnoreCase))
+        {
+            query = query.Where(j => j.OwnerUserId == user.UserId);
+        }
+        else if (string.Equals(normalizedScope, "SHARED", StringComparison.OrdinalIgnoreCase))
+        {
+            query = query.Where(j =>
+                j.OwnerUserId != user.UserId
+                && db.SyncJobGrants.Any(g => g.SyncJobId == j.Id && g.UserId == user.UserId));
+        }
+
+        if (!string.IsNullOrWhiteSpace(environmentKey))
+        {
+            string envLower = environmentKey.Trim().ToLower();
+            query = query.Where(j => j.EnvironmentKey.ToLower() == envLower);
+        }
+
+        if (!string.IsNullOrWhiteSpace(keyword))
+        {
+            string kwLower = keyword.Trim().ToLower();
+            query = query.Where(j =>
+                j.Name.ToLower().Contains(kwLower)
+                || (j.Description != null && j.Description.ToLower().Contains(kwLower)));
+        }
+
+        int effectivePage = page < 1 ? 1 : page;
+        int effectivePageSize = Math.Clamp(pageSize <= 0 ? 20 : pageSize, 1, 100);
+        int totalCount = await query.CountAsync(ct);
+
+        // 防范超大页码触发 32 位整型乘法溢出
+        long offset = (long)(effectivePage - 1) * effectivePageSize;
+        List<SyncJob> pageJobs = offset >= totalCount
+            ? []
+            : await query
+                .Include(j => j.Tasks)
+                .OrderBy(j => j.Name)
+                .ThenBy(j => j.Id)
+                .Skip((int)offset)
+                .Take(effectivePageSize)
+                .ToListAsync(ct);
+
+        IReadOnlyList<SyncJobSummaryResponse> items = await BuildJobSummaryResponsesAsync(
+            pageJobs, user, db, accessGuard, orchestrator, ct);
+
+        return Results.Ok(new PagedJobsResponse
+        {
+            Items = items,
+            TotalCount = totalCount,
+            Page = effectivePage,
+            PageSize = effectivePageSize,
+        });
+    }
+
+    private static async Task<IReadOnlyList<SyncJobSummaryResponse>> BuildJobSummaryResponsesAsync(
+        IReadOnlyList<SyncJob> jobs,
+        CurrentUserContext user,
+        SynchronizerDbContext db,
+        IResourceAccessGuard accessGuard,
+        ISyncJobOrchestrator orchestrator,
+        CancellationToken ct)
+    {
+        if (jobs.Count == 0)
+        {
+            return [];
+        }
+
         List<Guid> jobIds = jobs.Select(j => j.Id).ToList();
         Dictionary<Guid, SyncRun> latestRunsByJob = await LoadLatestRunsByJobAsync(db, jobIds, ct);
         Dictionary<Guid, OwnerDisplayInfo> ownerMap = await accessGuard.LoadOwnerInfoMapAsync(
@@ -117,7 +209,7 @@ public static class JobEndpoints
         HashSet<Guid> activeRunIds = orchestrator.GetActiveRunIds().ToHashSet();
         DateTime nowUtc = DateTime.UtcNow;
 
-        var responses = jobs.Select(job =>
+        return jobs.Select(job =>
         {
             latestRunsByJob.TryGetValue(job.Id, out SyncRun? latest);
             bool isRunning = IsJobRunning(job.Id, latest, activeRunIds, orchestrator);
@@ -127,8 +219,6 @@ public static class JobEndpoints
             ResourceAccessLevel effectiveAccess = ComputeEffectiveJobAccess(user, job, grantMap, accessGuard);
             return ApiDtoMapper.ToSummaryResponse(job, latest, isRunning, nowUtc, ownerInfo, effectiveAccess, dataSourceRefs);
         }).ToList();
-
-        return Results.Ok(responses);
     }
 
     private static async Task<IResult> GetJobByIdAsync(

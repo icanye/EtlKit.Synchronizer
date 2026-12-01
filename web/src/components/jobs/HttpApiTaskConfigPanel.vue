@@ -7,7 +7,7 @@ import {
 import { Play } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse } from '@/api/client';
 import type {
-  HttpApiPaginationMode, HttpApiSourceConfig, InspectApiSchemaResponse, TableSchemaResponse,
+  HttpApiPaginationMode, HttpApiPaginationOptions, HttpApiSourceConfig, InspectApiSchemaResponse, TableSchemaResponse,
 } from '@/api/types';
 import KeyValueTable from '@/components/common/KeyValueTable.vue';
 
@@ -57,7 +57,7 @@ const QUICK_FUNC_PRESETS: ReadonlyArray<{ param: string; expr: string; label: st
   { param: 'since', expr: "Watermark('1970-01-01')", label: 'Watermark()' },
 ];
 
-const pagination = computed(() => props.modelValue.pagination ?? { mode: 'None', startPage: 1, pageSize: 100, maxPages: 1000 });
+const pagination = computed<HttpApiPaginationOptions>(() => props.modelValue.pagination ?? { mode: 'None', startPage: 1, pageSize: 100, maxPages: 1000 });
 const pagingMode = computed<HttpApiPaginationMode>(() => pagination.value.mode ?? 'None');
 const previewColumns = computed(() => (probeResult.value?.schema?.columns ?? []).map((c) => c.name ?? '').filter(Boolean));
 const previewRows = computed(() => (probeResult.value?.sampleRows ?? []).slice(0, 5));

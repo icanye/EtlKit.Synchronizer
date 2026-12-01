@@ -11,7 +11,7 @@ declare module 'vue-router' {
     /** 可选父级面包屑跳转路径 */
     parentPath?: string;
     /** 侧边栏高亮的一级导航标识 */
-    navKey?: 'jobs' | 'runs' | 'datasources' | 'environments' | 'users';
+    navKey?: 'jobs' | 'runs' | 'datasources' | 'environments' | 'users' | 'transfer';
     /** 无需身份认证即可访问的公开路由（如 /login） */
     public?: boolean;
     /** 独立全屏页面（不挂载 AppShell 侧边栏与顶栏） */

@@ -20,6 +20,7 @@ export const useDataSourceStore = defineStore('datasources', () => {
       Doris: 0,
       Oracle: 0,
       Postgres: 0,
+      HttpApi: 0,
     };
     for (const ds of items.value) {
       if (ds.engine && ds.engine in counts) {

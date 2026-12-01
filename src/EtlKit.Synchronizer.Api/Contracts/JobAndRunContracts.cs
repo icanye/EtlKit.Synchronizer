@@ -622,6 +622,24 @@ public sealed class ActiveRunsCountResponse
 }
 
 /// <summary>
+/// 同步作业分页查询响应视图（<c>GET /api/jobs/paged</c>）。
+/// </summary>
+public sealed class PagedJobsResponse
+{
+    /// <summary>当前页同步作业摘要列表（包含子任务展开行摘要）。</summary>
+    public IReadOnlyList<SyncJobSummaryResponse> Items { get; init; } = [];
+
+    /// <summary>符合筛选条件的同步作业总记录数。</summary>
+    public int TotalCount { get; init; }
+
+    /// <summary>当前页码（从 1 开始）。</summary>
+    public int Page { get; init; }
+
+    /// <summary>每页记录数。</summary>
+    public int PageSize { get; init; }
+}
+
+/// <summary>
 /// 分页查询运行历史的响应视图。
 /// </summary>
 public sealed class PagedRunsResponse

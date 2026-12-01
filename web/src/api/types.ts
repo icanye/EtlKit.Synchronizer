@@ -97,6 +97,7 @@ export type SchemaPlanResponse = Schemas['SchemaPlanResponse'];
 
 /* ===================== 同步作业与表任务 DTO ===================== */
 export type SyncJobSummaryResponse = Schemas['SyncJobSummaryResponse'];
+export type PagedJobsResponse = Schemas['PagedJobsResponse'];
 export type JobDataSourceRefResponse = NonNullable<SyncJobSummaryResponse['sourceDataSources']>[number];
 export type JobTaskSummaryResponse = Schemas['JobTaskSummaryResponse'];
 export type SyncJobDetailResponse = Schemas['SyncJobDetailResponse'];

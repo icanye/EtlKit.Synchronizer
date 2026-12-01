@@ -2184,6 +2184,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/jobs/paged": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * /api/jobs/paged · 按筛选条件分页获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态
+         * @description 按筛选条件分页获取当前用户可见的同步作业摘要、下次 Cron 计划触发时间与最近运行状态
+         */
+        get: {
+            parameters: {
+                query?: {
+                    keyword?: string;
+                    environmentKey?: string;
+                    scope?: string;
+                    page?: number;
+                    pageSize?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PagedJobsResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/jobs": {
         parameters: {
             query?: never;
@@ -3362,6 +3407,15 @@ export interface components {
         NullableOfSyncRunStatus2: "Queued" | "Running" | "Succeeded" | "PartiallyFailed" | "Failed" | "Cancelled" | null;
         /** @enum {unknown} */
         OracleEmptyStringPolicy: "RelaxColumnNullability" | "ReplaceWithSingleSpace" | "FailOnEmpty";
+        PagedJobsResponse: {
+            items?: components["schemas"]["SyncJobSummaryResponse"][];
+            /** Format: int32 */
+            totalCount?: number;
+            /** Format: int32 */
+            page?: number;
+            /** Format: int32 */
+            pageSize?: number;
+        };
         PagedRunsResponse: {
             items?: components["schemas"]["SyncRunSummaryResponse"][];
             /** Format: int32 */

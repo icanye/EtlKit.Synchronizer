@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue';
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   NButton, NDataTable, NEmpty, NInput, NPopover, NSelect, NSpace, NSwitch, NTag, NTooltip,
-  type DataTableColumns, useDialog, useMessage,
+  type DataTableColumns, type PaginationProps, useDialog, useMessage,
 } from 'naive-ui';
 import { ChevronDown, Eye, History, Pencil, Play, Plus, RefreshCw, Search, Share2, Trash2 } from 'lucide-vue-next';
 import { apiClient, extractErrorMessage, unwrapApiResponse, unwrapVoidResponse } from '@/api/client';
 import type { SyncJobSummaryResponse } from '@/api/types';
-import { formatDateTime, formatRelativeTime } from '@/composables/useFormatters';
+import { formatDateTime, formatNumber, formatRelativeTime } from '@/composables/useFormatters';
 import {
   canEditResource,
   canOperateResource,
@@ -37,9 +37,15 @@ const canWrite = computed(() => authStore.canWrite);
 
 const jobs = ref<SyncJobSummaryResponse[]>([]);
 const loading = ref(false);
+const totalCount = ref(0);
+const page = ref(1);
+const pageSize = ref(20);
 const scopeFilter = ref<'ALL' | 'MINE' | 'SHARED'>('ALL');
 const keyword = ref('');
 const envFilter = ref<string | null>(null);
+let loadSeq = 0;
+let disposed = false;
+let keywordTimer: ReturnType<typeof setTimeout> | null = null;
 const togglingId = ref<string | null>(null);
 const triggeringId = ref<string | null>(null);
 /** 受控记录当前展开环境覆盖触发浮层的作业 ID，点击任意触发项后立即关闭（BUG-FE-10） */
@@ -79,16 +85,11 @@ const envFilterOptions = computed(() => {
   return [{ label: '全部环境', value: '__ALL__' }, ...keys.map((k) => ({ label: k, value: k }))];
 });
 
-const filteredJobs = computed(() => {
-  const q = keyword.value.trim().toLowerCase();
-  const env = envFilter.value && envFilter.value !== '__ALL__' ? envFilter.value.toLowerCase() : null;
-  return jobs.value.filter((job) => {
-    if (canWrite.value && scopeFilter.value === 'MINE' && !isOwnedByMe(job)) return false;
-    if (canWrite.value && scopeFilter.value === 'SHARED' && !isSharedToMe(job)) return false;
-    if (env && (job.environmentKey ?? '').toLowerCase() !== env) return false;
-    return !q || (job.name ?? '').toLowerCase().includes(q) || (job.description ?? '').toLowerCase().includes(q);
-  });
-});
+const hasActiveFilter = computed(() =>
+  Boolean(keyword.value.trim())
+  || Boolean(envFilter.value && envFilter.value !== '__ALL__')
+  || (canWrite.value && scopeFilter.value !== 'ALL'),
+);
 
 function openShareModal(row: SyncJobSummaryResponse) {
   if (!row.id) return;
@@ -116,15 +117,86 @@ async function handleOwnerTransferred() {
 }
 
 async function loadJobs() {
+  const seq = ++loadSeq;
   loading.value = true;
   try {
-    jobs.value = unwrapApiResponse(await apiClient.GET('/api/jobs')) ?? [];
+    const q = keyword.value.trim();
+    const env = envFilter.value && envFilter.value !== '__ALL__' ? envFilter.value : undefined;
+    const scope = canWrite.value && scopeFilter.value !== 'ALL' ? scopeFilter.value : undefined;
+    const res = await apiClient.GET('/api/jobs/paged', {
+      params: {
+        query: {
+          keyword: q || undefined,
+          environmentKey: env,
+          scope,
+          page: page.value,
+          pageSize: pageSize.value,
+        },
+      },
+    });
+    const data = unwrapApiResponse(res);
+    if (disposed || seq !== loadSeq) return;
+    const items = data.items ?? [];
+    const total = data.totalCount ?? 0;
+    // 若删除或筛选导致当前页越界，自动回退到最后一有效页重新加载。
+    if (page.value > 1 && items.length === 0 && total > 0) {
+      page.value = Math.max(1, Math.ceil(total / pageSize.value));
+      void loadJobs();
+      return;
+    }
+    jobs.value = items;
+    totalCount.value = total;
   } catch (err) {
-    message.error(extractErrorMessage(err, '加载同步作业列表失败'));
+    if (!disposed && seq === loadSeq) {
+      message.error(extractErrorMessage(err, '加载同步作业列表失败'));
+    }
   } finally {
-    loading.value = false;
+    if (!disposed && seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
+
+const pagination = reactive<PaginationProps>({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [10, 20, 50, 100],
+  prefix: ({ itemCount }) => `共 ${formatNumber(itemCount)} 条作业`,
+  onChange: (nextPage: number) => {
+    page.value = nextPage;
+    expandedRowKeys.value = [];
+    void loadJobs();
+  },
+  onUpdatePageSize: (nextSize: number) => {
+    pageSize.value = nextSize;
+    page.value = 1;
+    expandedRowKeys.value = [];
+    void loadJobs();
+  },
+});
+
+watch([page, pageSize, totalCount], ([p, ps, total]) => {
+  pagination.page = p;
+  pagination.pageSize = ps;
+  pagination.itemCount = total;
+});
+
+watch([scopeFilter, envFilter], () => {
+  page.value = 1;
+  expandedRowKeys.value = [];
+  void loadJobs();
+});
+
+watch(keyword, () => {
+  if (keywordTimer) clearTimeout(keywordTimer);
+  keywordTimer = setTimeout(() => {
+    page.value = 1;
+    expandedRowKeys.value = [];
+    void loadJobs();
+  }, 250);
+});
 
 async function handleToggleEnabled(row: SyncJobSummaryResponse, nextVal: boolean) {
   if (!row.id) return;
@@ -362,6 +434,15 @@ onMounted(async () => {
     await loadJobs();
   }
 });
+
+onUnmounted(() => {
+  disposed = true;
+  loadSeq += 1;
+  if (keywordTimer) {
+    clearTimeout(keywordTimer);
+    keywordTimer = null;
+  }
+});
 </script>
 
 <template>
@@ -399,19 +480,19 @@ onMounted(async () => {
     </div>
 
     <div class="surface-card table-wrap">
-      <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''"
+      <NDataTable remote :columns="columns" :data="jobs" :loading="loading" :pagination="pagination" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''"
         v-model:expanded-row-keys="expandedRowKeys" :bordered="false" size="small" :scroll-x="1040">
         <template #empty>
           <NEmpty
             :description="
-              !canWrite && jobs.length === 0
-                ? '暂无已授权的同步作业，请联系管理员或作业负责人为您分配查看权限'
-                : canWrite
-                  ? '暂无同步作业，点击右上角创建首个 5×5 数据同步任务'
-                  : '暂无符合筛选条件的同步作业'
+              hasActiveFilter
+                ? '暂无符合筛选条件的同步作业'
+                : !canWrite && totalCount === 0
+                  ? '暂无已授权的同步作业，请联系管理员或作业负责人为您分配查看权限'
+                  : '暂无同步作业，点击右上角创建首个 5×5 数据同步任务'
             "
           >
-            <template v-if="canWrite" #extra><NButton size="small" type="primary" @click="router.push('/jobs/new')">新建作业</NButton></template>
+            <template v-if="canWrite && !hasActiveFilter" #extra><NButton size="small" type="primary" @click="router.push('/jobs/new')">新建作业</NButton></template>
           </NEmpty>
         </template>
       </NDataTable>
