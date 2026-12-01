@@ -624,7 +624,12 @@ public static class JobEndpoints
                 }
 
                 db.SyncTableTasks.Add(mapped);
-                job.Tasks.Add(mapped);
+                // EF Core 关系修复（Relationship Fix-up）在 Add 时会自动将同 SyncJobId 的实体并入已追踪的 job.Tasks；
+                // 仅在未包含时兜底追加，防止 List<SyncTableTask> 出现重复引用导致保存响应返回双份新建任务卡片。
+                if (!job.Tasks.Contains(mapped))
+                {
+                    job.Tasks.Add(mapped);
+                }
             }
         }
 

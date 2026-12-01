@@ -190,7 +190,14 @@ function hydrateFromDetail(detail: SyncJobDetailResponse) {
     isEnabled: detail.isEnabled ?? true, continueOnStageFailure: detail.continueOnStageFailure ?? false,
   });
   // 关键水位线保护：preserveIdentity=true 原样保留每个既有任务的 id 与 lastWatermarkValue，同时缓存数据源只读快照。
-  tasks.value = (detail.tasks ?? []).map((t) => ({
+  const seenTaskIds = new Set<string>();
+  const uniqueTasks = (detail.tasks ?? []).filter((t) => {
+    if (!t.id) return true;
+    if (seenTaskIds.has(t.id)) return false;
+    seenTaskIds.add(t.id);
+    return true;
+  });
+  tasks.value = uniqueTasks.map((t) => ({
     clientKey: t.id ?? nextClientKey(),
     data: normalizeTask(t, true),
     snapshot: buildSnapshotFromTask(t),
@@ -394,8 +401,9 @@ function buildPayload(): UpsertSyncJobRequest | null {
         ...e.data,
         id: e.data.id ?? null,
         sourceKind,
-        sourceSchema: sourceKind === 'CustomSql' ? null : (e.data.sourceSchema?.trim() || null),
+        sourceSchema: (sourceKind === 'CustomSql' || sourceKind === 'HttpApi') ? null : (e.data.sourceSchema?.trim() || null),
         sourceQuerySql: sourceKind === 'CustomSql' ? (e.data.sourceQuerySql?.trim() || null) : null,
+        sourceApiConfig: sourceKind === 'HttpApi' ? (e.data.sourceApiConfig ?? null) : null,
         lastWatermarkValue: null,
         resetWatermark: Boolean(e.data.resetWatermark),
       };
