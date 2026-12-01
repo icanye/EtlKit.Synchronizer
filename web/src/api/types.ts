@@ -122,6 +122,17 @@ export type CancelRunResponse = Schemas['CancelRunResponse'];
 export type ActiveRunsCountResponse =
   paths['/api/runs/active-count']['get']['responses'][200]['content']['application/json'];
 
+/* ===================== 全局导入导出 DTO ===================== */
+export type TransferSecretMode = Schemas['TransferSecretMode'];
+export type TransferConflictPolicy = Schemas['TransferConflictPolicy'];
+export type TransferSelection = Schemas['TransferSelection'];
+export type TransferBundle = Schemas['TransferBundle'];
+export type TransferExportRequest = Schemas['TransferExportRequest'];
+export type TransferImportRequest = Schemas['TransferImportRequest'];
+export type TransferModuleStats = Schemas['TransferModuleStats'];
+export type TransferPreviewResponse = Schemas['TransferPreviewResponse'];
+export type TransferImportResultResponse = Schemas['TransferImportResultResponse'];
+
 /* ===================== 健康检查响应 ===================== */
 export interface HealthStatusResponse {
   status: string;

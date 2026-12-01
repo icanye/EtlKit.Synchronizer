@@ -336,6 +336,7 @@ app.MapDataSourceEndpoints();
 app.MapSchemaEndpoints();
 app.MapJobEndpoints();
 app.MapRunEndpoints();
+app.MapTransferEndpoints();
 
 if (hasEmbeddedSpa)
 {

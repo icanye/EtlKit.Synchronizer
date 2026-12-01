@@ -104,6 +104,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '用户管理', navKey: 'users', requiresAdmin: true },
   },
   {
+    path: '/transfer',
+    name: 'transfer',
+    component: () => import('@/views/TransferView.vue'),
+    meta: { title: '导入导出', navKey: 'transfer', requiresAdmin: true },
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: '/jobs',
   },

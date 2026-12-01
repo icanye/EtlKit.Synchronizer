@@ -475,6 +475,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/transfer/export": {
+        parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+        get?: never; put?: never; delete?: never; options?: never; head?: never; patch?: never; trace?: never;
+        post: {
+            parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+            requestBody: { content: { "application/json": components["schemas"]["TransferExportRequest"]; }; };
+            responses: { 200: { headers: { [name: string]: unknown; }; content: { "application/json": components["schemas"]["TransferBundle"]; }; }; };
+        };
+    };
+    "/api/transfer/preview": {
+        parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+        get?: never; put?: never; delete?: never; options?: never; head?: never; patch?: never; trace?: never;
+        post: {
+            parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+            requestBody: { content: { "application/json": components["schemas"]["TransferImportRequest"]; }; };
+            responses: { 200: { headers: { [name: string]: unknown; }; content: { "application/json": components["schemas"]["TransferPreviewResponse"]; }; }; };
+        };
+    };
+    "/api/transfer/import": {
+        parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+        get?: never; put?: never; delete?: never; options?: never; head?: never; patch?: never; trace?: never;
+        post: {
+            parameters: { query?: never; header?: never; path?: never; cookie?: never; };
+            requestBody: { content: { "application/json": components["schemas"]["TransferImportRequest"]; }; };
+            responses: { 200: { headers: { [name: string]: unknown; }; content: { "application/json": components["schemas"]["TransferImportResultResponse"]; }; }; };
+        };
+    };
     "/api/users": {
         parameters: {
             query?: never;
@@ -3935,6 +3962,83 @@ export interface components {
             permission?: components["schemas"]["SyncJobGrantPermission"];
         };
         /** @enum {unknown} */
+        TransferSecretMode: "Omit" | "PassphraseEncrypted";
+        TransferConflictPolicy: "SkipExisting" | "OverwriteExisting";
+        TransferSelection: {
+            includeEnvironments?: boolean;
+            includeDataSources?: boolean;
+            includeJobs?: boolean;
+            includeUsers?: boolean;
+            includeJobGrants?: boolean;
+        };
+        TransferDataSourceItem: {
+            id?: string | null;
+            name?: string;
+            engine?: components["schemas"]["DbEngine"];
+            host?: string;
+            port?: number | null;
+            databaseName?: string | null;
+            defaultSchema?: string | null;
+            username?: string | null;
+            protectedPasswordEnvelope?: string | null;
+            environmentKey?: string | null;
+            options?: components["schemas"]["DriverProfileOptionsDto"] | null;
+            ownerUserId?: string | null;
+            shareScope?: components["schemas"]["DataSourceShareScope"] | null;
+        };
+        TransferBundle: {
+            formatVersion?: number;
+            appVersion?: string | null;
+            exportedAtUtc?: string;
+            exportedBy?: string | null;
+            secretMode?: components["schemas"]["TransferSecretMode"];
+            environments?: Record<string, unknown>[];
+            users?: Record<string, unknown>[];
+            dataSources?: components["schemas"]["TransferDataSourceItem"][];
+            jobs?: Record<string, unknown>[];
+            jobGrants?: Record<string, unknown>[];
+        };
+        TransferExportRequest: {
+            selection?: components["schemas"]["TransferSelection"];
+            secretMode?: components["schemas"]["TransferSecretMode"];
+            passphrase?: string | null;
+        };
+        TransferImportRequest: {
+            bundle?: components["schemas"]["TransferBundle"];
+            selection?: components["schemas"]["TransferSelection"];
+            conflictPolicy?: components["schemas"]["TransferConflictPolicy"];
+            passphrase?: string | null;
+            preserveWatermarks?: boolean;
+            resetImportedUserPasswords?: boolean;
+        };
+        TransferModuleStats: {
+            module?: string;
+            selected?: boolean;
+            totalInBundle?: number;
+            toCreate?: number;
+            toOverwrite?: number;
+            toSkip?: number;
+        };
+        TransferPreviewResponse: {
+            formatVersion?: number;
+            exportedAtUtc?: string;
+            secretMode?: components["schemas"]["TransferSecretMode"];
+            requiresPassphrase?: boolean;
+            canImport?: boolean;
+            modules?: components["schemas"]["TransferModuleStats"][];
+            errors?: string[];
+            warnings?: string[];
+        };
+        TransferGeneratedUserPassword: {
+            username?: string;
+            initialPassword?: string;
+        };
+        TransferImportResultResponse: {
+            modules?: components["schemas"]["TransferModuleStats"][];
+            dataSourcesNeedingPassword?: string[];
+            generatedUserPasswords?: components["schemas"]["TransferGeneratedUserPassword"][];
+            warnings?: string[];
+        };
         UserRole: "Admin" | "Operator" | "Viewer";
     };
     responses: never;

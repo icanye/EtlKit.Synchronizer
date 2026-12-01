@@ -53,6 +53,7 @@ const navItems = computed(() => {
   }
   if (authStore.isAdmin) {
     items.push({ key: 'users', label: '用户管理', to: '/users' });
+    items.push({ key: 'transfer', label: '导入导出', to: '/transfer' });
   }
   return items;
 });

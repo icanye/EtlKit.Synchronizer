@@ -2,6 +2,7 @@ using EtlKit.Synchronizer.Core.Abstractions;
 using EtlKit.Synchronizer.Infrastructure.Orchestration;
 using EtlKit.Synchronizer.Infrastructure.Persistence;
 using EtlKit.Synchronizer.Infrastructure.Security;
+using EtlKit.Synchronizer.Infrastructure.Transfer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -68,6 +69,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<NativeSyncJobOrchestrator>();
         services.AddSingleton<ISyncJobOrchestrator>(sp => sp.GetRequiredService<NativeSyncJobOrchestrator>());
         services.AddHostedService<SyncSchedulerHostedService>();
+        services.AddSingleton<GlobalTransferService>();
 
         return services;
     }
