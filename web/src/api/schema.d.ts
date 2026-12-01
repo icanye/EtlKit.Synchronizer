@@ -3251,6 +3251,28 @@ export interface components {
             querySql?: string;
             environmentKey?: string | null;
         };
+        JobTaskSummaryResponse: {
+            /** Format: uuid */
+            id?: string;
+            title?: string | null;
+            description?: string | null;
+            /** Format: int32 */
+            executionStage?: number;
+            isEnabled?: boolean;
+            sourceKind?: components["schemas"]["SyncSourceKind"];
+            sourceEngine?: components["schemas"]["NullableOfDbEngine"];
+            sourceDataSourceName?: string | null;
+            sourceSchema?: string | null;
+            sourceTable?: string;
+            targetEngine?: components["schemas"]["NullableOfDbEngine"];
+            targetDataSourceName?: string | null;
+            targetSchema?: string | null;
+            targetTable?: string;
+            syncMode?: components["schemas"]["SyncMode"];
+            /** Format: int32 */
+            batchSize?: number;
+            watermarkColumn?: string | null;
+        };
         JobDataSourceRefResponse: {
             /** Format: uuid */
             id?: string;
@@ -3459,6 +3481,7 @@ export interface components {
             effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
             sourceDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
             targetDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
+            taskSummaries?: components["schemas"]["JobTaskSummaryResponse"][];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */
@@ -3514,6 +3537,7 @@ export interface components {
             effectiveAccess?: components["schemas"]["ResourceAccessLevel"];
             sourceDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
             targetDataSources?: components["schemas"]["JobDataSourceRefResponse"][];
+            taskSummaries?: components["schemas"]["JobTaskSummaryResponse"][];
             /** Format: date-time */
             createdAtUtc?: string;
             /** Format: date-time */

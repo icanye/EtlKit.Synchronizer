@@ -434,6 +434,7 @@ public static class ApiDtoMapper
             EffectiveAccess = effectiveAccess,
             SourceDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.SourceDataSourceId), dataSourceRefs),
             TargetDataSources = BuildDistinctDataSourceRefs(job.Tasks.Select(t => t.TargetDataSourceId), dataSourceRefs),
+            TaskSummaries = BuildTaskSummaries(job.Tasks, dataSourceRefs),
             CreatedAtUtc = job.CreatedAtUtc,
             UpdatedAtUtc = job.UpdatedAtUtc
         };
@@ -619,6 +620,42 @@ public static class ApiDtoMapper
             CreatedAtUtc = entity.CreatedAtUtc,
             LastLoginAtUtc = entity.LastLoginAtUtc
         };
+    }
+
+
+    private static List<JobTaskSummaryResponse> BuildTaskSummaries(
+        IReadOnlyList<SyncTableTask> tasks,
+        IReadOnlyDictionary<Guid, JobDataSourceRefResponse>? dataSourceRefs)
+    {
+        return tasks
+            .OrderBy(t => t.ExecutionStage)
+            .ThenBy(t => t.Title ?? t.SourceTable, StringComparer.OrdinalIgnoreCase)
+            .Select((t, idx) =>
+            {
+                JobDataSourceRefResponse? srcRef = dataSourceRefs is not null && dataSourceRefs.TryGetValue(t.SourceDataSourceId, out var sr) ? sr : null;
+                JobDataSourceRefResponse? tgtRef = dataSourceRefs is not null && dataSourceRefs.TryGetValue(t.TargetDataSourceId, out var tr) ? tr : null;
+                return new JobTaskSummaryResponse
+                {
+                    Id = t.Id,
+                    Title = string.IsNullOrWhiteSpace(t.Title) ? $"State {idx + 1}" : t.Title,
+                    Description = t.Description,
+                    ExecutionStage = t.ExecutionStage,
+                    IsEnabled = t.IsEnabled,
+                    SourceKind = t.SourceKind,
+                    SourceEngine = srcRef?.Engine,
+                    SourceDataSourceName = srcRef?.Name,
+                    SourceSchema = t.SourceSchema,
+                    SourceTable = t.SourceTable,
+                    TargetEngine = tgtRef?.Engine,
+                    TargetDataSourceName = tgtRef?.Name,
+                    TargetSchema = t.TargetSchema,
+                    TargetTable = t.TargetTable,
+                    SyncMode = t.SyncMode,
+                    BatchSize = t.BatchSize,
+                    WatermarkColumn = t.WatermarkColumn
+                };
+            })
+            .ToList();
     }
 
     private static List<JobDataSourceRefResponse> BuildDistinctDataSourceRefs(

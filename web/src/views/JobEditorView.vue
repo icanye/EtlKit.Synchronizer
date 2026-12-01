@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NAlert, NButton, NEmpty, NInput, NInputNumber, NSelect, NSpace, NSpin, NSwitch, NTag, useMessage } from 'naive-ui';
 import { ArrowLeft, Play, Plus, Save, Share2 } from 'lucide-vue-next';
@@ -83,6 +83,21 @@ const schemaPlanReq = ref<SchemaPlanRequest | null>(null);
 const shareModalShow = ref(false);
 const shareModalMounted = ref(false);
 const shareModalKey = ref(0);
+const highlightedClientKey = ref<string | null>(null);
+let highlightTimer: number | null = null;
+
+function scrollToTask(clientKey: string) {
+  highlightedClientKey.value = clientKey;
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+  highlightTimer = window.setTimeout(() => {
+    highlightedClientKey.value = null;
+    highlightTimer = null;
+  }, 2400);
+  void nextTick(() => {
+    const el = document.querySelector(`[data-task-key="${clientKey}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+}
 
 /** 递增加载序号、卸载守卫与新建保存切编辑态跳过冗余重载标记（BUG-FE-05 / BUG-FE-08 / BUG-FE-09） */
 let loadSeq = 0;
@@ -207,6 +222,11 @@ function hydrateFromDetail(detail: SyncJobDetailResponse) {
   manualParallelOverride.value = false;
   loadError.value = null;
   uiStore.setBreadcrumbLabel(detail.name ?? null);
+  const targetTaskId = typeof route.query.taskId === 'string' ? route.query.taskId : null;
+  if (targetTaskId) {
+    const matched = tasks.value.find((e) => e.data.id === targetTaskId);
+    if (matched) scrollToTask(matched.clientKey);
+  }
 }
 
 async function initPage() {
@@ -562,6 +582,30 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <!-- 独立多任务概览 Header 栏：展示当前作业内所有子任务标题，支持一键滚动定位 -->
+        <div v-if="tasks.length > 0" class="surface-card tasks-overview-bar">
+          <div class="tasks-overview-bar__summary">
+            <span class="tasks-overview-bar__label">同步任务总览</span>
+            <NTag size="tiny" :bordered="false" type="primary" class="mono tabular-nums">
+              共 {{ tasks.length }} 个任务
+            </NTag>
+          </div>
+          <div class="tasks-overview-bar__chips">
+            <button
+              v-for="(entry, idx) in tasks"
+              :key="entry.clientKey"
+              type="button"
+              class="task-jump-chip"
+              :class="{ 'task-jump-chip--active': highlightedClientKey === entry.clientKey }"
+              :title="entry.data.description?.trim() || `${entry.data.sourceTable || '未配置'} -> ${entry.data.targetTable || '未配置'}`"
+              @click="scrollToTask(entry.clientKey)"
+            >
+              <span class="task-jump-chip__stage mono">S{{ entry.data.executionStage ?? 1 }}</span>
+              <span class="task-jump-chip__title">{{ entry.data.title?.trim() || `State ${idx + 1}` }}</span>
+            </button>
+          </div>
+        </div>
+
         <div class="stages-wrap">
           <div v-for="stage in stageNumbers" :key="stage" class="surface-card stage-lane">
             <div class="stage-lane__header">
@@ -576,7 +620,9 @@ onUnmounted(() => {
                 {{ canEdit ? '当前阶段暂无表任务，点击右上角「+ 添加表」配置源/目标映射。' : '当前阶段暂无表任务。' }}
               </div>
               <StageTaskCard
-                v-for="entry in tasksInStage(stage)" :key="entry.clientKey" :task="entry.data" :stage-number="stage"
+                v-for="entry in tasksInStage(stage)" :key="entry.clientKey" :data-task-key="entry.clientKey"
+                :task="entry.data" :stage-number="stage" :task-order="tasks.indexOf(entry) + 1"
+                :highlighted="highlightedClientKey === entry.clientKey"
                 :source-ds="canEdit ? dsStore.byId(entry.data.sourceDataSourceId) : undefined"
                 :target-ds="canEdit ? dsStore.byId(entry.data.targetDataSourceId) : undefined"
                 :source-name="entry.snapshot?.sourceDataSourceName"
@@ -655,4 +701,55 @@ onUnmounted(() => {
 .stage-lane__body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .stage-lane__empty { padding: 14px; text-align: center; border: 1px dashed var(--border-color); border-radius: var(--radius-md); }
 @media (max-width: 1100px) { .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.tasks-overview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+}
+.tasks-overview-bar__summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tasks-overview-bar__label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.tasks-overview-bar__chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.task-jump-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-muted);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.task-jump-chip:hover,
+.task-jump-chip--active {
+  border-color: var(--color-primary);
+  background: var(--bg-active);
+}
+.task-jump-chip__stage {
+  font-size: 11px;
+  color: var(--color-primary);
+  font-weight: 600;
+}
+.task-jump-chip__title {
+  font-weight: 500;
+}
 </style>

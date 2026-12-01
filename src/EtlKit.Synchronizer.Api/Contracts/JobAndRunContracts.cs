@@ -254,6 +254,63 @@ public sealed class JobDataSourceRefResponse
 }
 
 /// <summary>
+/// 同步作业列表展开行（ExpandRow）使用的轻量级子任务摘要视图（不含连接凭据、SQL 正文或列映射明细，对 Viewer 同样安全）。
+/// </summary>
+public sealed class JobTaskSummaryResponse
+{
+    /// <summary>子任务唯一标识 ID。</summary>
+    public Guid Id { get; init; }
+
+    /// <summary>任务标题（默认 <c>State N</c>）。</summary>
+    public string? Title { get; init; }
+
+    /// <summary>可选任务业务描述。</summary>
+    public string? Description { get; init; }
+
+    /// <summary>升序执行阶段编号（1, 2, 3...）。</summary>
+    public int ExecutionStage { get; init; }
+
+    /// <summary>是否启用该子任务。</summary>
+    public bool IsEnabled { get; init; }
+
+    /// <summary>源数据提取类型（物理表 / 自定义 SQL / HTTP API）。</summary>
+    public SyncSourceKind SourceKind { get; init; }
+
+    /// <summary>源数据源引擎只读快照。</summary>
+    public DbEngine? SourceEngine { get; init; }
+
+    /// <summary>源数据源名称只读快照。</summary>
+    public string? SourceDataSourceName { get; init; }
+
+    /// <summary>源表 Schema（可选）。</summary>
+    public string? SourceSchema { get; init; }
+
+    /// <summary>源表名称或展示别名。</summary>
+    public string SourceTable { get; init; } = string.Empty;
+
+    /// <summary>目标数据源引擎只读快照。</summary>
+    public DbEngine? TargetEngine { get; init; }
+
+    /// <summary>目标数据源名称只读快照。</summary>
+    public string? TargetDataSourceName { get; init; }
+
+    /// <summary>目标表 Schema（可选）。</summary>
+    public string? TargetSchema { get; init; }
+
+    /// <summary>目标表名称。</summary>
+    public string TargetTable { get; init; } = string.Empty;
+
+    /// <summary>同步写入模式。</summary>
+    public SyncMode SyncMode { get; init; }
+
+    /// <summary>单批次行数上限。</summary>
+    public int BatchSize { get; init; }
+
+    /// <summary>增量水位线列名（可选）。</summary>
+    public string? WatermarkColumn { get; init; }
+}
+
+/// <summary>
 /// 同步作业列表摘要响应视图。
 /// </summary>
 public class SyncJobSummaryResponse
@@ -372,6 +429,11 @@ public class SyncJobSummaryResponse
     /// 该作业全部子表任务引用的去重目标数据源轻量摘要列表（按名称升序排列，仅含非敏感元数据）。
     /// </summary>
     public List<JobDataSourceRefResponse> TargetDataSources { get; init; } = [];
+
+    /// <summary>
+    /// 按执行阶段与标题升序排列的轻量级子任务摘要列表（供 <c>/jobs</c> 列表展开行直接展示各子任务明细）。
+    /// </summary>
+    public List<JobTaskSummaryResponse> TaskSummaries { get; init; } = [];
 
     /// <summary>
     /// 创建时间（UTC）。

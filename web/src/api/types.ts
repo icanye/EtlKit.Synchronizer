@@ -98,6 +98,7 @@ export type SchemaPlanResponse = Schemas['SchemaPlanResponse'];
 /* ===================== 同步作业与表任务 DTO ===================== */
 export type SyncJobSummaryResponse = Schemas['SyncJobSummaryResponse'];
 export type JobDataSourceRefResponse = NonNullable<SyncJobSummaryResponse['sourceDataSources']>[number];
+export type JobTaskSummaryResponse = Schemas['JobTaskSummaryResponse'];
 export type SyncJobDetailResponse = Schemas['SyncJobDetailResponse'];
 /** 从 SyncJobDetailResponse.tasks 派生单表任务响应类型，兼容后端 DTO 命名演进并包含源/目标只读快照字段 */
 export type SyncTableTaskResponse = NonNullable<SyncJobDetailResponse['tasks']>[number];

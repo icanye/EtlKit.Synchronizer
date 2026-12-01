@@ -20,6 +20,7 @@ import { useHealthStore } from '@/stores/health';
 import EnvTag from '@/components/common/EnvTag.vue';
 import RunStatusBadge from '@/components/common/RunStatusBadge.vue';
 import JobShareModal from '@/components/jobs/JobShareModal.vue';
+import JobTasksExpandPanel from '@/components/jobs/JobTasksExpandPanel.vue';
 
 /**
  * 同步作业列表（默认控制台首页 /jobs，Screen 3）：
@@ -43,6 +44,16 @@ const togglingId = ref<string | null>(null);
 const triggeringId = ref<string | null>(null);
 /** 受控记录当前展开环境覆盖触发浮层的作业 ID，点击任意触发项后立即关闭（BUG-FE-10） */
 const openTriggerPopoverId = ref<string | null>(null);
+const expandedRowKeys = ref<string[]>([]);
+
+function toggleRowExpand(rowId?: string) {
+  if (!rowId) return;
+  if (expandedRowKeys.value.includes(rowId)) {
+    expandedRowKeys.value = expandedRowKeys.value.filter((id) => id !== rowId);
+  } else {
+    expandedRowKeys.value = [...expandedRowKeys.value, rowId];
+  }
+}
 
 // 作业共享弹窗独立实例控制
 const shareModalShow = ref(false);
@@ -216,6 +227,21 @@ function renderTriggerAction(row: SyncJobSummaryResponse) {
 
 const columns = computed<DataTableColumns<SyncJobSummaryResponse>>(() => [
   {
+    type: 'expand',
+    expandable: (row) => (row.taskSummaries?.length ?? 0) > 0,
+    renderExpand: (row) =>
+      h(JobTasksExpandPanel, {
+        jobId: row.id ?? '',
+        tasks: row.taskSummaries ?? [],
+        canEdit: canEditResource(row.effectiveAccess),
+        onLocateTask: (taskId: string) => {
+          if (row.id) {
+            void router.push({ path: `/jobs/${row.id}/edit`, query: { taskId } });
+          }
+        },
+      }),
+  },
+  {
     title: '作业名称',
     key: 'name',
     minWidth: 210,
@@ -251,7 +277,23 @@ const columns = computed<DataTableColumns<SyncJobSummaryResponse>>(() => [
       ]);
     },
   },
-  { title: '表数', key: 'taskCount', width: 56, align: 'right', render: (row) => h('span', { class: 'mono tabular-nums' }, String(row.taskCount ?? 0)) },
+  {
+    title: '任务数',
+    key: 'taskCount',
+    width: 68,
+    align: 'right',
+    render: (row) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'task-count-toggle mono tabular-nums',
+          title: '点击展开/收起该作业内的同步任务明细',
+          onClick: () => toggleRowExpand(row.id),
+        },
+        String(row.taskCount ?? 0),
+      ),
+  },
   {
     title: '最近状态',
     key: 'lastRunStatus',
@@ -357,7 +399,8 @@ onMounted(async () => {
     </div>
 
     <div class="surface-card table-wrap">
-      <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''" :bordered="false" size="small" :scroll-x="1040">
+      <NDataTable :columns="columns" :data="filteredJobs" :loading="loading" :row-key="(row: SyncJobSummaryResponse) => row.id ?? row.name ?? ''"
+        v-model:expanded-row-keys="expandedRowKeys" :bordered="false" size="small" :scroll-x="1040">
         <template #empty>
           <NEmpty
             :description="
@@ -411,4 +454,6 @@ onMounted(async () => {
 .env-trigger-menu__title { padding: 4px 8px; font-size: 11px; }
 .env-trigger-menu__item { border: none; background: transparent; text-align: left; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; color: var(--text-primary); cursor: pointer; }
 .env-trigger-menu__item:hover { background-color: var(--bg-hover); color: var(--color-primary); }
+.task-count-toggle { border: none; background: transparent; padding: 2px 6px; border-radius: var(--radius-sm); cursor: pointer; color: var(--color-primary); font-weight: 600; }
+.task-count-toggle:hover { background: var(--bg-active); }
 </style>

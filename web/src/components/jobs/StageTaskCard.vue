@@ -8,15 +8,19 @@ import EngineBadge from '@/components/common/EngineBadge.vue';
 import SyncModeBadge from '@/components/common/SyncModeBadge.vue';
 
 /**
- * 分阶段编排泳道内的单表任务卡片：
- * 以单行紧凑卡片展示源/目标库引擎与表名、同步模式、批次与水位线信息，
- * 支持优先回退至作业详情内联只读快照（sourceEngine/sourceName），彻底解耦 Viewer 对 dataSourceStore 的依赖。
+ * 分阶段编排泳道内的单表任务卡片（独立 Header + 流向 Body 两段式结构）：
+ * - 独立 Header：醒目展示 Job 标题（Title，默认 State N）、任务描述（Description）、源类型与操作栏；
+ * - 流向 Body：展示源/目标引擎与表名（或 SQL/API 端点）、同步模式、批次大小与水位线参数。
  */
 const props = defineProps<{
   /** 单表任务配置 */
   task: UpsertSyncTableTaskRequest;
   /** 所在阶段序号（从 1 开始） */
   stageNumber: number;
+  /** 任务在当前作业中的 1-based 序号（用于标题为空时的默认展示 State N） */
+  taskOrder?: number;
+  /** 是否处于定位闪烁高亮态（由顶部概览栏或 /jobs 展开行跳转触发） */
+  highlighted?: boolean;
   /** 源数据源摘要（编辑态优先使用） */
   sourceDs?: DataSourceResponse;
   /** 目标数据源摘要（编辑态优先使用） */
@@ -53,6 +57,15 @@ const allowPreviewDdlButton = computed(() =>
 );
 
 const isCustomSql = computed(() => props.task.sourceKind === 'CustomSql');
+const isHttpApi = computed(() => props.task.sourceKind === 'HttpApi');
+
+const displayTitle = computed(() => {
+  const trimmed = props.task.title?.trim();
+  if (trimmed) return trimmed;
+  return `State ${props.taskOrder ?? props.stageNumber}`;
+});
+
+const displayDescription = computed(() => props.task.description?.trim() ?? '');
 
 const sqlPreviewText = computed(() => {
   const raw = props.task.sourceQuerySql?.trim() ?? '';
@@ -66,6 +79,11 @@ const sourceLabel = computed(() => {
     if (alias) return alias;
     const target = props.task.targetTable?.trim();
     return target ? `[SQL] ${target}` : '[SQL] 自定义查询';
+  }
+  if (isHttpApi.value) {
+    const endpoint = props.task.sourceApiConfig?.endpointPath?.trim();
+    if (endpoint) return endpoint;
+    return props.task.sourceTable?.trim() || '[API] 接口数据源';
   }
   const schema = props.task.sourceSchema?.trim();
   const table = props.task.sourceTable?.trim() || '未选择源表';
@@ -82,126 +100,149 @@ const canPreviewDdl = computed(() => {
   if (!props.task.sourceDataSourceId || !props.task.targetDataSourceId || !props.task.targetTable?.trim()) {
     return false;
   }
-  return isCustomSql.value
-    ? Boolean(props.task.sourceQuerySql?.trim() && !validateCustomQuerySql(props.task.sourceQuerySql))
-    : Boolean(props.task.sourceTable?.trim());
+  if (isCustomSql.value) {
+    return Boolean(props.task.sourceQuerySql?.trim() && !validateCustomQuerySql(props.task.sourceQuerySql));
+  }
+  if (isHttpApi.value) {
+    return Boolean(props.task.sourceApiConfig?.endpointPath?.trim());
+  }
+  return Boolean(props.task.sourceTable?.trim());
 });
 </script>
 
 <template>
-  <div class="task-card" :class="{ 'task-card--disabled': task.isEnabled === false }">
-    <!-- 左：任务标题 + 源表 → 目标表流向 -->
-    <div class="task-card__flow">
-      <NTooltip v-if="task.title?.trim() || task.description?.trim()" trigger="hover">
-        <template #trigger>
-          <NTag size="tiny" :bordered="false" type="primary" class="task-card__title-tag">
-            {{ task.title?.trim() || `Stage ${stageNumber}` }}
-          </NTag>
-        </template>
-        <div>
-          <div style="font-weight: 600">{{ task.title?.trim() || `Stage ${stageNumber}` }}</div>
-          <div v-if="task.description?.trim()" style="margin-top: 2px; opacity: 0.9">{{ task.description }}</div>
+  <div
+    class="task-card"
+    :class="{
+      'task-card--disabled': task.isEnabled === false,
+      'task-card--highlighted': highlighted,
+    }"
+  >
+    <!-- 独立 Header：醒目承载 Job 标题、描述、源类型标签及卡片操作区 -->
+    <div class="task-card__header">
+      <div class="task-card__heading">
+        <span class="task-card__title">{{ displayTitle }}</span>
+        <NTag v-if="isCustomSql" size="tiny" :bordered="false" class="task-card__kind-tag mono">SQL</NTag>
+        <NTag v-else-if="isHttpApi" size="tiny" :bordered="false" type="info" class="task-card__kind-tag mono">HTTP API</NTag>
+        <span
+          v-if="displayDescription"
+          class="task-card__desc muted-text"
+          :title="displayDescription"
+        >
+          {{ displayDescription }}
+        </span>
+      </div>
+
+      <div class="task-card__actions">
+        <NSpace :size="6" align="center" :wrap="false">
+          <NSwitch
+            size="small"
+            :value="task.isEnabled !== false"
+            :disabled="readonly"
+            @update:value="(v) => emit('toggle-enabled', v)"
+          />
+          <NTooltip v-if="!readonly" trigger="hover">
+            <template #trigger>
+              <NButton
+                size="tiny"
+                quaternary
+                :disabled="stageNumber <= 1"
+                @click="emit('move-stage', -1)"
+              >
+                <template #icon><ArrowUp :size="13" /></template>
+              </NButton>
+            </template>
+            移至上一阶段 (Stage {{ Math.max(1, stageNumber - 1) }})
+          </NTooltip>
+          <NTooltip v-if="!readonly" trigger="hover">
+            <template #trigger>
+              <NButton size="tiny" quaternary @click="emit('move-stage', 1)">
+                <template #icon><ArrowDown :size="13" /></template>
+              </NButton>
+            </template>
+            移至下一阶段 (Stage {{ stageNumber + 1 }})
+          </NTooltip>
+          <NButton
+            v-if="allowPreviewDdlButton"
+            size="tiny"
+            secondary
+            :disabled="!canPreviewDdl"
+            @click="emit('preview-ddl')"
+          >
+            <template #icon><FileCode2 :size="13" /></template>
+            DDL 预览
+          </NButton>
+          <NButton size="tiny" type="primary" secondary @click="emit('edit')">
+            <template #icon>
+              <Eye v-if="readonly" :size="13" />
+              <Settings2 v-else :size="13" />
+            </template>
+            {{ readonly ? '查看' : '配置' }}
+          </NButton>
+          <NTooltip v-if="!readonly" trigger="hover">
+            <template #trigger>
+              <NButton size="tiny" quaternary @click="emit('clone')">
+                <template #icon><Copy :size="13" /></template>
+              </NButton>
+            </template>
+            复制此表任务（不继承水位线）
+          </NTooltip>
+          <NButton v-if="!readonly" size="tiny" quaternary type="error" @click="emit('delete')">
+            <template #icon><Trash2 :size="13" /></template>
+          </NButton>
+        </NSpace>
+      </div>
+    </div>
+
+    <!-- 独立 Body：源端 → 目标端数据流向 + 同步策略参数标签 -->
+    <div class="task-card__body">
+      <div class="task-card__flow">
+        <div class="task-card__endpoint">
+          <EngineBadge :engine="resolvedSourceEngine" size="small" compact />
+          <NTooltip v-if="isCustomSql" trigger="hover" :style="{ maxWidth: '420px' }">
+            <template #trigger>
+              <span class="mono task-card__table" :title="`${resolvedSourceName} · ${sourceLabel}`">
+                {{ sourceLabel }}
+              </span>
+            </template>
+            <pre class="task-card__sql-preview mono">{{ sqlPreviewText }}</pre>
+          </NTooltip>
+          <span v-else class="mono task-card__table" :title="`${resolvedSourceName} · ${sourceLabel}`">
+            {{ sourceLabel }}
+          </span>
         </div>
-      </NTooltip>
-      <div class="task-card__endpoint">
-        <EngineBadge :engine="resolvedSourceEngine" size="small" compact />
-        <NTooltip v-if="isCustomSql" trigger="hover" :style="{ maxWidth: '420px' }">
-          <template #trigger>
-            <NTag size="tiny" :bordered="false" class="task-card__sql-tag mono">SQL</NTag>
-          </template>
-          <pre class="task-card__sql-preview mono">{{ sqlPreviewText }}</pre>
-        </NTooltip>
-        <span class="mono task-card__table" :title="`${resolvedSourceName} · ${sourceLabel}`">
-          {{ sourceLabel }}
-        </span>
+        <ArrowRight :size="14" class="task-card__arrow" />
+        <div class="task-card__endpoint">
+          <EngineBadge :engine="resolvedTargetEngine" size="small" compact />
+          <span class="mono task-card__table" :title="`${resolvedTargetName} · ${targetLabel}`">
+            {{ targetLabel }}
+          </span>
+        </div>
       </div>
-      <ArrowRight :size="14" class="task-card__arrow" />
-      <div class="task-card__endpoint">
-        <EngineBadge :engine="resolvedTargetEngine" size="small" compact />
-        <span class="mono task-card__table" :title="`${resolvedTargetName} · ${targetLabel}`">
-          {{ targetLabel }}
+
+      <div class="task-card__meta">
+        <SyncModeBadge :mode="task.syncMode ?? 'FullOverwrite'" size="small" />
+        <span class="task-card__pill mono tabular-nums">
+          Batch {{ task.batchSize ?? DEFAULT_BATCH_SIZE }}
         </span>
+        <NTag v-if="task.watermarkColumn" size="tiny" :bordered="false" type="default" class="mono">
+          水位线: {{ task.watermarkColumn }}
+        </NTag>
+        <NTag
+          v-if="task.logicalKeyColumns && task.logicalKeyColumns.length > 0"
+          size="tiny"
+          :bordered="false"
+          type="warning"
+        >
+          逻辑键 ×{{ task.logicalKeyColumns.length }}
+        </NTag>
+        <NTag v-if="task.parameterizedFilterSql?.trim()" size="tiny" :bordered="false" type="info">
+          含过滤条件
+        </NTag>
+        <NTag v-if="task.resetWatermark" size="tiny" :bordered="false" type="error">
+          将重置水位线
+        </NTag>
       </div>
-    </div>
-
-    <!-- 中：模式、批次、水位线与过滤状态标签 -->
-    <div class="task-card__meta">
-      <SyncModeBadge :mode="task.syncMode ?? 'FullOverwrite'" size="small" />
-      <span class="task-card__pill mono tabular-nums">
-        Batch {{ task.batchSize ?? DEFAULT_BATCH_SIZE }}
-      </span>
-      <NTag v-if="task.watermarkColumn" size="tiny" :bordered="false" type="default" class="mono">
-        水位线: {{ task.watermarkColumn }}
-      </NTag>
-      <NTag
-        v-if="task.logicalKeyColumns && task.logicalKeyColumns.length > 0"
-        size="tiny"
-        :bordered="false"
-        type="warning"
-      >
-        逻辑键 ×{{ task.logicalKeyColumns.length }}
-      </NTag>
-      <NTag v-if="task.parameterizedFilterSql?.trim()" size="tiny" :bordered="false" type="info">
-        含过滤条件
-      </NTag>
-      <NTag v-if="task.resetWatermark" size="tiny" :bordered="false" type="error">
-        将重置水位线
-      </NTag>
-    </div>
-
-    <!-- 右：启停开关、阶段调整与操作 -->
-    <div class="task-card__actions">
-      <NSpace :size="6" align="center" :wrap="false">
-        <NSwitch
-          size="small"
-          :value="task.isEnabled !== false"
-          :disabled="readonly"
-          @update:value="(v) => emit('toggle-enabled', v)"
-        />
-        <NTooltip v-if="!readonly" trigger="hover">
-          <template #trigger>
-            <NButton
-              size="tiny"
-              quaternary
-              :disabled="stageNumber <= 1"
-              @click="emit('move-stage', -1)"
-            >
-              <template #icon><ArrowUp :size="13" /></template>
-            </NButton>
-          </template>
-          移至 Stage {{ Math.max(1, stageNumber - 1) }}
-        </NTooltip>
-        <NTooltip v-if="!readonly" trigger="hover">
-          <template #trigger>
-            <NButton size="tiny" quaternary @click="emit('move-stage', 1)">
-              <template #icon><ArrowDown :size="13" /></template>
-            </NButton>
-          </template>
-          移至 Stage {{ stageNumber + 1 }}
-        </NTooltip>
-        <NButton v-if="allowPreviewDdlButton" size="tiny" secondary :disabled="!canPreviewDdl" @click="emit('preview-ddl')">
-          <template #icon><FileCode2 :size="13" /></template>
-          DDL 预览
-        </NButton>
-        <NButton size="tiny" secondary type="primary" @click="emit('edit')">
-          <template #icon>
-            <Eye v-if="readonly" :size="13" />
-            <Settings2 v-else :size="13" />
-          </template>
-          {{ readonly ? '查看' : '配置' }}
-        </NButton>
-        <NTooltip v-if="!readonly" trigger="hover">
-          <template #trigger>
-            <NButton size="tiny" quaternary @click="emit('clone')">
-              <template #icon><Copy :size="13" /></template>
-            </NButton>
-          </template>
-          复制任务
-        </NTooltip>
-        <NButton v-if="!readonly" size="tiny" quaternary type="error" @click="emit('delete')">
-          <template #icon><Trash2 :size="13" /></template>
-        </NButton>
-      </NSpace>
     </div>
   </div>
 </template>
@@ -209,24 +250,70 @@ const canPreviewDdl = computed(() => {
 <style scoped>
 .task-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  background-color: var(--bg-surface);
+  flex-direction: column;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-  flex-wrap: wrap;
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .task-card:hover {
   border-color: var(--border-strong);
-  background-color: var(--bg-surface-muted);
 }
 
 .task-card--disabled {
   opacity: 0.6;
+}
+
+.task-card--highlighted {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px var(--color-primary-soft);
+}
+
+.task-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  background: var(--bg-surface-muted);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.task-card__heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.task-card__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.task-card__kind-tag {
+  flex-shrink: 0;
+}
+
+.task-card__desc {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card__body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  flex-wrap: wrap;
 }
 
 .task-card__flow {
@@ -245,13 +332,13 @@ const canPreviewDdl = computed(() => {
 }
 
 .task-card__table {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 200px;
+  max-width: 240px;
 }
 
 .task-card__arrow {
@@ -267,34 +354,23 @@ const canPreviewDdl = computed(() => {
 }
 
 .task-card__pill {
-  font-size: 11px;
-  padding: 2px 7px;
+  padding: 1px 6px;
   border-radius: var(--radius-sm);
-  background-color: var(--bg-table-header);
+  background: var(--bg-surface-muted);
   color: var(--text-secondary);
-  white-space: nowrap;
+  font-size: 11px;
 }
 
 .task-card__actions {
-  white-space: nowrap;
-  margin-left: auto;
-}
-
-.task-card__sql-tag {
   flex-shrink: 0;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--engine-mysql-fg);
-  background-color: var(--engine-mysql-bg);
-  border: 1px solid var(--engine-mysql-border);
-  cursor: help;
 }
 
 .task-card__sql-preview {
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-word;
+  word-break: break-all;
+  font-size: 11px;
+  max-height: 220px;
+  overflow: auto;
 }
 </style>
